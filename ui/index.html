@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DevDesk AI</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧极窄模块导航栏 -->
+    <aside class="nav-rail" aria-label="主导航">
+      <div class="brand-mark" title="DevDesk AI">DD</div>
+
+      <nav class="nav-items">
+        <button class="nav-btn active" data-nav="inbox" type="button">
+          <span class="nav-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline>
+              <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path>
+            </svg>
+            <span class="nav-badge" id="inboxBadge" hidden>0</span>
+            <span class="nav-dot nav-dot-inbox" id="runningDot" hidden></span>
+          </span>
+          <span class="nav-label">待办</span>
+        </button>
+
+        <button class="nav-btn" data-nav="dingtalk" type="button">
+          <span class="nav-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m22 2-7 20-4-9-9-4Z"></path>
+              <path d="M22 2 11 13"></path>
+            </svg>
+          </span>
+          <span class="nav-label">钉钉</span>
+        </button>
+
+        <button class="nav-btn" data-nav="sprint" type="button">
+          <span class="nav-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+              <polyline points="2 17 12 22 22 17"></polyline>
+              <polyline points="2 12 12 17 22 12"></polyline>
+            </svg>
+          </span>
+          <span class="nav-label">迭代</span>
+        </button>
+      </nav>
+
+      <div class="nav-bottom">
+        <button class="nav-btn" data-nav="settings" type="button">
+          <span class="nav-icon-wrap">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path>
+            </svg>
+          </span>
+          <span class="nav-label">设置</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 全宽主视区（待办 / 钉钉 / 迭代 / 设置） -->
+    <main class="detail-pane" id="detailPane"></main>
+  </div>
+
+  <!-- 右侧滑出详情抽屉（待办任务 / 钉钉原文 / 迭代卡片共用） -->
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden>
+    <aside class="drawer-panel" id="drawerPanel" role="dialog" aria-modal="true" aria-label="任务详情"></aside>
+  </div>
+
+  <!-- 轻量意见弹窗（纠正 AI / 手机号查 ID） -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-title" id="modalTitle"></div>
+      <div class="modal-desc" id="modalDesc"></div>
+      <textarea class="modal-input" id="modalInput" rows="3" hidden></textarea>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="modalCancel" type="button">取消</button>
+        <button class="btn btn-primary" id="modalConfirm" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 顶部居中轻量 Toast -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
