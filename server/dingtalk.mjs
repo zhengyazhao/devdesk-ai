@@ -71,6 +71,104 @@ function cleanOaTitle(rawTitle, formComponents = [], processCode = '') {
   return title.replace(/^.{1,12}提交的/, '').trim() || title || '钉钉 OA 工单';
 }
 
+const TEAM_BUNDLE_PREFIX = 'DEVDESK-DT1:';
+
+function createBundleError(message) {
+  const err = new Error(message);
+  err.statusCode = 400;
+  return err;
+}
+
+function normalizeProcessCodes(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const code = item.trim();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    out.push(code);
+  }
+  return out;
+}
+
+export function encodeTeamBundle(dingtalkCfg) {
+  const clientId = String(dingtalkCfg?.clientId || '').trim();
+  if (!clientId) {
+    throw createBundleError('请先填写钉钉 ClientId 后再导出团队配置口令');
+  }
+  const rawPoll = Number(dingtalkCfg?.pollIntervalSec || 120);
+  const pollIntervalSec = Math.max(30, Number.isFinite(rawPoll) ? Math.floor(rawPoll) : 120);
+  const rawLookback = Number(dingtalkCfg?.lookbackDays || 30);
+  const lookbackDays = Math.min(120, Math.max(1, Number.isFinite(rawLookback) ? Math.floor(rawLookback) : 30));
+
+  // 严格白名单：绝不包含 approverUserId、lastSyncAt、lastStatus
+  const payload = {
+    v: 1,
+    clientId,
+    clientSecret: String(dingtalkCfg?.clientSecret || '').trim(),
+    syncMode: dingtalkCfg?.syncMode === 'stream' ? 'stream' : 'polling',
+    processCodes: normalizeProcessCodes(dingtalkCfg?.processCodes),
+    onlyMyPendingTask: dingtalkCfg?.onlyMyPendingTask !== false,
+    pollIntervalSec,
+    lookbackDays,
+  };
+  return `${TEAM_BUNDLE_PREFIX}${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+}
+
+export function decodeTeamBundle(raw) {
+  if (typeof raw !== 'string') {
+    throw createBundleError('团队配置口令格式无效，应为以 DEVDESK-DT1: 开头的字符串');
+  }
+  const text = raw.trim();
+  if (!text.startsWith(TEAM_BUNDLE_PREFIX)) {
+    throw createBundleError('团队配置口令前缀无效，必须以 DEVDESK-DT1: 开头');
+  }
+  const encoded = text.slice(TEAM_BUNDLE_PREFIX.length).trim();
+  if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    throw createBundleError('团队配置口令内容为空或包含非法字符');
+  }
+  let parsed;
+  try {
+    const jsonStr = Buffer.from(encoded, 'base64url').toString('utf8');
+    parsed = JSON.parse(jsonStr);
+  } catch {
+    throw createBundleError('团队配置口令解码失败，请确认口令完整未被截断');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw createBundleError('团队配置口令内容格式错误，应为 JSON 对象');
+  }
+  if (parsed.v !== 1) {
+    throw createBundleError(`不支持的团队配置口令版本（v=${String(parsed.v)}），仅支持 v=1`);
+  }
+  const clientId = typeof parsed.clientId === 'string' ? parsed.clientId.trim() : '';
+  if (!clientId) {
+    throw createBundleError('团队配置口令缺少有效的 clientId');
+  }
+  const rawPoll = parsed.pollIntervalSec === undefined || parsed.pollIntervalSec === null
+    ? 120
+    : Number(parsed.pollIntervalSec);
+  const pollIntervalSec = Math.max(30, Number.isFinite(rawPoll) ? Math.floor(rawPoll) : 120);
+  const rawLookback = parsed.lookbackDays === undefined || parsed.lookbackDays === null
+    ? 30
+    : Number(parsed.lookbackDays);
+  const lookbackDays = Math.min(120, Math.max(1, Number.isFinite(rawLookback) ? Math.floor(rawLookback) : 30));
+
+  return {
+    v: 1,
+    clientId,
+    clientSecret: typeof parsed.clientSecret === 'string' ? parsed.clientSecret.trim() : '',
+    syncMode: parsed.syncMode === 'stream' ? 'stream' : 'polling',
+    processCodes: normalizeProcessCodes(parsed.processCodes),
+    onlyMyPendingTask: parsed.onlyMyPendingTask === undefined || parsed.onlyMyPendingTask === null
+      ? true
+      : Boolean(parsed.onlyMyPendingTask),
+    pollIntervalSec,
+    lookbackDays,
+  };
+}
+
 // 钉钉 OA 审批只读客户端（OpenAPI v1.0 + Stream 长连接 + 轮询兜底）
 // 按用户确认口径：不脱敏（保留完整表单字段与补充评论）、仅只读不回写 OA 状态
 export class DingTalkStreamClient {
@@ -189,6 +287,12 @@ export class DingTalkStreamClient {
     );
     const data = await res.json();
     if (data.errcode !== 0 || !data.result?.userid) {
+      const errmsg = String(data.errmsg || '');
+      if (data.errcode === 60011 || /qyapi_get_member_by_mobile|subcode=60011/i.test(errmsg)) {
+        const err = new Error('钉钉应用尚未开通「按手机号查询成员」权限（qyapi_get_member_by_mobile），请管理员在钉钉开放平台开通该权限后重试');
+        err.statusCode = 403;
+        throw err;
+      }
       throw new Error(data.errmsg || `未查询到该手机号对应的钉钉用户（errcode=${data.errcode}）`);
     }
     return { userId: String(data.result.userid) };
@@ -429,7 +533,7 @@ export class DingTalkStreamClient {
       if (!existing) {
         return { action: 'skipped', reason: 'terminated' };
       }
-      if (!existing.inInbox && existing.status !== 'running' && existing.status !== 'pending_review') {
+      if (!existing.inInbox && existing.status !== 'running' && existing.status !== 'queued' && existing.status !== 'pending_review') {
         const reason = '钉钉原审批单已撤销';
         await this.onOaTaskAutoArchived(id, { reason, externalState: 'terminated', parsed: null });
         return { action: 'archived', externalId: id, reason };
@@ -480,8 +584,8 @@ export class DingTalkStreamClient {
         }
         const externalState = isCompleted ? 'completed' : 'reassigned';
 
-        // 保护边界：正在跑 AI 或已有 PR 待验收时不强行归档，只挂载提示
-        if (existing.status === 'running' || existing.status === 'pending_review') {
+        // 保护边界：正在跑 AI、排队中或已有 PR 待验收时不强行归档，只挂载提示
+        if (existing.status === 'running' || existing.status === 'queued' || existing.status === 'pending_review') {
           const notice = `${reason}（当前本地仍在处理或待验收，未自动归档，请确认后手动结束）`;
           const noticeChanged = existing.externalNotice !== notice || existing.externalState !== externalState;
           await this.onOaTaskExternalNotice(id, { reason, externalState, parsed });
@@ -549,7 +653,7 @@ export class DingTalkStreamClient {
 
       // 同时复查本机尚未归档的真实 OA 工单，感知办结、离岗、撤销、标题变更或新评论
       for (const t of this.getTasks()) {
-        if (t.externalId && ['pending_analysis', 'plan_ready', 'running', 'pending_review', 'stopped', 'failed'].includes(t.status)) {
+        if (t.externalId && ['pending_analysis', 'plan_ready', 'queued', 'running', 'pending_review', 'stopped', 'failed'].includes(t.status)) {
           idSet.add(t.externalId);
         }
       }

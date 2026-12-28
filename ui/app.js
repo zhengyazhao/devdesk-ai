@@ -24,10 +24,17 @@
     config: null,
     dingtalkStatus: { status: '未连接', connected: false },
     azureStatus: null,
+    engineModels: {
+      agy: { defaultModel: '', source: 'fallback', models: [], families: [] },
+      codex: { defaultModel: '', defaultReasoningEffort: 'medium', source: 'fallback', models: [], families: [] },
+    },
     oaTemplates: [],
     expandedDiffIds: new Set(),
     constraintDrafts: {},
     planDrafts: {},
+    modelDrafts: {},
+    modelFamilyDrafts: {},
+    modelLevelDrafts: {},
     pendingAction: false,
   };
 
@@ -197,6 +204,7 @@
     switch (task.status) {
       case 'pending_analysis': return { text: '待分析', dot: 'dot-amber' };
       case 'plan_ready': return { text: '待确认方案', dot: 'dot-amber' };
+      case 'queued': return { text: '排队中', dot: 'dot-indigo' };
       case 'running': return { text: '执行中', dot: 'dot-indigo' };
       case 'pending_review': return { text: 'PR 待验收', dot: 'dot-green' };
       case 'not_started': return { text: task.azureState || '未开始', dot: 'dot-gray' };
@@ -226,30 +234,38 @@
     setTimeout(dismiss, type === 'error' ? 4200 : 2600);
   }
 
-  function openModal({ title, desc, withInput = false, placeholder = '', confirmText = '确认', onConfirm }) {
+  function openModal({ title, desc, withInput = false, initialValue = '', readOnly = false, placeholder = '', confirmText = '确认', cancelText = '取消', onConfirm }) {
     els.modalTitle.textContent = title;
     els.modalDesc.textContent = desc;
     els.modalInput.hidden = !withInput;
-    els.modalInput.value = '';
+    els.modalInput.value = initialValue || '';
+    els.modalInput.readOnly = Boolean(readOnly);
     els.modalInput.placeholder = placeholder;
     els.modalConfirm.textContent = confirmText;
+    els.modalCancel.textContent = cancelText;
     els.modalBackdrop.hidden = false;
-    if (withInput) setTimeout(() => els.modalInput.focus(), 50);
+    if (withInput) {
+      setTimeout(() => {
+        els.modalInput.focus();
+        if (readOnly) els.modalInput.select();
+      }, 50);
+    }
 
     const cleanup = () => {
       els.modalBackdrop.hidden = true;
+      els.modalInput.readOnly = false;
       els.modalConfirm.onclick = null;
       els.modalCancel.onclick = null;
     };
     els.modalCancel.onclick = cleanup;
     els.modalConfirm.onclick = async () => {
       const val = els.modalInput.value.trim();
-      if (withInput && !val) {
+      if (withInput && !readOnly && !val) {
         toast('请先填写内容', 'error');
         return;
       }
       cleanup();
-      await onConfirm(val);
+      if (onConfirm) await onConfirm(val);
     };
   }
 
@@ -349,6 +365,98 @@
     }
   }
 
+  async function loadEngineModels(force = false) {
+    try {
+      const r = await api(`/api/engines/models${force ? '?refresh=1' : ''}`);
+      if (r.agy && r.codex) {
+        state.engineModels = { agy: r.agy, codex: r.codex };
+        const activeTag = document.activeElement?.tagName;
+        const isEditing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
+        if (state.nav === 'settings' && state.settingsTab === 'general' && !isEditing) {
+          renderDetail();
+        }
+        if (state.drawerTaskId && !isEditing) {
+          renderDrawer();
+        }
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function getEngineFamilies(engine) {
+    const bucket = state.engineModels?.[engine];
+    if (Array.isArray(bucket?.families) && bucket.families.length > 0) {
+      return bucket.families;
+    }
+    const models = Array.isArray(bucket?.models) ? bucket.models : [];
+    return models.map((m) => ({
+      id: m.id,
+      label: m.label || m.id,
+      defaultLevel: 'default',
+      levels: [{ level: 'default', label: '默认', modelId: m.id, reasoningEffort: '' }],
+    }));
+  }
+
+  function renderModelFamilyOptions(engine, selectedFamilyId = '') {
+    const families = getEngineFamilies(engine);
+    const items = [`<option value="" ${!selectedFamilyId ? 'selected' : ''}>默认</option>`];
+    for (const f of families) {
+      items.push(`<option value="${esc(f.id)}" ${f.id === selectedFamilyId ? 'selected' : ''}>${esc(f.label)}</option>`);
+    }
+    return items.join('');
+  }
+
+  function renderModelLevelOptions(engine, selectedFamilyId = '', selectedLevel = '') {
+    if (!selectedFamilyId) {
+      return '<option value="" selected>默认</option>';
+    }
+    const fam = getEngineFamilies(engine).find((f) => f.id === selectedFamilyId);
+    const levels = Array.isArray(fam?.levels) && fam.levels.length > 0
+      ? fam.levels
+      : [{ level: 'default', label: '默认', modelId: selectedFamilyId, reasoningEffort: '' }];
+    const activeLevel = levels.some((l) => l.level === selectedLevel)
+      ? selectedLevel
+      : (fam?.defaultLevel && levels.some((l) => l.level === fam.defaultLevel) ? fam.defaultLevel : levels[0].level);
+    return levels
+      .map((l) => `<option value="${esc(l.level)}" ${l.level === activeLevel ? 'selected' : ''}>${esc(l.label)}</option>`)
+      .join('');
+  }
+
+  function resolveSelectedModelPayload(engine, familyId = '', level = '') {
+    if (!familyId) return { model: '', reasoningEffort: '' };
+    const fam = getEngineFamilies(engine).find((f) => f.id === familyId);
+    if (!fam) return { model: familyId, reasoningEffort: '' };
+    const levels = Array.isArray(fam.levels) ? fam.levels : [];
+    const chosen = levels.find((l) => l.level === level)
+      || levels.find((l) => l.level === fam.defaultLevel)
+      || levels[0];
+    return {
+      model: chosen?.modelId || fam.id,
+      reasoningEffort: chosen?.reasoningEffort || '',
+    };
+  }
+
+  function renderModelOptions(engine, selectedModel = '', { includeDefaultLabel = true } = {}) {
+    const bucket = state.engineModels?.[engine] || { defaultModel: '', models: [] };
+    const cfgDefault = state.config?.defaultModels?.[engine] || bucket.defaultModel || '';
+    const models = Array.isArray(bucket.models) ? bucket.models : [];
+    const defaultText = includeDefaultLabel
+      ? (cfgDefault ? `默认（${cfgDefault}）` : '默认（沿用本机 CLI）')
+      : (cfgDefault ? `沿用自动默认（${cfgDefault}）` : '沿用本机 CLI 默认');
+    const items = [`<option value="" ${!selectedModel ? 'selected' : ''}>${esc(defaultText)}</option>`];
+    const hasSelected = !selectedModel || models.some((m) => m.id === selectedModel);
+    if (!hasSelected) {
+      items.push(`<option value="${esc(selectedModel)}" selected>${esc(selectedModel)}</option>`);
+    }
+    for (const m of models) {
+      items.push(`<option value="${esc(m.id)}" ${m.id === selectedModel ? 'selected' : ''}>${esc(m.label || m.id)}</option>`);
+    }
+    return items.join('');
+  }
+
   // 待办只聚合已加入待办（inInbox === true）且未归档的任务，并包含 running 实时执行态！
   function getInboxTasks() {
     return state.tasks.filter((t) => t.inInbox && t.status !== 'archived');
@@ -371,7 +479,7 @@
     const inboxCount = getInboxTasks().length;
     els.inboxBadge.textContent = String(inboxCount);
     els.inboxBadge.hidden = inboxCount === 0;
-    const hasRunning = state.tasks.some((t) => t.status === 'running');
+    const hasRunning = state.tasks.some((t) => t.status === 'running' || t.status === 'queued');
     els.runningDot.hidden = !hasRunning;
   }
 
@@ -421,9 +529,42 @@
     }
 
     const engineSelect = q('#engineSelect');
+    const familySelect = q('#modelFamilySelect');
+    const levelSelect = q('#modelLevelSelect');
+    const syncLevelControl = (eng, famId, preferredLevel = '') => {
+      if (!levelSelect) return;
+      levelSelect.innerHTML = renderModelLevelOptions(eng, famId, preferredLevel);
+      levelSelect.disabled = !famId || levelSelect.options.length <= 1;
+      levelSelect.closest('.picker-pill')?.classList.toggle('is-disabled', levelSelect.disabled);
+    };
     if (engineSelect) {
       engineSelect.onchange = () => {
-        task.engine = engineSelect.value;
+        const nextEng = engineSelect.value === 'codex' ? 'codex' : 'agy';
+        task.engine = nextEng;
+        delete state.modelFamilyDrafts[task.id];
+        delete state.modelLevelDrafts[task.id];
+        delete state.modelDrafts[task.id];
+        if (familySelect) {
+          familySelect.innerHTML = renderModelFamilyOptions(nextEng, '');
+        }
+        syncLevelControl(nextEng, '', '');
+      };
+    }
+    if (familySelect) {
+      familySelect.onchange = () => {
+        const curEng = engineSelect?.value === 'codex' ? 'codex' : (task.engine === 'codex' ? 'codex' : 'agy');
+        const famId = familySelect.value;
+        state.modelFamilyDrafts[task.id] = famId;
+        delete state.modelLevelDrafts[task.id];
+        syncLevelControl(curEng, famId, '');
+        if (levelSelect) {
+          state.modelLevelDrafts[task.id] = levelSelect.value;
+        }
+      };
+    }
+    if (levelSelect) {
+      levelSelect.onchange = () => {
+        state.modelLevelDrafts[task.id] = levelSelect.value;
       };
     }
 
@@ -553,23 +694,32 @@
       state.pendingAction = true;
       try {
         const chosenEngine = q('#engineSelect')?.value || task.engine || 'agy';
+        const chosenFam = q('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
+        const chosenLv = q('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
+        const { model: chosenModel, reasoningEffort } = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
         const chosenRepo = q('#repoSelect')?.value || task.repoId;
         const note = state.constraintDrafts[task.id] ?? task.constraintNote ?? '';
         const latestPlan = Array.isArray(state.planDrafts[task.id])
           ? state.planDrafts[task.id].map((s) => String(s || '').trim()).filter(Boolean)
           : (task.plan || []);
-        await api(`/api/tasks/${encodeURIComponent(task.id)}/authorize`, {
+        const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/authorize`, {
           method: 'POST',
           body: JSON.stringify({
             mode,
             engine: chosenEngine,
+            model: chosenModel,
+            reasoningEffort,
             repoId: chosenRepo,
             constraintNote: note,
             plan: latestPlan,
           }),
         });
         delete state.planDrafts[task.id];
-        toast(mode === 'analyze' ? `已让 ${chosenEngine.toUpperCase()} 只读查代码并拟定方案` : `已确认开发，${chosenEngine.toUpperCase()} 正在隔离分支执行`);
+        if (r.queued) {
+          toast(`当前并发已满，已加入排队（第 ${r.queuePosition || 1} 位），前序完成后自动启动`);
+        } else {
+          toast(mode === 'analyze' ? `已让 ${chosenEngine.toUpperCase()} 只读查代码并拟定方案` : `已确认开发，${chosenEngine.toUpperCase()} 正在隔离分支执行`);
+        }
         await loadState(true);
       } catch (err) {
         toast(err.message, 'error');
@@ -607,10 +757,18 @@
 
     const correctBtn = q('#correctBtn');
     if (correctBtn) {
-      correctBtn.onclick = () => openCorrectModal(task, {
-        engine: q('#engineSelect')?.value || task.engine || 'agy',
-        repoId: q('#repoSelect')?.value || task.repoId,
-      });
+      correctBtn.onclick = () => {
+        const chosenEngine = q('#engineSelect')?.value || task.engine || 'agy';
+        const chosenFam = q('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
+        const chosenLv = q('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
+        const { model, reasoningEffort } = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+        openCorrectModal(task, {
+          engine: chosenEngine,
+          model,
+          reasoningEffort,
+          repoId: q('#repoSelect')?.value || task.repoId,
+        });
+      };
     }
 
     const doFinish = async (reason) => {
@@ -645,8 +803,8 @@
     if (stopBtn) {
       stopBtn.onclick = async () => {
         try {
-          await api(`/api/tasks/${encodeURIComponent(task.id)}/stop`, { method: 'POST' });
-          toast('已中止任务并清理隔离工作区');
+          const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/stop`, { method: 'POST' });
+          toast(r.canceledQueue ? '已取消排队' : '已中止任务并清理隔离工作区');
           await loadState(true);
         } catch (err) {
           toast(err.message, 'error');
@@ -670,14 +828,6 @@
         toast(ok ? `已复制分支：${task.pr.branch}` : '复制失败，请手动选中后按 ⌘C', ok ? 'info' : 'error');
       };
     }
-
-    const copyReplyBtn = q('#copyReplyBtn');
-    if (copyReplyBtn) {
-      copyReplyBtn.onclick = async () => {
-        const ok = await copyText(analysis?.replyDraft || '');
-        toast(ok ? '已复制回复草稿' : '复制失败，请手动选中后按 ⌘C', ok ? 'info' : 'error');
-      };
-    }
   }
 
   function openCorrectModal(task, overrides = {}) {
@@ -693,12 +843,18 @@
       onConfirm: async (feedback) => {
         try {
           const chosenEngine = overrides.engine || task.engine || 'agy';
+          const chosenModel = overrides.model || '';
+          const chosenEffort = overrides.reasoningEffort || '';
           const chosenRepo = overrides.repoId || task.repoId;
           const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/correct`, {
             method: 'POST',
-            body: JSON.stringify({ feedback, engine: chosenEngine, repoId: chosenRepo }),
+            body: JSON.stringify({ feedback, engine: chosenEngine, model: chosenModel, reasoningEffort: chosenEffort, repoId: chosenRepo }),
           });
-          toast(r.mode === 'revise_pr' ? '已生成修订方案，请确认开发' : '已按纠正意见让 AI 重新查代码');
+          toast(
+            r.mode === 'revise_pr'
+              ? '已生成修订方案，请确认开发'
+              : (r.queued ? `已加入排队（第 ${r.queuePosition || 1} 位），前序完成后重查` : '已按纠正意见让 AI 重新查代码')
+          );
           await loadState(true);
         } catch (err) {
           toast(err.message, 'error');
@@ -733,8 +889,8 @@
       );
     }
 
-    const colTodo = filtered.filter((t) => !['running', 'failed', 'plan_ready', 'pending_review'].includes(t.status));
-    const colRunning = filtered.filter((t) => t.status === 'running' || t.status === 'failed');
+    const colTodo = filtered.filter((t) => !['queued', 'running', 'failed', 'plan_ready', 'pending_review'].includes(t.status));
+    const colRunning = filtered.filter((t) => t.status === 'queued' || t.status === 'running' || t.status === 'failed');
     const colDone = filtered.filter((t) => t.status === 'plan_ready' || t.status === 'pending_review');
 
     const dtConnected = Boolean(state.dingtalkStatus?.connected);
@@ -764,7 +920,11 @@
           footActions = `<button class="kanban-btn primary" data-card-analyze="${esc(t.id)}" type="button">▷ 启动 AI</button>`;
         }
       } else if (colKey === 'running') {
-        if (t.status === 'running') {
+        if (t.status === 'queued') {
+          midHtml = `<span class="kanban-status-pill is-running" data-stage-id="${esc(t.id)}"><span class="status-dot dot-indigo"></span>${esc(t.runStage || '排队等待中…')}</span>`;
+          footLeft = `${esc((t.engine || 'agy').toUpperCase())}${t.model ? ` · ${esc(t.model)}` : ''}`;
+          footActions = `<button class="kanban-btn" data-card-stop="${esc(t.id)}" type="button">取消排队</button>`;
+        } else if (t.status === 'running') {
           const startedIso = getRunningStartIso(t);
           midHtml = `<span class="kanban-status-pill is-running" data-stage-id="${esc(t.id)}"><span class="status-dot dot-indigo"></span>${esc(t.runStage || 'AI 执行中…')}</span>`;
           footLeft = `<span data-elapsed-since="${esc(startedIso || '')}">${formatElapsed(startedIso)}</span>`;
@@ -810,7 +970,7 @@
               ${srcBadge}
               <span class="kanban-card-id">${esc(t.id)}</span>
             </div>
-            ${t.status === 'running' ? '<span class="status-dot dot-indigo" title="后台执行中"></span>' : ''}
+            ${t.status === 'running' || t.status === 'queued' ? `<span class="status-dot dot-indigo" title="${t.status === 'queued' ? '排队中' : '后台执行中'}"></span>` : ''}
           </div>
           <div class="kanban-card-title">${esc(t.title)}</div>
           <div class="kanban-card-meta">
@@ -955,15 +1115,17 @@
           return;
         }
         try {
-          await api(`/api/tasks/${encodeURIComponent(id)}/authorize`, {
+          const r = await api(`/api/tasks/${encodeURIComponent(id)}/authorize`, {
             method: 'POST',
             body: JSON.stringify({
               mode: 'analyze',
               engine: tk.engine || state.config?.defaultEngine || 'agy',
+              model: tk.model || '',
+              reasoningEffort: tk.reasoningEffort || '',
               repoId: tk.repoId,
             }),
           });
-          toast('已启动 AI 只读查代码并拟定方案');
+          toast(r.queued ? `当前并发已满，已加入排队（第 ${r.queuePosition || 1} 位）` : '已启动 AI 只读查代码并拟定方案');
           await loadState(true);
         } catch (err) {
           toast(err.message, 'error');
@@ -975,8 +1137,8 @@
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         try {
-          await api(`/api/tasks/${encodeURIComponent(btn.dataset.cardStop)}/stop`, { method: 'POST' });
-          toast('已中止任务并清理隔离工作区');
+          const r = await api(`/api/tasks/${encodeURIComponent(btn.dataset.cardStop)}/stop`, { method: 'POST' });
+          toast(r.canceledQueue ? '已取消排队' : '已中止任务并清理隔离工作区');
           await loadState(true);
         } catch (err) {
           toast(err.message, 'error');
@@ -1080,11 +1242,6 @@
       tier1Html += `<div class="risk-banner" style="margin-bottom:16px">安全红线拦截：命中敏感操作（${esc((task.riskReasons || []).join('、'))}）。系统禁止 AI 自动执行或改库，请人工处理后点「结束」归档。</div>`;
     }
 
-    if (corrections.length > 0 && task.status !== 'archived') {
-      const latest = corrections[corrections.length - 1];
-      tier1Html += `<div class="correction-note" style="margin-bottom:16px">最近一次纠正意见：${esc(latest.feedback)}</div>`;
-    }
-
     if (task.externalNotice && task.status !== 'archived') {
       tier1Html += `<div class="risk-banner" style="margin-bottom:16px">${esc(task.externalNotice)}</div>`;
     }
@@ -1098,6 +1255,14 @@
           <span style="margin-left:auto;font-size:12px;font-weight:500" data-elapsed-since="${esc(startedIso || '')}">${formatElapsed(startedIso)}</span>
         </div>
       `;
+    } else if (task.status === 'queued') {
+      tier1Html += `
+        <div class="live-stage-bar" id="liveStageBar">
+          <span class="status-dot dot-indigo"></span>
+          <span>${esc(task.runStage || '排队等待中…')}</span>
+          <span style="margin-left:auto;font-size:12px;font-weight:500">${esc(engineVal.toUpperCase())}${task.model ? ` · ${esc(task.model)}` : ''}</span>
+        </div>
+      `;
     } else if (task.lastError || (task.stopReason && !(task.externalNotice && task.externalState === 'terminated')) || (task.status === 'failed' && task.failedWorktreePath)) {
       const mainMsg = task.lastError ? `执行失败：${task.lastError}` : (task.stopReason || '');
       const showRetainedHint = Boolean(
@@ -1107,13 +1272,6 @@
         <div class="risk-banner" style="margin-bottom:16px">
           ${mainMsg ? `<div>${esc(mainMsg)}</div>` : ''}
           ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止或归档时自动清理）</div>` : ''}
-        </div>
-      `;
-    } else if (task.status === 'plan_ready' && analysis) {
-      tier1Html += `
-        <div class="drawer-conclusion-card">
-          <div class="drawer-conclusion-label">AI 核心结论</div>
-          <div class="drawer-conclusion-text">${formatRichInline(analysis.headline)}</div>
         </div>
       `;
     } else if (task.status === 'pending_review' && task.pr) {
@@ -1139,49 +1297,48 @@
       `;
     }
 
-    // 第二层：高可读 AI 建议方案卡 + 代码位置 + 回复草稿（无独立原始需求框、无执行日志）
+    // 第二层：一体化「AI 核心结论 + 建议方案」主卡片 + 代码位置 + 回复草稿
     let tier2Html = '';
     if (task.status === 'plan_ready' && analysis) {
       const currentPlan = Array.isArray(state.planDrafts[task.id])
         ? state.planDrafts[task.id]
         : (Array.isArray(task.plan) ? [...task.plan] : []);
       tier2Html += `
-        <div class="plan-card" id="planEditor">
-          <div class="plan-card-head">
-            <div class="plan-card-title-wrap">
-              <span class="plan-card-title">AI 建议方案</span>
-              ${task.planVersion > 0 ? `<span class="plan-version-pill">v${task.planVersion}</span>` : ''}
+        <div class="ai-proposal-card" id="planEditor">
+          <div class="ai-proposal-conclusion">
+            <div class="ai-proposal-conclusion-head">
+              <div class="plan-card-title-wrap">
+                <span class="ai-proposal-badge">AI 核心结论</span>
+                ${task.planVersion > 0 ? `<span class="plan-version-pill">v${task.planVersion}</span>` : ''}
+              </div>
+              <span class="plan-card-tip"><span id="planSaveHint"></span>点任意步骤可直接改</span>
             </div>
-            <span class="plan-card-tip"><span id="planSaveHint"></span>点任意步骤可直接改</span>
+            <div class="ai-proposal-conclusion-text">${formatRichInline(analysis.headline)}</div>
           </div>
-          <div class="plan-step-list">
-            ${currentPlan.map((step, idx) => {
-              const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
-              return `
-                <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
-                  <span class="plan-step-badge">${idx + 1}</span>
-                  ${isEditing
-                    ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
-                    : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
-                  <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
-                </div>
-              `;
-            }).join('')}
+          <div class="ai-proposal-steps">
+            <div class="ai-proposal-steps-label">建议执行步骤</div>
+            <div class="plan-step-list">
+              ${currentPlan.map((step, idx) => {
+                const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
+                return `
+                  <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
+                    <span class="plan-step-badge">${idx + 1}</span>
+                    ${isEditing
+                      ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
+                      : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
+                    <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+            <button class="plan-add-btn" id="addPlanStepBtn" type="button">+ 添加步骤</button>
           </div>
-          <button class="plan-add-btn" id="addPlanStepBtn" type="button">+ 添加步骤</button>
         </div>
         <div class="drawer-tier-section">
           <div class="section-head"><span class="section-label">代码位置与排查依据</span></div>
           <ol class="plan-list">
             ${(analysis.facts || []).map((f) => `<li>${formatRichInline(f)}</li>`).join('')}
           </ol>
-        </div>
-        <div class="drawer-tier-section">
-          <div class="section-head">
-            <span class="section-label">可复制回复草稿</span>
-            <button class="diff-toggle" id="copyReplyBtn" type="button">复制草稿</button>
-          </div>
-          <div class="reply-draft-box">${esc(analysis.replyDraft || '')}</div>
         </div>
       `;
     } else if (task.status === 'pending_review' && task.pr) {
@@ -1211,24 +1368,49 @@
     // 底部操作栏
     const iconCode = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>`;
     const iconPR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><path d="M13 6h3a2 2 0 0 1 2 2v7"></path><line x1="6" y1="9" x2="6" y2="21"></line></svg>`;
+    const draftFamily = state.modelFamilyDrafts[task.id] ?? '';
+    const draftLevel = state.modelLevelDrafts[task.id] ?? '';
+    const levelOptsHtml = renderModelLevelOptions(engineVal, draftFamily, draftLevel);
+    const levelDisabled = !draftFamily || (levelOptsHtml.match(/<option/g) || []).length <= 1;
     const enginePicker = `
-      <div class="engine-select-wrap">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"></path>
-        </svg>
-        <select class="engine-select" id="engineSelect" aria-label="选择执行引擎">
-          <option value="agy" ${engineVal === 'agy' ? 'selected' : ''}>AGY</option>
-          <option value="codex" ${engineVal === 'codex' ? 'selected' : ''}>Codex</option>
-        </select>
-        <svg class="engine-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="6 9 12 15 18 9"></polyline>
-        </svg>
+      <div class="engine-picker-pills">
+        <div class="picker-pill">
+          <svg class="picker-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"></path>
+          </svg>
+          <select class="picker-pill-select" id="engineSelect" aria-label="选择执行引擎">
+            <option value="agy" ${engineVal === 'agy' ? 'selected' : ''}>AGY</option>
+            <option value="codex" ${engineVal === 'codex' ? 'selected' : ''}>Codex</option>
+          </select>
+          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </div>
+        <div class="picker-pill">
+          <select class="picker-pill-select picker-pill-family" id="modelFamilySelect" aria-label="选择模型">
+            ${renderModelFamilyOptions(engineVal, draftFamily)}
+          </select>
+          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </div>
+        <div class="picker-pill ${levelDisabled ? 'is-disabled' : ''}">
+          <select class="picker-pill-select picker-pill-level" id="modelLevelSelect" aria-label="选择思考强度" ${levelDisabled ? 'disabled' : ''}>
+            ${levelOptsHtml}
+          </select>
+          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </div>
       </div>
     `;
 
     let footerLeft = enginePicker;
     let footerActions = '';
-    if (task.status === 'running') {
+    if (task.status === 'queued') {
+      footerLeft = `<span class="footer-hint">排队中，关闭抽屉不影响队列</span>`;
+      footerActions = `<button class="btn btn-secondary" id="stopBtn" type="button">取消排队</button>`;
+    } else if (task.status === 'running') {
       footerLeft = `<span class="footer-hint">后台执行中，关闭抽屉不影响运行</span>`;
       footerActions = `<button class="btn btn-danger" id="stopBtn" type="button">中止任务</button>`;
     } else if (task.highRisk) {
@@ -1272,7 +1454,7 @@
         ${tier2Html}
       </div>
       <div class="drawer-footer">
-        <div class="drawer-footer-wrap">
+        <div class="drawer-footer-wrap ${footerLeft === enginePicker ? 'is-stacked' : ''}">
           <div class="footer-left">${footerLeft}</div>
           <div class="footer-actions">${footerActions}</div>
         </div>
@@ -2132,14 +2314,79 @@
 
           <div class="panel-card">
             <div class="panel-card-head">
-              <span class="panel-card-title">Azure DevOps 关联状态</span>
-              <span class="status-pill-plain"><span class="status-dot ${az?.configured ? 'dot-green' : 'dot-amber'}"></span>${az?.configured ? '已关联本机 az CLI' : '未检测'}</span>
+              <span class="panel-card-title">Azure DevOps 账号登录</span>
+              <span class="status-pill-plain">
+                <span class="status-dot ${az?.loggedIn ? 'dot-green' : (az?.tokenExpired || az?.cliInstalled ? 'dot-amber' : 'dot-red')}"></span>
+                ${az?.loggedIn
+                  ? `已登录${az?.user ? `（${esc(az.user)}）` : ''}`
+                  : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled ? '未登录 Azure' : '未检测到 az CLI'))}
+              </span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              ${az?.loggedIn
+                ? `
+                  <button class="btn btn-secondary btn-sm" id="azLogoutBtn" type="button">退出登录</button>
+                  <button class="btn btn-secondary btn-sm" id="azLoginBtn" type="button">重新登录</button>
+                `
+                : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button">浏览器登录 Azure</button>`}
+              <button class="btn btn-secondary btn-sm" id="azRefreshBtn" type="button">检测状态</button>
+              ${(az?.organization || cfg.azure?.organization)
+                ? `<span style="font-size:12.5px;color:var(--text-subtle);margin-left:auto">已关联：${esc(az?.organization || cfg.azure?.organization)}${(az?.project || cfg.azure?.project) ? ` / ${esc(az?.project || cfg.azure?.project)}` : ''}</span>`
+                : ''}
+            </div>
+            ${az?.loggedIn && ((az.organizations || []).length > 1 || (az.projects || []).length > 1) ? `
+              <div class="form-grid" style="margin-top:12px">
+                ${(az.organizations || []).length > 1 ? `
+                  <div class="field">
+                    <label>选择组织</label>
+                    <select id="azOrgSelect">
+                      ${az.organizations.map((o) => `<option value="${esc(o.url)}" ${o.url === (az.organization || cfg.azure?.organization) ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}
+                    </select>
+                  </div>` : ''}
+                ${(az.projects || []).length > 1 ? `
+                  <div class="field">
+                    <label>选择项目</label>
+                    <select id="azProjectSelect">
+                      ${az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+                    </select>
+                  </div>` : ''}
+                <div class="field" style="display:flex;align-items:flex-end">
+                  <button class="btn btn-primary btn-sm" id="saveAzPickBtn" type="button">应用所选</button>
+                </div>
+              </div>
+            ` : ''}
+            ${az?.error ? `<div style="margin-top:8px;font-size:12px;color:var(--text-subtle)">${esc(az.error)}</div>` : ''}
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-head">
+              <span class="panel-card-title">AI 引擎、模型与并发</span>
+              <button class="btn btn-secondary btn-sm" id="refreshModelsBtn" type="button">刷新本机模型</button>
             </div>
             <div class="form-grid">
-              <div class="field"><label>组织</label><input value="${esc(az?.organization || cfg.azure?.organization || '未配置')}" readonly /></div>
-              <div class="field"><label>默认项目</label><input value="${esc(az?.project || cfg.azure?.project || '未配置')}" readonly /></div>
-              <div class="field"><label>迭代团队（Team）</label><input id="azTeamInput" value="${esc(cfg.azure?.team || '')}" placeholder="留空自动取项目默认 Team" /></div>
-              <div class="field" style="display:flex;align-items:flex-end"><button class="btn btn-secondary btn-sm" id="saveAzTeamBtn" type="button">保存团队</button></div>
+              <div class="field">
+                <label>默认执行引擎</label>
+                <select id="defaultEngineSel">
+                  <option value="agy" ${(cfg.defaultEngine || 'agy') === 'agy' ? 'selected' : ''}>AGY</option>
+                  <option value="codex" ${cfg.defaultEngine === 'codex' ? 'selected' : ''}>Codex</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>最大并发任务数（1~5，超出自动排队）</label>
+                <input id="maxConcurrentInput" type="number" min="1" max="5" value="${esc(cfg.maxConcurrentRuns || 2)}" />
+              </div>
+              <div class="field">
+                <label>AGY 默认模型（${state.engineModels?.agy?.source === 'cli' ? `已探测 ${state.engineModels.agy.models.length} 个` : '兜底列表'}）</label>
+                <select id="defaultAgyModelSel">${renderModelOptions('agy', cfg.defaultModels?.agy || '', { includeDefaultLabel: false })}</select>
+              </div>
+              <div class="field">
+                <label>Codex 默认模型（${state.engineModels?.codex?.source === 'cache' ? `已探测 ${state.engineModels.codex.models.length} 个` : '兜底列表'}）</label>
+                <select id="defaultCodexModelSel">${renderModelOptions('codex', cfg.defaultModels?.codex || '', { includeDefaultLabel: false })}</select>
+              </div>
+            </div>
+            <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+              <button class="btn btn-primary btn-sm" id="saveEngineCfgBtn" type="button">保存引擎配置</button>
+              <span style="font-size:12px;color:var(--text-subtle)">单个任务可在抽屉底部临时切换模型</span>
             </div>
           </div>
 
@@ -2192,6 +2439,8 @@
               <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存配置</button>
               <button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">${state.dingtalkStatus?.connected ? ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '停止自动轮询' : '断开连接') : ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '开启自动轮询' : '连接钉钉')}</button>
               <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步 OA</button>
+              <button class="btn btn-secondary btn-sm" id="exportDtBundleBtn" type="button">导出团队配置</button>
+              <button class="btn btn-secondary btn-sm" id="importDtBundleBtn" type="button">导入团队配置</button>
               ${cfg.dingtalk?.lastSyncAt ? `<span style="font-size:12px;color:var(--text-subtle);margin-left:auto">上次同步：${relTime(cfg.dingtalk.lastSyncAt)}</span>` : ''}
             </div>
           </div>
@@ -2232,12 +2481,174 @@
       };
     });
 
-    document.getElementById('saveAzTeamBtn').onclick = async () => {
-      const team = document.getElementById('azTeamInput').value.trim();
-      if (!team) return toast('请填写团队名称', 'error');
-      await api('/api/config', { method: 'PUT', body: JSON.stringify({ azure: { team } }) });
-      toast('Azure 团队已保存');
-      await loadState(true);
+    const azLogoutBtn = document.getElementById('azLogoutBtn');
+    if (azLogoutBtn) {
+      azLogoutBtn.onclick = async () => {
+        azLogoutBtn.disabled = true;
+        azLogoutBtn.textContent = '退出中';
+        try {
+          const r = await api('/api/azure/logout', { method: 'POST' });
+          state.azureStatus = r.status;
+          toast('已退出 Azure 登录并清除本地关联');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          azLogoutBtn.disabled = false;
+          azLogoutBtn.textContent = '退出登录';
+        }
+      };
+    }
+
+    const azOrgSel = document.getElementById('azOrgSelect');
+    if (azOrgSel) {
+      azOrgSel.onchange = () => {
+        const projSel = document.getElementById('azProjectSelect');
+        const curOrg = (az?.organization || cfg.azure?.organization || '').replace(/\/+$/, '').toLowerCase();
+        const nextOrg = azOrgSel.value.replace(/\/+$/, '').toLowerCase();
+        if (projSel && nextOrg !== curOrg) {
+          projSel.innerHTML = '<option value="">切换组织后请先点「应用所选」</option>';
+          projSel.disabled = true;
+        } else if (projSel && (az?.projects || []).length > 0) {
+          projSel.innerHTML = az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('');
+          projSel.disabled = false;
+        }
+      };
+    }
+
+    const saveAzPickBtn = document.getElementById('saveAzPickBtn');
+    if (saveAzPickBtn) {
+      saveAzPickBtn.onclick = async () => {
+        const organization = document.getElementById('azOrgSelect')?.value || '';
+        const projSel = document.getElementById('azProjectSelect');
+        const project = projSel && !projSel.disabled ? (projSel.value || '') : '';
+        try {
+          const r = await api('/api/azure/configure', {
+            method: 'POST',
+            body: JSON.stringify({ organization, project }),
+          });
+          state.azureStatus = r.status;
+          toast('已切换并关联所选 Azure 组织/项目');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+
+    document.getElementById('azLoginBtn').onclick = async () => {
+      try {
+        const r = await api('/api/azure/login', { method: 'POST' });
+        toast(r.message || '已在浏览器打开 Azure 登录页');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    document.getElementById('azRefreshBtn').onclick = async () => {
+      const btn = document.getElementById('azRefreshBtn');
+      btn.disabled = true;
+      btn.textContent = '检测中';
+      try {
+        state.azureStatus = await api('/api/azure/status');
+        toast(
+          state.azureStatus.loggedIn
+            ? '已检测到 Azure 登录状态'
+            : (state.azureStatus.tokenExpired ? 'Azure 登录已过期，请重新登录' : '尚未完成 Azure 登录'),
+          state.azureStatus.loggedIn ? 'info' : 'error'
+        );
+        renderDetail();
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '检测状态';
+      }
+    };
+
+    document.getElementById('refreshModelsBtn').onclick = async () => {
+      const btn = document.getElementById('refreshModelsBtn');
+      btn.disabled = true;
+      btn.textContent = '刷新中';
+      try {
+        const ok = await loadEngineModels(true);
+        if (!ok) {
+          toast('刷新本机模型失败，请检查服务端状态', 'error');
+        } else {
+          toast(`已刷新模型列表（AGY ${state.engineModels.agy.models.length} / Codex ${state.engineModels.codex.models.length}）`);
+        }
+        renderDetail();
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '刷新本机模型';
+      }
+    };
+
+    document.getElementById('saveEngineCfgBtn').onclick = async () => {
+      const defaultEngine = document.getElementById('defaultEngineSel').value;
+      const maxConcurrentRuns = Math.min(5, Math.max(1, Number(document.getElementById('maxConcurrentInput').value) || 2));
+      const defaultModels = {
+        agy: document.getElementById('defaultAgyModelSel').value,
+        codex: document.getElementById('defaultCodexModelSel').value,
+      };
+      try {
+        await api('/api/config', {
+          method: 'PUT',
+          body: JSON.stringify({ defaultEngine, maxConcurrentRuns, defaultModels }),
+        });
+        toast('AI 引擎、模型与并发设置已保存');
+        await loadState(true);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    document.getElementById('exportDtBundleBtn').onclick = async () => {
+      try {
+        const r = await api('/api/dingtalk/export-bundle', { method: 'POST' });
+        openModal({
+          title: '导出钉钉团队配置',
+          desc: '警告：该配置串包含企业应用 Secret，仅限团队内部私发，切勿公开发布！已自动剔除你的个人 UserID。点击「复制并关闭」后才会写入剪贴板。',
+          withInput: true,
+          initialValue: r.bundle,
+          readOnly: true,
+          confirmText: '复制并关闭',
+          onConfirm: async (val) => {
+            const copied = await copyText(val);
+            toast(copied ? '已复制团队配置串' : '复制失败，请手动选中后按 ⌘C', copied ? 'info' : 'error');
+          },
+        });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    document.getElementById('importDtBundleBtn').onclick = () => {
+      openModal({
+        title: '导入钉钉团队配置',
+        desc: '粘贴管理员发给你的 DEVDESK-DT1:... 配置串。导入不会覆盖你本机已填的个人 UserID。',
+        withInput: true,
+        placeholder: 'DEVDESK-DT1:...',
+        confirmText: '导入配置',
+        onConfirm: async (bundle) => {
+          try {
+            const r = await api('/api/dingtalk/import-bundle', {
+              method: 'POST',
+              body: JSON.stringify({ bundle }),
+            });
+            toast(
+              r.hasApproverUserId
+                ? '团队配置已导入（保留了你现有的个人 UserID）'
+                : '团队配置已导入，请点击「手机号查 ID」填入你的钉钉 UserID'
+            );
+            await loadState(true);
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        },
+      });
     };
 
     const collectDtPayload = () => {
@@ -2497,6 +2908,7 @@
 
   loadState(false).then(() => {
     loadAzureStatus();
+    loadEngineModels();
     connectEvents();
   });
 })();

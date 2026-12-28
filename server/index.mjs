@@ -8,18 +8,28 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 import {
+  appendTaskConversation,
   detectHighRisk,
   getSafeConfig,
   loadConfig,
   loadState,
+  readTaskConversation,
   sanitizeRepos,
   saveConfig,
   saveState,
 } from './store.mjs';
 import { createSeedState } from './seed.mjs';
-import { getAzureStatus, fetchAzureSprintBoard, updateAzureWorkItemState } from './azure.mjs';
-import { DingTalkStreamClient } from './dingtalk.mjs';
-import { cleanupTaskWorktree, getRepoFingerprint, notifyMacOS, resolveGitRoots, startTaskRun, stopTaskRun } from './runner.mjs';
+import {
+  configureAzureDefaults,
+  fetchAzureSprintBoard,
+  getAzureStatus,
+  triggerAzureLogin,
+  triggerAzureLogout,
+  updateAzureWorkItemState,
+} from './azure.mjs';
+import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
+import { isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
+import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, startTaskRun, stopTaskRun } from './runner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, '../ui');
@@ -118,8 +128,8 @@ async function recomputeTaskRisk(task, extraText = '') {
     task.highRisk = true;
     task.riskReasons = risks;
     task.stopReason = '命中高风险敏感词，禁止 AI 自动执行';
-    if (task.status === 'running') {
-      await stopTaskRun(task.id, () => state, persist, emit);
+    if (task.status === 'running' || task.status === 'queued') {
+      await stopTaskRun(task.id, () => state, persist, emit, () => config);
       task.stopReason = '更新后命中高风险敏感词，已自动中止并拦截';
     }
     if (newlyFlagged) {
@@ -347,8 +357,8 @@ const dingtalkClient = new DingTalkStreamClient({
   onExternalCanceled: async (externalId) => {
     const task = state.tasks.find((t) => t.externalId === externalId);
     if (!task || task.status === 'archived') return;
-    if (task.status === 'running') {
-      await stopTaskRun(task.id, () => state, persist, emit);
+    if (task.status === 'running' || task.status === 'queued') {
+      await stopTaskRun(task.id, () => state, persist, emit, () => config);
     }
     task.status = 'stopped';
     task.externalState = 'terminated';
@@ -585,7 +595,14 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 钉钉 Stream 连接 / 断开 / OA 同步 / 模板查询 / 手机号查 userId
+    // 本机 AI 引擎可用模型列表（AGY CLI 动态查询 + Codex 本地缓存）
+    if (method === 'GET' && pathname === '/api/engines/models') {
+      const force = url.searchParams.get('refresh') === '1';
+      const result = await listAllEngineModels(config, { force });
+      return json(res, 200, { ok: true, ...result });
+    }
+
+    // 钉钉 Stream 连接 / 断开 / OA 同步 / 模板查询 / 手机号查 userId / 团队配置导入导出
     if (method === 'POST' && pathname === '/api/dingtalk/connect') {
       const r = await dingtalkClient.connect();
       return json(res, r.ok ? 200 : 400, r);
@@ -609,19 +626,129 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'POST' && pathname === '/api/dingtalk/lookup-user') {
       const body = await readBody(req);
-      const r = await dingtalkClient.lookupUserIdByMobile(body.mobile);
-      return json(res, 200, { ok: true, ...r });
+      try {
+        const r = await dingtalkClient.lookupUserIdByMobile(body.mobile);
+        return json(res, 200, { ok: true, ...r });
+      } catch (err) {
+        return json(res, err.statusCode || 400, { ok: false, error: err.message || '查询钉钉 UserID 失败' });
+      }
+    }
+    if (method === 'POST' && pathname === '/api/dingtalk/export-bundle') {
+      try {
+        const bundle = encodeTeamBundle(config.dingtalk);
+        return json(res, 200, { ok: true, bundle });
+      } catch (err) {
+        return json(res, err.statusCode || 400, { ok: false, error: err.message || '导出团队配置失败' });
+      }
+    }
+    if (method === 'POST' && pathname === '/api/dingtalk/import-bundle') {
+      const body = await readBody(req);
+      try {
+        const imported = decodeTeamBundle(body.bundle);
+        const prev = config.dingtalk;
+        const clientChanged = prev.clientId !== imported.clientId;
+        const connChanged =
+          clientChanged ||
+          prev.syncMode !== imported.syncMode ||
+          prev.pollIntervalSec !== imported.pollIntervalSec;
+        const wasConnected = Boolean(dingtalkClient.getStatus().connected);
+        config.dingtalk = {
+          ...prev,
+          clientId: imported.clientId,
+          // 切换成新应用且导入串未携带 Secret 时，严禁沿用旧应用 Secret
+          clientSecret: imported.clientSecret || (clientChanged ? '' : prev.clientSecret),
+          syncMode: imported.syncMode,
+          processCodes: imported.processCodes,
+          onlyMyPendingTask: imported.onlyMyPendingTask,
+          pollIntervalSec: imported.pollIntervalSec,
+          lookbackDays: imported.lookbackDays,
+          // 保留接收方本机已有的 approverUserId / lastSyncAt / lastStatus
+          approverUserId: prev.approverUserId || '',
+        };
+        saveConfig(config);
+        if (wasConnected && connChanged) {
+          dingtalkClient.disconnect();
+          if (config.dingtalk.clientId && config.dingtalk.clientSecret && config.dingtalk.processCodes.length > 0) {
+            dingtalkClient.connect().catch(() => {});
+          }
+        }
+        emit('state:changed', { reason: 'config' });
+        return json(res, 200, {
+          ok: true,
+          hasApproverUserId: Boolean(config.dingtalk.approverUserId),
+          config: getSafeConfig(config),
+        });
+      } catch (err) {
+        return json(res, err.statusCode || 400, { ok: false, error: err.message || '导入团队配置失败' });
+      }
     }
 
-    // Azure 状态与 Sprint 同步
+    // Azure 状态、浏览器登录、配置写回与 Sprint 同步
     if (method === 'GET' && pathname === '/api/azure/status') {
       const status = await getAzureStatus();
       if (status.configured) {
         config.azure.organization = status.organization;
         config.azure.project = status.project;
         saveConfig(config);
+      } else if (status.cliInstalled && !status.organization && (config.azure.organization || config.azure.project)) {
+        config.azure.organization = '';
+        config.azure.project = '';
+        saveConfig(config);
       }
       return json(res, 200, status);
+    }
+    if (method === 'POST' && pathname === '/api/azure/configure') {
+      const body = await readBody(req);
+      const organization = typeof body.organization === 'string' ? body.organization.trim() : '';
+      const project = typeof body.project === 'string' ? body.project.trim() : '';
+      const team = typeof body.team === 'string' ? body.team.trim() : null;
+      const prevOrg = String(config.azure.organization || '').replace(/\/+$/, '').toLowerCase();
+      const orgChanged = Boolean(organization) && prevOrg && organization.replace(/\/+$/, '').toLowerCase() !== prevOrg;
+      try {
+        let status;
+        if (organization || project) {
+          status = await configureAzureDefaults({
+            organization,
+            project,
+            clearProject: orgChanged && !project,
+          });
+          config.azure.organization = status.organization || organization;
+          config.azure.project = orgChanged && !project ? '' : (status.project || project);
+        } else {
+          status = await getAzureStatus();
+        }
+        if (team !== null) {
+          config.azure.team = team;
+        } else if (orgChanged) {
+          config.azure.team = '';
+        }
+        saveConfig(config);
+        emit('state:changed', { reason: 'config' });
+        return json(res, 200, { ok: true, status, config: getSafeConfig(config) });
+      } catch (err) {
+        return json(res, err.statusCode || 400, { ok: false, error: err.message || '保存 Azure 配置失败' });
+      }
+    }
+    if (method === 'POST' && pathname === '/api/azure/login') {
+      try {
+        const r = await triggerAzureLogin();
+        return json(res, r.ok ? 200 : 400, r);
+      } catch (err) {
+        return json(res, 500, { ok: false, error: err.message || '启动 Azure 登录失败' });
+      }
+    }
+    if (method === 'POST' && pathname === '/api/azure/logout') {
+      try {
+        const r = await triggerAzureLogout();
+        config.azure.organization = '';
+        config.azure.project = '';
+        config.azure.team = '';
+        saveConfig(config);
+        emit('state:changed', { reason: 'config' });
+        return json(res, 200, { ok: true, status: r.status, config: getSafeConfig(config) });
+      } catch (err) {
+        return json(res, err.statusCode || 500, { ok: false, error: err.message || '退出 Azure 登录失败' });
+      }
     }
     if (method === 'GET' && pathname === '/api/azure/sprint') {
       const team = config.azure?.team || '';
@@ -655,11 +782,12 @@ const server = http.createServer(async (req, res) => {
             existing.parentId = item.parentId;
             existing.parentTitle = item.parentTitle;
             existing.webUrl = item.webUrl;
+            existing.organization = result.sprint?.organization || config.azure?.organization || existing.organization || '';
             if (!existing.analysisReady && !existing.pr && item.summary) {
               existing.summary = item.summary;
             }
             await recomputeTaskRisk(existing, `${item.title || ''}\n${item.summary || ''}`);
-            if (item.isArchived && existing.status !== 'archived' && existing.status !== 'running') {
+            if (item.isArchived && existing.status !== 'archived' && existing.status !== 'running' && existing.status !== 'queued') {
               existing.status = 'archived';
               existing.inInbox = false;
               existing.archivedAt = now;
@@ -678,6 +806,7 @@ const server = http.createServer(async (req, res) => {
           const risks = detectHighRisk(`${item.title}\n${item.summary}`);
           state.tasks.push({
             ...item,
+            organization: result.sprint?.organization || config.azure?.organization || '',
             source: 'azure',
             sourceLabel: item.shortType || 'Azure',
             type: 'develop',
@@ -724,11 +853,32 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, result);
     }
 
-    // 保存设置（仓库、钉钉凭证、默认引擎）
+    // 保存设置（仓库、钉钉凭证、默认引擎/模型、并发数、Azure 配置）
     if (method === 'PUT' && pathname === '/api/config') {
       const body = await readBody(req);
+      // 先完成全部字段校验，防止返回 400 前污染内存 config
+      const nextDefaultModels = { ...(config.defaultModels || { agy: '', codex: '' }) };
+      if (body.defaultModels && typeof body.defaultModels === 'object') {
+        for (const eng of ['agy', 'codex']) {
+          if (body.defaultModels[eng] !== undefined) {
+            const rawModel = String(body.defaultModels[eng] || '').trim();
+            if (rawModel && !isValidModelId(rawModel)) {
+              return json(res, 400, { ok: false, error: `${eng.toUpperCase()} 默认模型 ID 不合法` });
+            }
+            nextDefaultModels[eng] = rawModel;
+          }
+        }
+      }
+      const prevMaxConcurrent = Number(config.maxConcurrentRuns || 2);
       if (body.defaultEngine === 'agy' || body.defaultEngine === 'codex') {
         config.defaultEngine = body.defaultEngine;
+      }
+      if (body.defaultModels && typeof body.defaultModels === 'object') {
+        config.defaultModels = nextDefaultModels;
+      }
+      if (body.maxConcurrentRuns !== undefined && body.maxConcurrentRuns !== null && body.maxConcurrentRuns !== '') {
+        const num = Number(body.maxConcurrentRuns);
+        config.maxConcurrentRuns = Number.isFinite(num) ? Math.min(5, Math.max(1, Math.round(num))) : 2;
       }
       if (Array.isArray(body.repos)) {
         config.repos = sanitizeRepos(body.repos);
@@ -765,10 +915,19 @@ const server = http.createServer(async (req, res) => {
       if (body.azure?.prMode) {
         config.azure.prMode = body.azure.prMode === 'sandbox' ? 'sandbox' : 'auto';
       }
+      if (typeof body.azure?.organization === 'string') {
+        config.azure.organization = body.azure.organization.trim();
+      }
+      if (typeof body.azure?.project === 'string') {
+        config.azure.project = body.azure.project.trim();
+      }
       if (typeof body.azure?.team === 'string') {
         config.azure.team = body.azure.team.trim();
       }
       saveConfig(config);
+      if (config.maxConcurrentRuns > prevMaxConcurrent) {
+        drainQueue(() => config);
+      }
       emit('state:changed', { reason: 'config' });
       return json(res, 200, { ok: true, config: getSafeConfig(config) });
     }
@@ -785,6 +944,14 @@ const server = http.createServer(async (req, res) => {
       const targetState = String(body.state || '').trim();
       const targetColumn = String(body.column || '').trim();
       try {
+        const taskOrg = String(task.organization || '').replace(/\/+$/, '');
+        const currentOrg = String(config.azure?.organization || '').replace(/\/+$/, '');
+        if (taskOrg && currentOrg && taskOrg.toLowerCase() !== currentOrg.toLowerCase()) {
+          return json(res, 409, {
+            ok: false,
+            error: `该卡片属于旧组织（${taskOrg}），与当前组织（${currentOrg}）不一致，请先重新同步迭代`,
+          });
+        }
         const resAz = await updateAzureWorkItemState({
           workItemId: task.azureWorkItemId,
           workItemType: task.workItemType || (task.shortType === 'PBI' ? 'Product Backlog Item' : 'Task'),
@@ -793,6 +960,7 @@ const server = http.createServer(async (req, res) => {
           team: state.sprint?.team || config.azure?.team || '',
           iterationId: state.sprint?.id || '',
           columns: state.sprint?.columns || [],
+          organization: taskOrg || currentOrg,
         });
         const now = new Date().toISOString();
         const prevLabel = task.taskboardColumn || task.azureState || '未知';
@@ -826,6 +994,17 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         return json(res, err.statusCode || 400, { ok: false, error: err.message || '更新 Azure 状态失败' });
       }
+    }
+
+    // 读取单个任务的精简对话记录（按需读取，供后续回看每一步交互）
+    const convMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/conversation$/);
+    if (method === 'GET' && convMatch) {
+      const taskId = decodeURIComponent(convMatch[1]);
+      const task = state.tasks.find((t) => t.id === taskId);
+      if (!task) return json(res, 404, { ok: false, error: '任务不存在' });
+      const limit = Number(url.searchParams.get('limit') || 100);
+      const items = readTaskConversation(task.id, { limit });
+      return json(res, 200, { ok: true, taskId: task.id, count: items.length, items });
     }
 
     // 任务动作路由：/api/tasks/:id/:action
@@ -872,8 +1051,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'repo') {
-        if (task.activeRunId || task.status === 'running') {
-          return json(res, 409, { ok: false, error: '任务正在执行中，请先中止后再切换仓库' });
+        if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
+          return json(res, 409, { ok: false, error: '任务正在执行或排队中，请先中止或取消排队后再切换仓库' });
         }
         const repoId = String(body.repoId || '').trim();
         if (!config.repos.some((r) => r.id === repoId)) {
@@ -894,8 +1073,16 @@ const server = http.createServer(async (req, res) => {
             error: `高风险工单（${task.riskReasons.join('、')}）已硬拦截，禁止一键自动执行`,
           });
         }
-        if (task.activeRunId || task.status === 'running') {
-          return json(res, 409, { ok: false, error: '该任务已在执行中，请勿重复点击' });
+        if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
+          return json(res, 409, { ok: false, error: '该任务已在执行或排队中，请勿重复点击' });
+        }
+        const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+        if (requestedModel && !isValidModelId(requestedModel)) {
+          return json(res, 400, { ok: false, error: '模型 ID 不合法' });
+        }
+        const requestedEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
+        if (requestedEffort && !isValidReasoningEffort(requestedEffort)) {
+          return json(res, 400, { ok: false, error: '思考强度参数不合法' });
         }
         if (typeof body.repoId === 'string' && body.repoId.trim() !== '') {
           if (!config.repos.some((r) => r.id === body.repoId)) {
@@ -928,11 +1115,15 @@ const server = http.createServer(async (req, res) => {
             });
           }
         }
-        const engine = body.engine === 'codex' ? 'codex' : config.defaultEngine || 'agy';
+        const engine = (body.engine === 'agy' || body.engine === 'codex')
+          ? body.engine
+          : (config.defaultEngine === 'codex' ? 'codex' : 'agy');
         const r = startTaskRun({
           task,
           mode,
           engine,
+          model: requestedModel,
+          reasoningEffort: requestedEffort,
           getState: () => state,
           getConfig: () => config,
           persist,
@@ -945,11 +1136,19 @@ const server = http.createServer(async (req, res) => {
         if (task.highRisk) {
           return json(res, 403, { ok: false, error: '高风险工单禁止 AI 自动执行' });
         }
-        if (task.activeRunId || task.status === 'running') {
-          return json(res, 409, { ok: false, error: '该任务已在执行中，请勿重复操作' });
+        if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
+          return json(res, 409, { ok: false, error: '该任务已在执行或排队中，请勿重复操作' });
         }
         const feedback = String(body.feedback || '').trim();
         if (!feedback) return json(res, 400, { ok: false, error: '请填写纠正意见' });
+        const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+        if (requestedModel && !isValidModelId(requestedModel)) {
+          return json(res, 400, { ok: false, error: '模型 ID 不合法' });
+        }
+        const requestedEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
+        if (requestedEffort && !isValidReasoningEffort(requestedEffort)) {
+          return json(res, 400, { ok: false, error: '思考强度参数不合法' });
+        }
         if (typeof body.repoId === 'string' && config.repos.some((r) => r.id === body.repoId)) {
           invalidateAnalysisOnRepoChange(task, body.repoId);
         }
@@ -959,6 +1158,15 @@ const server = http.createServer(async (req, res) => {
           feedback,
           createdAt: new Date().toISOString(),
         });
+        const convSaved = appendTaskConversation(task.id, {
+          role: 'user',
+          kind: 'correction',
+          planVersion: task.planVersion || 0,
+          summary: feedback,
+        });
+        if (convSaved) {
+          task.conversationCount = (task.conversationCount || 0) + 1;
+        }
         state.logs.unshift({
           id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           taskId: task.id,
@@ -990,11 +1198,15 @@ const server = http.createServer(async (req, res) => {
         }
 
         // 方案阶段纠正 AI：立即带着纠正意见重新只读查代码出新版方案
-        const engine = body.engine === 'codex' ? 'codex' : task.engine || config.defaultEngine || 'agy';
+        const engine = (body.engine === 'agy' || body.engine === 'codex')
+          ? body.engine
+          : (task.engine === 'agy' || task.engine === 'codex' ? task.engine : (config.defaultEngine === 'codex' ? 'codex' : 'agy'));
         const r = startTaskRun({
           task,
           mode: 'analyze',
           engine,
+          model: requestedModel,
+          reasoningEffort: requestedEffort,
           getState: () => state,
           getConfig: () => config,
           persist,
@@ -1004,8 +1216,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'finish' || action === 'approve') {
-        if (task.status === 'running') {
-          await stopTaskRun(taskId, () => state, persist, emit);
+        if (task.status === 'running' || task.status === 'queued') {
+          await stopTaskRun(taskId, () => state, persist, emit, () => config);
         }
         await cleanupTaskWorktree(task);
         const reason = String(body.reason || (task.status === 'pending_review' ? '确认完成' : '已结束')).trim();
@@ -1045,7 +1257,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'stop') {
-        const r = await stopTaskRun(taskId, () => state, persist, emit);
+        const r = await stopTaskRun(taskId, () => state, persist, emit, () => config);
         return json(res, r.ok ? 200 : r.status || 400, r);
       }
 

@@ -2,13 +2,105 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { WORKTREES_DIR } from './store.mjs';
+import { WORKTREES_DIR, appendTaskConversation } from './store.mjs';
 import { createAzurePullRequest } from './azure.mjs';
 
 const execFileAsync = promisify(execFile);
 
 // 运行中的子进程句柄：taskId -> { runId, child, worktreePath, repoPath, canceled }
 const activeJobs = new Map();
+// 等待排队的任务（FIFO）：[{ taskId, runId, launch, getState, persist, emit }]
+const pendingQueue = [];
+let lastGetConfig = null;
+
+const MODEL_NAME_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+
+function sanitizeModel(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('-')) return '';
+  return MODEL_NAME_RE.test(s) ? s : '';
+}
+
+const VALID_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+function sanitizeReasoningEffort(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return VALID_REASONING_EFFORTS.has(s) ? s : '';
+}
+
+function resolveEffectiveModel(engine, mode, explicitModel, cfg) {
+  const fromParam = sanitizeModel(explicitModel);
+  if (fromParam) return fromParam;
+  const fromCfg = sanitizeModel(cfg?.defaultModels?.[engine]);
+  if (fromCfg) return fromCfg;
+  if (engine === 'agy') {
+    return mode === 'develop' ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium';
+  }
+  return '';
+}
+
+function getMaxConcurrentRuns(cfg) {
+  const val = cfg?.maxConcurrentRuns;
+  if (val === undefined || val === null || val === '') return 2;
+  const raw = Number(val);
+  return Number.isFinite(raw) ? Math.min(5, Math.max(1, Math.round(raw))) : 2;
+}
+
+function refreshQueuePositions(emit) {
+  for (let i = 0; i < pendingQueue.length; i += 1) {
+    const item = pendingQueue[i];
+    const state = item.getState?.();
+    const task = state?.tasks?.find((t) => t.id === item.taskId);
+    if (!task || task.status !== 'queued' || task.activeRunId !== item.runId) continue;
+    const stage = `排队等待中（前方 ${i} 个任务）`;
+    if (task.runStage !== stage) {
+      task.runStage = stage;
+      task.updatedAt = new Date().toISOString();
+      (emit || item.emit)?.('task:stage', { taskId: task.id, runId: item.runId, runStage: stage });
+    }
+  }
+}
+
+export function drainQueue(getConfig) {
+  const cfgGetter = typeof getConfig === 'function' ? getConfig : lastGetConfig;
+  const cfg = typeof cfgGetter === 'function' ? cfgGetter() : null;
+  const maxRuns = getMaxConcurrentRuns(cfg);
+  while (activeJobs.size < maxRuns && pendingQueue.length > 0) {
+    const item = pendingQueue.shift();
+    const state = item.getState?.();
+    const task = state?.tasks?.find((t) => t.id === item.taskId);
+    if (!task) continue;
+    if (task.status !== 'queued' || task.activeRunId !== item.runId) {
+      if (task.activeRunId === item.runId) {
+        task.activeRunId = null;
+        task.runStage = null;
+        item.persist?.();
+      }
+      continue;
+    }
+    if (task.highRisk) {
+      task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
+      task.activeRunId = null;
+      task.runStage = null;
+      task.stopReason = '排队期间命中高风险敏感词，已拦截出队';
+      task.updatedAt = new Date().toISOString();
+      addAuditLog(state, task, '系统', '出队拦截（高风险）', task.stopReason, 'warn');
+      item.persist?.();
+      item.emit?.('state:changed', { reason: 'blocked-high-risk', taskId: task.id });
+      continue;
+    }
+    const launched = item.launch(cfg);
+    if (!launched) continue;
+  }
+  refreshQueuePositions();
+}
+
+export function getRunnerConcurrencyState() {
+  return {
+    activeCount: activeJobs.size,
+    queuedCount: pendingQueue.length,
+    queuedTaskIds: pendingQueue.map((q) => q.taskId),
+  };
+}
 
 export function notifyMacOS(title, message) {
   const script = `on run argv\n  display notification (item 2 of argv) with title (item 1 of argv)\nend run`;
@@ -377,12 +469,25 @@ function addAuditLog(state, task, actor, action, summary, level = 'info') {
   return entry;
 }
 
-function spawnEngineProcess({ engine, enginePath, mode, cwd, extraDirs = [], prompt, onChunk, onRegister }) {
+function recordTurn(task, entry) {
+  const saved = appendTaskConversation(task.id, entry);
+  if (saved) {
+    task.conversationCount = (task.conversationCount || 0) + 1;
+  }
+  return saved;
+}
+
+function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEffort = '', cwd, extraDirs = [], prompt, onChunk, onRegister }) {
   return new Promise((resolve, reject) => {
+    const effectiveEffort = sanitizeReasoningEffort(reasoningEffort);
     let args;
     if (engine === 'codex') {
       const sandbox = mode === 'develop' ? 'workspace-write' : 'read-only';
-      args = ['exec', '-s', sandbox, '-C', cwd, prompt];
+      const effectiveModel = sanitizeModel(model);
+      args = ['exec'];
+      if (effectiveModel) args.push('-m', effectiveModel);
+      if (effectiveEffort) args.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
+      args.push('-s', sandbox, '-C', cwd, prompt);
     } else {
       // 会话级最小权限白名单（不改全局 settings.json，不开 --dangerously-skip-permissions）
       // 注意：agy 的 command(...) 按字面词前缀匹配，禁止写尾随 * 或放开 git -C
@@ -391,22 +496,31 @@ function spawnEngineProcess({ engine, enginePath, mode, cwd, extraDirs = [], pro
         'command(git ls-files)',
         'command(git status)',
         'command(git log)',
+        'command(git show)',
+        'command(git diff)',
+        'command(rg)',
         'command(ls)',
-        'command(find)',
         'command(grep)',
+        'command(cat)',
         'command(head)',
         'command(tail)',
         'command(wc)',
-        'command(sed)',
+        'command(pwd)',
+        'command(tree)',
+        'command(stat)',
+        'command(file)',
       ];
       const allowTools = mode === 'develop'
-        ? ['read_file(*)', 'write_file(*)', 'command(git diff)', ...readonlyCommands]
+        ? [...new Set(['read_file(*)', 'write_file(*)', 'command(git diff)', ...readonlyCommands])]
         : ['read_file(*)', ...readonlyCommands];
-      const model = mode === 'develop' ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium';
+      const effectiveModel = sanitizeModel(model) || (mode === 'develop' ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium');
+      const hasEffortSuffix = /-(low|medium|high|xhigh|max)$/i.test(effectiveModel);
       const sessionSettings = JSON.stringify({ permissions: { allow: allowTools } });
       args = [
         '-p', prompt,
-        '--model', model,
+        '--no-server',
+        '--model', effectiveModel,
+        ...(!hasEffortSuffix && effectiveEffort ? ['--effort', effectiveEffort] : []),
         '--disable-slash-commands',
         '--add-dir', cwd,
         ...extraDirs.flatMap((d) => ['--add-dir', d]),
@@ -577,10 +691,27 @@ async function runTestCommand(worktreePath, testCommand, onLog, { onRegister, ti
   });
 }
 
-export async function stopTaskRun(taskId, getState, persist, emit) {
+export async function stopTaskRun(taskId, getState, persist, emit, getConfig = null) {
   const state = getState();
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) return { ok: false, status: 404, error: '任务不存在' };
+
+  const qIdx = pendingQueue.findIndex((item) => item.taskId === taskId);
+  if (qIdx >= 0) {
+    pendingQueue.splice(qIdx, 1);
+    task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
+    task.activeRunId = null;
+    task.runStage = null;
+    task.stopReason = '已取消排队';
+    task.updatedAt = new Date().toISOString();
+    appendLiveLog(task, '已取消排队，任务已恢复待处理状态。', emit);
+    addAuditLog(state, task, '负责人', '取消排队', '已从执行队列中移除任务', 'warn');
+    recordTurn(task, { role: 'user', kind: 'run_stopped', summary: '取消排队' });
+    refreshQueuePositions(emit);
+    persist();
+    emit('state:changed', { reason: 'queue_canceled', taskId });
+    return { ok: true, canceledQueue: true, task };
+  }
 
   const job = activeJobs.get(taskId);
   if (job) {
@@ -595,7 +726,9 @@ export async function stopTaskRun(taskId, getState, persist, emit) {
     if (job.worktreePath && isInsideWorktreesDir(job.worktreePath)) {
       await safeRemoveWorktree(job.repoPath, job.worktreePath);
     }
-    activeJobs.delete(taskId);
+    if (activeJobs.get(taskId)?.runId === job.runId) {
+      activeJobs.delete(taskId);
+    }
   }
   await cleanupTaskWorktree(task, job?.repoPath || null);
 
@@ -606,12 +739,17 @@ export async function stopTaskRun(taskId, getState, persist, emit) {
   task.updatedAt = new Date().toISOString();
   appendLiveLog(task, '已手动中止执行并清理隔离工作区。', emit);
   addAuditLog(state, task, '负责人', '中止任务', '手动停止后台执行，旧任务输出将被丢弃', 'warn');
+  recordTurn(task, { role: 'user', kind: 'run_stopped', summary: '手动中止执行' });
   persist();
   emit('state:changed', { reason: 'stopped', taskId });
+  if (job) {
+    drainQueue(getConfig);
+  }
   return { ok: true, task };
 }
 
-export function startTaskRun({ task, mode, engine, getState, getConfig, persist, emit }) {
+export function startTaskRun({ task, mode, engine, model = '', reasoningEffort = '', getState, getConfig, persist, emit }) {
+  lastGetConfig = getConfig;
   const state = getState();
   const cfg = getConfig();
   let repo;
@@ -629,6 +767,11 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
 
   const chosenEngine = engine === 'codex' ? 'codex' : 'agy';
   const enginePath = cfg.engines?.[chosenEngine] || chosenEngine;
+  const effectiveModel = resolveEffectiveModel(chosenEngine, mode, model, cfg);
+  const rawEffort = sanitizeReasoningEffort(reasoningEffort);
+  // AGY 模型 ID 已自带强度后缀时不记录被忽略的 effort
+  const agyHasSuffix = chosenEngine === 'agy' && /-(low|medium|high|xhigh|max)$/i.test(effectiveModel);
+  const effectiveEffort = agyHasSuffix ? '' : rawEffort;
   const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
   const isAnalyze = mode === 'analyze' || mode === 'investigate';
@@ -648,9 +791,9 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
   // 记录授权（启动 AI 时自动加入待办，确保在待办实时看到进度）
   task.inInbox = true;
   task.engine = chosenEngine;
+  task.model = effectiveModel || null;
+  task.reasoningEffort = effectiveEffort || null;
   task.activeRunId = runId;
-  task.status = 'running';
-  task.runStage = isAnalyze ? '准备查代码…' : '准备隔离工作区…';
   task.stopReason = null;
   task.lastError = null;
   task.liveLogs = [];
@@ -660,96 +803,151 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
     id: `auth-${runId}`,
     action: mode,
     engine: chosenEngine,
+    model: effectiveModel || null,
+    reasoningEffort: effectiveEffort || null,
     planVersion: task.planVersion || 1,
     constraintNote: task.constraintNote || '',
     authorizedAt: new Date().toISOString(),
   });
 
   const actionText = isAnalyze ? '查代码给方案' : '确认开发并提 PR';
+  const modelDesc = effectiveModel ? ` · 模型 ${effectiveModel}` : '';
+  const effortDesc = effectiveEffort ? ` · 强度 ${effectiveEffort}` : '';
   addAuditLog(
     state,
     task,
     '负责人',
     `授权 · ${actionText}`,
-    `指定引擎 ${chosenEngine.toUpperCase()} · 方案 v${task.planVersion || 1}${task.constraintNote ? ` · 约束：${task.constraintNote}` : ''}`,
+    `指定引擎 ${chosenEngine.toUpperCase()}${modelDesc}${effortDesc} · 方案 v${task.planVersion || 1}${task.constraintNote ? ` · 约束：${task.constraintNote}` : ''}`,
     'info'
   );
-  persist();
-  emit('state:changed', { reason: 'started', taskId: task.id });
+  recordTurn(task, {
+    role: 'user',
+    kind: isAnalyze ? 'analyze_request' : 'develop_request',
+    engine: chosenEngine,
+    model: effectiveModel,
+    reasoningEffort: effectiveEffort,
+    planVersion: task.planVersion || 0,
+    summary: isAnalyze
+      ? (task.constraintNote ? `发起排查：${task.constraintNote}` : '发起 AI 只读查代码')
+      : (task.constraintNote ? `确认开发：${task.constraintNote}` : '确认按方案隔离开发并提 PR'),
+    details: isAnalyze ? [] : (Array.isArray(task.plan) ? task.plan : []),
+  });
 
-  const job = {
-    runId,
-    child: null,
-    worktreePath: null,
-    repoPath: repo.path,
-    canceled: false,
-    hasLocalCommit: false,
-    hasPushed: false,
-  };
-  activeJobs.set(task.id, job);
-
-  const isStillActive = () => task.activeRunId === runId && task.status === 'running' && !job.canceled;
-
-  // 异步执行真实调度流水线
-  (async () => {
-    const engineLabel = chosenEngine.toUpperCase();
-    try {
-      if (task.failedWorktreePath) {
-        await cleanupTaskWorktree(task, repo.path);
+  const launchJob = ({ fromQueue = false, latestCfg = null } = {}) => {
+    const currentCfg = latestCfg || getConfig();
+    let activeRepo = repo;
+    if (fromQueue) {
+      if (task.repoId) {
+        activeRepo = (currentCfg?.repos || []).find((r) => r.id === task.repoId) || null;
+      } else {
+        activeRepo = (currentCfg?.repos || []).find((r) => r.isDefault) || (currentCfg?.repos || [])[0] || null;
       }
-      if (!isStillActive()) return;
+      const latestFp = getRepoFingerprint(activeRepo);
+      const invalidReason = !activeRepo
+        ? '排队期间目标仓库已被移除，已中止出队'
+        : (!fs.existsSync(activeRepo.path)
+          ? `排队期间目标仓库路径已失效：${activeRepo.path}`
+          : (!isAnalyze && (!task.analysisReady || task.analyzedRepoFingerprint !== latestFp)
+            ? '排队期间仓库配置或分析指纹已变更，请在当前仓库重新排查后再开发'
+            : ''));
+      if (invalidReason) {
+        task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
+        task.activeRunId = null;
+        task.runStage = null;
+        task.stopReason = invalidReason;
+        task.updatedAt = new Date().toISOString();
+        addAuditLog(state, task, '系统', '出队拦截（仓库变更）', invalidReason, 'warn');
+        persist();
+        emit('state:changed', { reason: 'dequeued-invalid-repo', taskId: task.id });
+        return false;
+      }
+    }
+    const jobRepo = activeRepo;
+    const jobRepoFp = getRepoFingerprint(jobRepo);
+    const jobCfg = currentCfg;
+    task.status = 'running';
+    task.runStage = isAnalyze ? '准备查代码…' : '准备隔离工作区…';
+    task.updatedAt = new Date().toISOString();
+    const job = {
+      runId,
+      child: null,
+      worktreePath: null,
+      repoPath: jobRepo.path,
+      canceled: false,
+      hasLocalCommit: false,
+      hasPushed: false,
+    };
+    activeJobs.set(task.id, job);
+    persist();
+    emit('state:changed', { reason: fromQueue ? 'dequeued' : 'started', taskId: task.id });
 
-      if (isAnalyze) {
-        setStage(`${engineLabel} 只读查代码中…`);
-        const gitRoots = resolveGitRoots(repo.path);
-        const analyzeCwd = gitRoots.length === 1 ? gitRoots[0] : repo.path;
-        const extraDirs = gitRoots.length > 1 ? gitRoots : [];
-        const { keywords, files: hitFiles } = await preSearchRepoFiles(gitRoots, task, 25);
-        const fallbackFiles = hitFiles.length === 0 && gitRoots.length === 1
-          ? await listRepoFiles(analyzeCwd, 40)
-          : [];
-        const candidateFiles = hitFiles.length > 0 ? hitFiles : fallbackFiles;
+    const isStillActive = () => task.activeRunId === runId && task.status === 'running' && !job.canceled;
 
-        const repoDesc = gitRoots.length > 0
-          ? gitRoots.map((p) => path.basename(p)).join('、')
-          : path.basename(repo.path);
-        appendLiveLog(
-          task,
-          `启动 ${engineLabel} 只读查代码（目录：${repoDesc}${hitFiles.length ? `，预检索词「${keywords.slice(0, 4).join('/')}」命中 ${hitFiles.length} 个候选文件` : '，未命中预检索关键词，将按需搜索'}，不修改任何文件）...`,
-          emit
-        );
+    // 异步执行真实调度流水线
+    (async () => {
+      const engineLabel = chosenEngine.toUpperCase();
+      try {
+        if (task.failedWorktreePath) {
+          await cleanupTaskWorktree(task, jobRepo.path);
+        }
+        if (!isStillActive()) return;
 
-        const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
-        const prompt = [
-          `请只读查看代码，诊断这个工单到底是什么问题并给出具体改动方案。禁止修改任何文件。`,
-          `【重要效率要求】严禁调用 invoke_subagent / run_workflow / swarm 派发子代理！请直接用 git grep（不要写 cd ... &&）和 read_file 在 3~6 次工具调用内快速定位并直接作答。`,
-          `当前代码工作目录：${analyzeCwd}${extraDirs.length ? `\n包含的子 Git 仓库：\n${extraDirs.join('\n')}` : ''}`,
-          corrections.length
-            ? `【负责人纠正意见（务必优先遵照）】\n${corrections.map((c, i) => `${i + 1}. ${c.feedback}`).join('\n')}`
-            : '',
-          candidateFiles.length
-            ? `${hitFiles.length ? '预检索命中的高相关文件（优先用 read_file 查看最相关的 2~4 个）：' : '仓库文件样例（可用 git grep 精确检索）：'}\n${candidateFiles.join('\n')}`
-            : '',
-          `工单标题：${task.title}`,
-          `需求描述：${task.summary}`,
-          task.constraintNote ? `补充排查方向：${task.constraintNote}` : '',
-          `请严格按以下 4 个标题输出简洁中文（总字数控制在 450 字内）：\n【核心结论】\n一句话说明是什么问题或当前逻辑\n【代码位置】\n- 文件路径:行号 与关键逻辑\n【建议方案】\n1. 具体步骤 1\n2. 具体步骤 2\n3. 具体步骤 3\n【回复草稿】\n可直接发给业务方的一两句话说明`,
-        ]
-          .filter(Boolean)
-          .join('\n\n');
+        if (isAnalyze) {
+          setStage(`${engineLabel} 只读查代码中…`);
+          const gitRoots = resolveGitRoots(jobRepo.path);
+          const analyzeCwd = gitRoots.length === 1 ? gitRoots[0] : jobRepo.path;
+          const extraDirs = gitRoots.length > 1 ? gitRoots : [];
+          const { keywords, files: hitFiles } = await preSearchRepoFiles(gitRoots, task, 25);
+          if (!isStillActive()) return;
+          const fallbackFiles = hitFiles.length === 0 && gitRoots.length === 1
+            ? await listRepoFiles(analyzeCwd, 40)
+            : [];
+          if (!isStillActive()) return;
+          const candidateFiles = hitFiles.length > 0 ? hitFiles : fallbackFiles;
 
-        const result = await spawnEngineProcess({
-          engine: chosenEngine,
-          enginePath,
-          mode: 'investigate',
-          cwd: analyzeCwd,
-          extraDirs,
-          prompt,
-          onRegister: (c) => (job.child = c),
-          onChunk: (chunk) => {
-            if (isStillActive()) appendLiveLog(task, chunk, emit);
-          },
-        });
+          const repoDesc = gitRoots.length > 0
+            ? gitRoots.map((p) => path.basename(p)).join('、')
+            : path.basename(jobRepo.path);
+          appendLiveLog(
+            task,
+            `启动 ${engineLabel} 只读查代码（目录：${repoDesc}${effectiveModel ? `，模型：${effectiveModel}` : ''}${hitFiles.length ? `，预检索词「${keywords.slice(0, 4).join('/')}」命中 ${hitFiles.length} 个候选文件` : '，未命中预检索关键词，将按需搜索'}，不修改任何文件）...`,
+            emit
+          );
+
+          const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
+          const prompt = [
+            `请只读查看代码，诊断这个工单到底是什么问题并给出具体改动方案。禁止修改任何文件。`,
+            `【重要效率要求】优先用 read_file 查看候选文件；仅执行单条简单检索命令，禁止用 &&、|、; 拼接复合命令，禁止派发子代理（invoke_subagent / run_workflow / swarm）！请直接用 git grep（不要写 cd ... &&）和 read_file 在 3~6 次工具调用内快速定位并直接作答。`,
+            `当前代码工作目录：${analyzeCwd}${extraDirs.length ? `\n包含的子 Git 仓库：\n${extraDirs.join('\n')}` : ''}`,
+            corrections.length
+              ? `【负责人纠正意见（务必优先遵照）】\n${corrections.map((c, i) => `${i + 1}. ${c.feedback}`).join('\n')}`
+              : '',
+            candidateFiles.length
+              ? `${hitFiles.length ? '预检索命中的高相关文件（优先用 read_file 查看最相关的 2~4 个）：' : '仓库文件样例（可用 git grep 精确检索）：'}\n${candidateFiles.join('\n')}`
+              : '',
+            `工单标题：${task.title}`,
+            `需求描述：${task.summary}`,
+            task.constraintNote ? `补充排查方向：${task.constraintNote}` : '',
+            `请严格按以下 3 个标题输出简洁中文（总字数控制在 400 字内）：\n【核心结论】\n一句话说明是什么问题或当前逻辑\n【代码位置】\n- 文件路径:行号 与关键逻辑\n【建议方案】\n1. 具体步骤 1\n2. 具体步骤 2\n3. 具体步骤 3`,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const result = await spawnEngineProcess({
+            engine: chosenEngine,
+            enginePath,
+            mode: 'investigate',
+            model: effectiveModel,
+            reasoningEffort: effectiveEffort,
+            cwd: analyzeCwd,
+            extraDirs,
+            prompt,
+            onRegister: (c) => (job.child = c),
+            onChunk: (chunk) => {
+              if (isStillActive()) appendLiveLog(task, chunk, emit);
+            },
+          });
 
         if (!isStillActive()) return;
         const combinedErr = `${result.stderr || ''}\n${result.stdout || ''}`;
@@ -774,8 +972,8 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
         task.analysis = parsed.analysis;
         task.investigation = parsed.analysis;
         task.analysisReady = true;
-        task.analyzedRepoId = repo.id;
-        task.analyzedRepoFingerprint = repoFingerprint;
+        task.analyzedRepoId = jobRepo.id;
+        task.analyzedRepoFingerprint = jobRepoFp;
         if (parsed.planSteps.length > 0) {
           task.plan = parsed.planSteps;
         } else if (!Array.isArray(task.plan) || task.plan.length === 0) {
@@ -787,6 +985,16 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
         task.runStage = null;
         task.updatedAt = new Date().toISOString();
         addAuditLog(state, task, engineLabel, hasUsablePartial ? '已出具方案（部分）' : '已出具方案', parsed.analysis.headline, 'success');
+        recordTurn(task, {
+          role: 'assistant',
+          kind: 'analysis_result',
+          engine: chosenEngine,
+          model: effectiveModel,
+          reasoningEffort: effectiveEffort,
+          planVersion: task.planVersion,
+          summary: parsed.analysis.headline,
+          details: Array.isArray(task.plan) ? task.plan : [],
+        });
         persist();
         emit('state:changed', { reason: 'completed', taskId: task.id });
         notifyMacOS('DevDesk AI · 方案已出具', `${task.title}：${parsed.analysis.headline}`);
@@ -794,9 +1002,9 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
       }
 
       // ============ develop 隔离开发并提 PR 流水线 ============
-      const devGitRoots = resolveGitRoots(repo.path);
+      const devGitRoots = resolveGitRoots(jobRepo.path);
       if (devGitRoots.length === 0) {
-        throw new Error(`目标目录不是 Git 仓库，无法创建隔离分支：${repo.path}`);
+        throw new Error(`目标目录不是 Git 仓库，无法创建隔离分支：${jobRepo.path}`);
       }
       if (devGitRoots.length > 1) {
         throw new Error(`该目录下包含多个 Git 子仓库（${devGitRoots.map((p) => path.basename(p)).join('、')}），请在「设置 → 本地仓库映射」中直接添加具体子仓库路径后再开发`);
@@ -805,7 +1013,7 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
       job.repoPath = gitRepoPath;
 
       const branch = buildBranchName(task);
-      const baseBranch = repo.baseBranch || 'main';
+      const baseBranch = jobRepo.baseBranch || 'main';
       if (branch === 'main' || branch === 'master') {
         throw new Error('安全红线拦截：禁止直接操作 main/master 主干分支');
       }
@@ -843,11 +1051,13 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
         .join('\n\n');
 
       setStage(`${engineLabel} 隔离分支开发中…`);
-      appendLiveLog(task, `启动 ${engineLabel} 隔离开发（目录已隔离，不影响当前工作区）...`, emit);
+      appendLiveLog(task, `启动 ${engineLabel} 隔离开发（目录已隔离${effectiveModel ? `，模型：${effectiveModel}` : ''}，不影响当前工作区）...`, emit);
       const result = await spawnEngineProcess({
         engine: chosenEngine,
         enginePath,
         mode: 'develop',
+        model: effectiveModel,
+        reasoningEffort: effectiveEffort,
         cwd: worktreePath,
         prompt,
         onRegister: (c) => (job.child = c),
@@ -875,7 +1085,7 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
       setStage('运行自动测试…');
       const testRes = await runTestCommand(
         worktreePath,
-        repo.testCommand,
+        jobRepo.testCommand,
         (line) => {
           if (isStillActive()) appendLiveLog(task, line, emit);
         },
@@ -923,7 +1133,7 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
           return /^(?:git@)?(?:ssh\.dev\.azure\.com|vs-ssh\.visualstudio\.com|[^/@:\s]+\.visualstudio\.com)(?::|\/)/i.test(raw);
         }
       })();
-      const shouldPushAndPr = repo.prPlatform === 'azure' && cfg.azure?.prMode !== 'sandbox' && isAzureOrigin;
+      const shouldPushAndPr = jobRepo.prPlatform === 'azure' && jobCfg.azure?.prMode !== 'sandbox' && isAzureOrigin;
       if (!isStillActive()) return;
 
       let pr;
@@ -955,9 +1165,9 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
           url: '',
           isSimulated: true,
         };
-        const reasonText = cfg.azure?.prMode === 'sandbox'
+        const reasonText = jobCfg.azure?.prMode === 'sandbox'
           ? '处于沙箱模式'
-          : (repo.prPlatform !== 'azure' ? '未启用 Azure PR' : '远端非 Azure DevOps');
+          : (jobRepo.prPlatform !== 'azure' ? '未启用 Azure PR' : '远端非 Azure DevOps');
         appendLiveLog(task, `${reasonText}，仅本地隔离分支提交，未推送远端，已生成本地预览 PR #${prNum}。`, emit);
       }
 
@@ -996,6 +1206,16 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
         `分支 ${currentBranch} · 改动 ${filesChanged} 文件 (+${insertions}/-${deletions}) · ${testRes.summary}`,
         testRes.ok ? 'success' : 'warn'
       );
+      recordTurn(task, {
+        role: 'assistant',
+        kind: 'develop_result',
+        engine: chosenEngine,
+        model: effectiveModel,
+        reasoningEffort: effectiveEffort,
+        planVersion: task.planVersion || 0,
+        summary: `PR #${pr.number} · 分支 ${postTestBranch} · 改动 ${filesChanged} 个文件 · ${testRes.summary}`,
+        details: highlights,
+      });
       persist();
       emit('state:changed', { reason: 'completed', taskId: task.id });
       notifyMacOS(`DevDesk AI · PR #${pr.number} 待审核`, `${task.title}（${testRes.summary}）`);
@@ -1012,7 +1232,7 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
         }
         if (hasDirty || (job.hasLocalCommit && !job.hasPushed)) {
           task.failedWorktreePath = job.worktreePath;
-          task.failedWorktreeRepoPath = job.repoPath || repo.path;
+          task.failedWorktreeRepoPath = job.repoPath || jobRepo.path;
           preservedWorktree = true;
         }
       }
@@ -1024,20 +1244,50 @@ export function startTaskRun({ task, mode, engine, getState, getConfig, persist,
       task.updatedAt = new Date().toISOString();
       appendLiveLog(task, `执行失败：${task.lastError}`, emit);
       addAuditLog(state, task, engineLabel, '执行失败', task.lastError, 'error');
+      recordTurn(task, {
+        role: 'system',
+        kind: 'run_failed',
+        engine: chosenEngine,
+        model: effectiveModel,
+        reasoningEffort: effectiveEffort,
+        summary: task.lastError,
+      });
       persist();
       emit('state:changed', { reason: 'failed', taskId: task.id });
       notifyMacOS('DevDesk AI · 执行失败', `${task.title}：${task.lastError.slice(0, 80)}`);
-    } finally {
-      if (job.runId === runId) {
-        if (job.worktreePath && task.failedWorktreePath !== job.worktreePath) {
-          await safeRemoveWorktree(job.repoPath, job.worktreePath);
-        }
-        if (activeJobs.get(task.id)?.runId === runId) {
-          activeJobs.delete(task.id);
+      } finally {
+        if (job.runId === runId) {
+          if (job.worktreePath && task.failedWorktreePath !== job.worktreePath) {
+            await safeRemoveWorktree(job.repoPath, job.worktreePath);
+          }
+          if (activeJobs.get(task.id)?.runId === runId) {
+            activeJobs.delete(task.id);
+          }
+          drainQueue(getConfig);
         }
       }
-    }
-  })();
+    })();
+    return true;
+  };
 
-  return { ok: true, runId, task };
+  if (activeJobs.size >= getMaxConcurrentRuns(cfg)) {
+    const aheadCount = pendingQueue.length;
+    task.status = 'queued';
+    task.activeRunId = runId;
+    task.runStage = `排队等待中（前方 ${aheadCount} 个任务）`;
+    pendingQueue.push({
+      taskId: task.id,
+      runId,
+      launch: (latestCfg) => launchJob({ fromQueue: true, latestCfg }),
+      getState,
+      persist,
+      emit,
+    });
+    persist();
+    emit('state:changed', { reason: 'queued', taskId: task.id });
+    return { ok: true, queued: true, queuePosition: pendingQueue.length, runId, task };
+  }
+
+  launchJob({ fromQueue: false, latestCfg: cfg });
+  return { ok: true, queued: false, runId, task };
 }

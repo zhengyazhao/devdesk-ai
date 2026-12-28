@@ -131,22 +131,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func findNodeBinary() -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var candidates = [
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
+            "\(home)/.volta/bin/node",
+            "\(home)/.fnm/aliases/default/bin/node",
             "\(home)/.local/bin/node",
             "\(home)/.asdf/shims/node",
         ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        // 兼容 nvm 安装的多个 Node 版本，优先选最新版本
+        let nvmDir = "\(home)/.nvm/versions/node"
+        if let versions = try? fm.contentsOfDirectory(atPath: nvmDir) {
+            for name in versions.sorted().reversed() {
+                candidates.append("\(nvmDir)/\(name)/bin/node")
+            }
+        }
+        // 兼容 fnm 版本目录
+        let fnmDir = "\(home)/.fnm/node-versions"
+        if let versions = try? fm.contentsOfDirectory(atPath: fnmDir) {
+            for name in versions.sorted().reversed() {
+                candidates.append("\(fnmDir)/\(name)/installation/bin/node")
+            }
+        }
+        for path in candidates where fm.isExecutableFile(atPath: path) {
             return path
         }
         // 自动探测 ~/.local/node-*/bin/node
         let localDir = "\(home)/.local"
-        if let entries = try? FileManager.default.contentsOfDirectory(atPath: localDir) {
+        if let entries = try? fm.contentsOfDirectory(atPath: localDir) {
             for name in entries.sorted().reversed() where name.hasPrefix("node-") {
                 let candidate = "\(localDir)/\(name)/bin/node"
-                if FileManager.default.isExecutableFile(atPath: candidate) {
+                if fm.isExecutableFile(atPath: candidate) {
                     return candidate
                 }
             }
@@ -204,6 +221,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let extraPaths = [
             "\(home)/.local/bin",
             "\(home)/.npm-global/bin",
+            "\(home)/.volta/bin",
+            "\(home)/.fnm/aliases/default/bin",
             "/opt/homebrew/bin",
             "/usr/local/bin",
         ].joined(separator: ":")
@@ -218,8 +237,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func showStartupErrorPage(reason: String) {
+        let escaped = reason
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let html = """
+        <!doctype html>
+        <html lang="zh-CN">
+        <head>
+          <meta charset="utf-8" />
+          <title>DevDesk AI 启动失败</title>
+          <style>
+            body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #f8fafc; color: #0f172a; display: flex; align-items: center; justify-content: center; height: 100vh; }
+            .card { max-width: 520px; background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 28px 32px; box-shadow: 0 4px 20px rgba(15,23,42,0.06); }
+            h1 { margin: 0 0 10px; font-size: 18px; }
+            p { margin: 0 0 12px; font-size: 13.5px; line-height: 1.6; color: #475569; }
+            code { background: #f1f5f9; padding: 2px 6px; border-radius: 5px; font-size: 12.5px; }
+            .tip { background: #f8fafc; border-radius: 8px; padding: 12px 14px; font-size: 12.5px; color: #334155; line-height: 1.7; margin: 14px 0 18px; }
+            button { background: #4f46e5; color: #fff; border: none; border-radius: 8px; padding: 9px 18px; font-size: 13px; font-weight: 600; cursor: pointer; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <h1>未能连接本地 DevDesk AI 服务</h1>
+            <p>\(escaped)</p>
+            <div class="tip">
+              请按以下步骤排查：<br/>
+              1. 确认本机已安装 <strong>Node.js 20+</strong>（终端执行 <code>node -v</code> 检查）；<br/>
+              2. 若未安装，可用 Homebrew 安装：<code>brew install node</code>；<br/>
+              3. 确认本机 <code>3847</code> 端口未被其他程序占用。
+            </div>
+            <button onclick="window.location.href='http://127.0.0.1:3847'">重新连接</button>
+          </div>
+        </body>
+        </html>
+        """
+        DispatchQueue.main.async {
+            self.webView?.loadHTMLString(html, baseURL: nil)
+        }
+    }
+
     private func pollUntilReady(attempts: Int) {
-        guard attempts > 0 else { return }
+        guard attempts > 0 else {
+            showStartupErrorPage(reason: "后台 Node.js 服务未能成功启动或响应超时（端口 3847）。")
+            return
+        }
         isServerHealthy { [weak self] ok in
             guard let self = self else { return }
             if ok {

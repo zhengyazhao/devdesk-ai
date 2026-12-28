@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -91,31 +91,354 @@ function mapAzureBoardColumn(azureState, realColumnName = '') {
   return { taskboardColumn, boardColumn, isArchived };
 }
 
-export async function getAzureStatus() {
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const AZURE_DEVOPS_RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798';
+const TOKEN_EXPIRED_RE = /AADSTS|Interactive authentication|refresh token has expired/i;
+const TOKEN_EXPIRED_MESSAGE = 'Azure 登录凭证已过期，请点击「浏览器登录 Azure」重新登录';
+const LOGIN_COOLDOWN_MS = 20_000;
+let loginInFlight = false;
+let loginStartedAt = 0;
+
+function cleanAzureConfigValue(value) {
+  const s = String(value || '').trim();
+  if (!s || /^<(none|null|unset)>$/i.test(s) || /^none$/i.test(s)) return '';
+  return s;
+}
+
+function createHttpError(message, statusCode = 400) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function validateAzureOrganization(org) {
+  if (!org) return '';
+  if (org.startsWith('-') || CONTROL_CHAR_RE.test(org)) {
+    throw createHttpError('Azure Organization 地址格式非法', 400);
+  }
+  let parsed;
   try {
-    const { stdout } = await execFileAsync('az', ['devops', 'configure', '-l'], {
+    parsed = new URL(org);
+  } catch {
+    throw createHttpError('Azure Organization 必须是合法的 HTTPS URL（如 https://dev.azure.com/your-org）', 400);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isAllowedHost = host === 'dev.azure.com'
+    || (host.endsWith('.visualstudio.com') && host.length > '.visualstudio.com'.length);
+  if (parsed.protocol !== 'https:' || !isAllowedHost || parsed.username || parsed.password) {
+    throw createHttpError('Organization 仅允许 https://dev.azure.com/... 或 https://*.visualstudio.com/...', 400);
+  }
+  return org.replace(/\/+$/, '');
+}
+
+function validateAzureProject(project) {
+  if (!project) return '';
+  if (project.startsWith('-') || CONTROL_CHAR_RE.test(project)) {
+    throw createHttpError('Azure Project 名称不能以 - 开头或包含控制字符', 400);
+  }
+  return project;
+}
+
+async function readAzureAccountUser() {
+  try {
+    const { stdout } = await execFileAsync('az', ['account', 'show', '-o', 'json'], {
       timeout: 10_000,
     });
-    const orgMatch = stdout.match(/organization\s*=\s*(.+)/i);
-    const projMatch = stdout.match(/project\s*=\s*(.+)/i);
-    const organization = orgMatch ? orgMatch[1].trim() : '';
-    const project = projMatch ? projMatch[1].trim() : '';
+    const data = JSON.parse(stdout || '{}');
     return {
       ok: true,
-      configured: Boolean(organization),
-      organization,
-      project,
-      raw: stdout.trim(),
+      user: String(data?.user?.name || '').trim(),
     };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
-      configured: false,
-      organization: '',
-      project: '',
-      error: err.stderr?.trim() || err.message,
+      user: '',
     };
   }
+}
+
+async function checkAzureAccount() {
+  try {
+    const { stdout } = await execFileAsync(
+      'az',
+      ['account', 'get-access-token', '--resource', AZURE_DEVOPS_RESOURCE, '-o', 'json'],
+      { timeout: 10_000 }
+    );
+    const data = JSON.parse(stdout || '{}');
+    const accessToken = String(data?.accessToken || '').trim();
+    if (accessToken) {
+      const account = await readAzureAccountUser();
+      return {
+        loggedIn: true,
+        tokenExpired: false,
+        user: account.user,
+        accessToken,
+        authError: '',
+      };
+    }
+  } catch (err) {
+    const errText = [err?.stderr, err?.stdout, err?.message].filter(Boolean).join('\n');
+    if (TOKEN_EXPIRED_RE.test(errText)) {
+      return {
+        loggedIn: false,
+        tokenExpired: true,
+        user: '',
+        accessToken: '',
+        authError: TOKEN_EXPIRED_MESSAGE,
+      };
+    }
+  }
+
+  // get-access-token 返回空或不支持且非过期错误时，回退 az account show 兼容旧环境/测试 mock
+  const account = await readAzureAccountUser();
+  return {
+    loggedIn: account.ok,
+    tokenExpired: false,
+    user: account.user,
+    accessToken: '',
+    authError: '',
+  };
+}
+
+async function discoverAzureOrganizations(accessToken) {
+  if (!accessToken) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5_000);
+  if (typeof timer.unref === 'function') timer.unref();
+  try {
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    };
+    const profileRes = await fetch(
+      'https://app.vssps.visualstudio.com/_apis/profile/profiles/me?api-version=7.1',
+      { headers, signal: controller.signal }
+    );
+    if (!profileRes.ok) return [];
+    const profile = await profileRes.json();
+    const memberId = String(profile?.id || '').trim();
+    if (!memberId) return [];
+
+    const accountsRes = await fetch(
+      `https://app.vssps.visualstudio.com/_apis/accounts?memberId=${encodeURIComponent(memberId)}&api-version=7.1`,
+      { headers, signal: controller.signal }
+    );
+    if (!accountsRes.ok) return [];
+    const data = await accountsRes.json();
+    const list = Array.isArray(data?.value) ? data.value : [];
+    return list
+      .map((a) => {
+        const name = String(a?.accountName || '').trim();
+        if (!name) return null;
+        return {
+          name,
+          url: `https://dev.azure.com/${name}`,
+        };
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverAzureProjects(organization) {
+  if (!organization) return [];
+  try {
+    const { stdout } = await execFileAsync(
+      'az',
+      ['devops', 'project', 'list', '--organization', organization, '-o', 'json'],
+      { timeout: 10_000 }
+    );
+    const data = JSON.parse(stdout || '{}');
+    const list = Array.isArray(data) ? data : (Array.isArray(data?.value) ? data.value : []);
+    return list
+      .map((p) => String(p?.name || '').trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function readAzureDefaults() {
+  const { stdout } = await execFileAsync('az', ['devops', 'configure', '-l'], {
+    timeout: 10_000,
+  });
+  const raw = String(stdout || '').trim();
+  // 严格使用行内空白 [ \t]*，防止空值时 \s* 跨换行误匹配下一行
+  const orgMatch = raw.match(/^[ \t]*organization[ \t]*=[ \t]*(.*)$/im);
+  const projMatch = raw.match(/^[ \t]*project[ \t]*=[ \t]*(.*)$/im);
+  return {
+    raw,
+    organization: cleanAzureConfigValue(orgMatch ? orgMatch[1] : ''),
+    project: cleanAzureConfigValue(projMatch ? projMatch[1] : ''),
+  };
+}
+
+export async function getAzureStatus() {
+  let organization = '';
+  let project = '';
+  let raw = '';
+  let error = '';
+
+  try {
+    const defs = await readAzureDefaults();
+    raw = defs.raw;
+    organization = defs.organization;
+    project = defs.project;
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return {
+        ok: false,
+        cliInstalled: false,
+        loggedIn: false,
+        tokenExpired: false,
+        user: '',
+        configured: false,
+        organization: '',
+        project: '',
+        organizations: [],
+        projects: [],
+        raw: '',
+        error: '未检测到 az CLI，请先执行 brew install azure-cli',
+      };
+    }
+    error = err.stderr?.trim() || err.message || '读取 az devops 配置失败';
+  }
+
+  const { loggedIn, tokenExpired, user, accessToken, authError } = await checkAzureAccount();
+  let organizations = [];
+  let projects = [];
+
+  // 严格保持只读探测：不在此自动改写本机全局 az devops defaults
+  if (loggedIn && accessToken) {
+    organizations = await discoverAzureOrganizations(accessToken);
+    if (!organization && organizations.length === 1) {
+      organization = organizations[0].url;
+    }
+  }
+
+  if (loggedIn && organization && accessToken) {
+    projects = await discoverAzureProjects(organization);
+    if (!project && projects.length === 1) {
+      project = projects[0];
+    }
+  }
+
+  if (tokenExpired && !error) {
+    error = authError;
+  }
+
+  return {
+    ok: true,
+    cliInstalled: true,
+    loggedIn,
+    tokenExpired,
+    user,
+    configured: Boolean(organization),
+    organization,
+    project,
+    organizations,
+    projects,
+    raw,
+    error,
+  };
+}
+
+export async function configureAzureDefaults({ organization = '', project = '', clearProject = false } = {}) {
+  const cleanOrg = validateAzureOrganization(String(organization || '').trim());
+  const cleanProject = validateAzureProject(String(project || '').trim());
+  if (!cleanOrg && !cleanProject && !clearProject) {
+    throw createHttpError('请至少填写 Organization URL 或 Project 名称', 400);
+  }
+
+  const pairs = [];
+  if (cleanOrg) pairs.push(`organization=${cleanOrg}`);
+  if (cleanProject) {
+    pairs.push(`project=${cleanProject}`);
+  } else if (clearProject) {
+    pairs.push('project=');
+  }
+
+  await execFileAsync('az', ['devops', 'configure', '--defaults', ...pairs], {
+    timeout: 12_000,
+  });
+  return getAzureStatus();
+}
+
+export async function triggerAzureLogin() {
+  // 先上单飞锁，避免在 async --version 期间连点并发拉起多个浏览器登录页
+  if (loginInFlight || Date.now() - loginStartedAt < LOGIN_COOLDOWN_MS) {
+    return {
+      ok: true,
+      alreadyRunning: true,
+      message: '浏览器登录页已拉起，请在浏览器完成授权后点击「检测状态」',
+    };
+  }
+
+  loginInFlight = true;
+  loginStartedAt = Date.now();
+  try {
+    await execFileAsync('az', ['--version'], { timeout: 10_000 });
+  } catch {
+    loginInFlight = false;
+    loginStartedAt = 0;
+    return {
+      ok: false,
+      error: '未检测到 az CLI，请先执行 brew install azure-cli',
+    };
+  }
+
+  const child = spawn(
+    'az',
+    ['login', '--scope', `${AZURE_DEVOPS_RESOURCE}/.default`, '--allow-no-subscriptions'],
+    {
+      stdio: 'ignore',
+      detached: true,
+    }
+  );
+  const unlockTimer = setTimeout(() => {
+    loginInFlight = false;
+  }, 30_000);
+  if (typeof unlockTimer.unref === 'function') unlockTimer.unref();
+  child.on('error', () => {
+    clearTimeout(unlockTimer);
+    loginInFlight = false;
+    loginStartedAt = 0;
+  });
+  child.on('exit', () => {
+    clearTimeout(unlockTimer);
+    loginInFlight = false;
+  });
+  child.unref();
+
+  return {
+    ok: true,
+    started: true,
+    message: '已在浏览器打开 Azure 登录页，完成授权后点击「检测状态」即可',
+  };
+}
+
+export async function triggerAzureLogout() {
+  try {
+    await execFileAsync('az', ['logout'], { timeout: 15_000 });
+  } catch (err) {
+    const msg = `${err?.stderr || ''}\n${err?.message || ''}`;
+    const alreadyOut = /not logged in|please run.*az login|no subscription|no account|no active account/i.test(msg);
+    if (!alreadyOut) {
+      throw createHttpError(`退出 Azure 登录失败：${String(err?.stderr || err?.message || '未知错误').trim().slice(0, 160)}`, 500);
+    }
+  }
+  await execFileAsync('az', ['devops', 'configure', '--defaults', 'organization=', 'project='], {
+    timeout: 10_000,
+  });
+  loginInFlight = false;
+  loginStartedAt = 0;
+  return {
+    ok: true,
+    status: await getAzureStatus(),
+  };
 }
 
 // 只读同步 Azure DevOps 当前迭代完整看板（PBI + Task + 父子关系 + 真实自定义列）
@@ -163,6 +486,8 @@ export async function fetchAzureSprintBoard({ team = '' } = {}) {
       name: currentIter.name,
       path: currentIter.path,
       team: effectiveTeam,
+      organization: status.organization,
+      project: status.project,
       startDate: currentIter.attributes?.startDate || null,
       finishDate: currentIter.attributes?.finishDate || null,
       columns: DEFAULT_TASKBOARD_COLUMNS,
@@ -342,11 +667,22 @@ const ALLOWED_STATES_BY_TYPE = {
 };
 
 // 真实写回 Azure DevOps 工作项状态与自定义看板列（拖拽跨列 / 抽屉切换状态时调用）
-export async function updateAzureWorkItemState({ workItemId, workItemType = 'Task', state, column, team, iterationId, columns = [] }) {
+export async function updateAzureWorkItemState({ workItemId, workItemType = 'Task', state, column, team, iterationId, columns = [], organization = '' }) {
   const cleanId = Number(workItemId);
   if (!cleanId || Number.isNaN(cleanId)) {
     throw new Error('无效的 Azure WorkItem ID');
   }
+  const cleanExpectedOrg = validateAzureOrganization(String(organization || '').trim());
+  const defs = await readAzureDefaults().catch(() => ({ organization: '', project: '' }));
+  const currentOrg = String(defs.organization || '').replace(/\/+$/, '');
+  if (cleanExpectedOrg && currentOrg && cleanExpectedOrg.toLowerCase() !== currentOrg.toLowerCase()) {
+    throw createHttpError(
+      `当前本机 Azure 组织已切换为「${currentOrg}」，禁止修改来源组织「${cleanExpectedOrg}」的旧卡片，请先重新同步迭代`,
+      409
+    );
+  }
+  const effectiveOrg = cleanExpectedOrg || currentOrg;
+  const effectiveProject = defs.project || '';
 
   const cleanColumn = String(column || '').trim();
   const isBug = /bug/i.test(workItemType);
@@ -383,18 +719,21 @@ export async function updateAzureWorkItemState({ workItemId, workItemType = 'Tas
     throw new Error(`不允许将 ${workItemType} 状态设为「${targetState}」（可选：${[...allowed].join(' / ')}）`);
   }
 
-  const { stdout } = await execFileAsync(
-    'az',
-    ['boards', 'work-item', 'update', '--id', String(cleanId), '--state', targetState, '-o', 'json'],
-    { timeout: 20_000, maxBuffer: 2 * 1024 * 1024 }
-  );
+  const updateArgs = ['boards', 'work-item', 'update', '--id', String(cleanId), '--state', targetState];
+  if (effectiveOrg) {
+    updateArgs.push('--organization', effectiveOrg);
+  }
+  updateArgs.push('-o', 'json');
+  const { stdout } = await execFileAsync('az', updateArgs, {
+    timeout: 20_000,
+    maxBuffer: 2 * 1024 * 1024,
+  });
   const updated = JSON.parse(stdout || '{}');
   const finalState = String(updated.fields?.['System.State'] || targetState);
 
   // 若指定了自定义列且属于 Task/Bug，继续调用 taskboardworkitems PATCH 精确落位
   if (cleanColumn && typeKey !== 'PBI' && team && iterationId) {
-    const status = await getAzureStatus();
-    if (status.project) {
+    if (effectiveProject) {
       const tmpFile = path.join(os.tmpdir(), `devdesk-az-col-${cleanId}-${Date.now()}.json`);
       try {
         fs.writeFileSync(tmpFile, JSON.stringify({ newColumn: cleanColumn }), 'utf8');
@@ -406,7 +745,7 @@ export async function updateAzureWorkItemState({ workItemId, workItemType = 'Tas
             '--area', 'work',
             '--resource', 'taskboardworkitems',
             '--route-parameters',
-            `project=${status.project}`,
+            `project=${effectiveProject}`,
             `team=${team}`,
             `iterationId=${iterationId}`,
             `workItemId=${cleanId}`,

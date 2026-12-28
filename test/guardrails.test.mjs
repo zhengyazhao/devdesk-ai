@@ -834,3 +834,820 @@ test('钉钉原单已办结/离岗/撤销自动归档与运行中保护', async 
     await new Promise((resolve) => mockServer.close(resolve));
   }
 });
+
+test('models.mjs：模型 ID 注入校验、mock AGY spinner 解析与 Codex 缓存读取', async () => {
+  const root = makeTempDir('dd-models-');
+  const fakeAgy = path.join(root, 'fake-agy');
+  const codexHome = path.join(root, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  writeExecutable(
+    fakeAgy,
+    `#!/bin/sh
+printf "\\r\\033[36m⠋ Fetching available models...\\033[0m\\rgemini-4-carbon-high    Gemini Carbon (High)\\ngemini-4-carbon-medium  Gemini Carbon (Medium)\\n--bad-flag              Bad Flag\\nclaude-sonnet-5-5-high  Claude Sonnet 5.5 (High)\\n"
+`
+  );
+  fs.writeFileSync(
+    path.join(codexHome, 'config.toml'),
+    'model = "gpt-6.3-astra"\n[notice]\nmodel = "ignored-section-model"\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(codexHome, 'models_cache.json'),
+    JSON.stringify({
+      models: [
+        { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list' },
+        { slug: 'gpt-6.1-sol', display_name: 'GPT-6.1-Sol', visibility: 'list' },
+        { slug: 'secret-hidden', display_name: 'Hidden', visibility: 'hide' },
+      ],
+    }),
+    'utf8'
+  );
+  try {
+    const modelsMod = await import(moduleUrl('server/models.mjs'));
+    assert.equal(modelsMod.isValidModelId('gpt-6.1-sol'), true);
+    assert.equal(modelsMod.isValidModelId('gemini-4-carbon-high'), true);
+    assert.equal(modelsMod.isValidModelId('--dangerously-skip-permissions'), false);
+    assert.equal(modelsMod.isValidModelId('gpt 6.1; rm -rf /'), false);
+    assert.equal(modelsMod.isValidModelId(''), false);
+
+    const all = await modelsMod.listAllEngineModels(
+      { engines: { agy: fakeAgy }, defaultModels: { agy: 'claude-sonnet-5-5-high', codex: 'invalid flag' } },
+      { force: true, codexHome }
+    );
+    assert.equal(all.agy.source, 'cli');
+    assert.equal(all.agy.defaultModel, 'claude-sonnet-5-5-high');
+    assert.deepEqual(
+      all.agy.models.map((m) => m.id),
+      ['gemini-4-carbon-high', 'gemini-4-carbon-medium', 'claude-sonnet-5-5-high']
+    );
+    assert.equal(all.codex.source, 'cache');
+    assert.equal(all.codex.defaultModel, 'gpt-6.3-astra');
+    assert.deepEqual(
+      all.codex.models.map((m) => m.id),
+      ['gpt-6.3-astra', 'gpt-6.1-sol']
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('钉钉团队配置导出/导入（剥离个人 UserID、不覆盖接收方 UserID、坏串 400）', async () => {
+  const homeDir = makeTempDir('dd-dt-bundle-');
+  const port = 3915;
+  const seedConfig = {
+    port,
+    defaultEngine: 'agy',
+    engines: { agy: 'agy', codex: 'codex' },
+    repos: [],
+    dingtalk: {
+      clientId: 'demo-app-key',
+      clientSecret: 'demo-secret-value-123',
+      syncMode: 'polling',
+      processCodes: ['PROC-A', 'PROC-B'],
+      approverUserId: 'sender-personal-uid',
+      onlyMyPendingTask: true,
+      pollIntervalSec: 60,
+      lookbackDays: 14,
+      autoConnect: false,
+    },
+    azure: { organization: '', project: '', team: '', prMode: 'sandbox' },
+  };
+  const srv = await startTempServer({ port, homeDir, seedConfig });
+  try {
+    const dtMod = await import(moduleUrl('server/dingtalk.mjs'));
+    const exp = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/export-bundle',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: '{}',
+    });
+    assert.equal(exp.status, 200);
+    const { bundle } = JSON.parse(exp.body);
+    assert.ok(bundle.startsWith('DEVDESK-DT1:'));
+    const decoded = dtMod.decodeTeamBundle(bundle);
+    assert.equal(decoded.clientId, 'demo-app-key');
+    assert.equal(decoded.clientSecret, 'demo-secret-value-123');
+    assert.equal('approverUserId' in decoded, false);
+
+    // 接收方先设自己的 UserID，再导入另一个配置串
+    const anotherBundle = dtMod.encodeTeamBundle({
+      clientId: 'team-new-key',
+      clientSecret: 'team-new-secret-999',
+      syncMode: 'polling',
+      processCodes: ['PROC-NEW'],
+      approverUserId: 'should-not-leak',
+      pollIntervalSec: 10, // 应被钳位到 >=30
+      lookbackDays: 999,   // 应被钳位到 <=120
+    });
+    const imp = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/import-bundle',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ bundle: anotherBundle }),
+    });
+    assert.equal(imp.status, 200);
+    const impJson = JSON.parse(imp.body);
+    assert.equal(impJson.hasApproverUserId, true);
+    assert.equal(impJson.config.dingtalk.clientId, 'team-new-key');
+    assert.equal(impJson.config.dingtalk.approverUserId, 'sender-personal-uid');
+    assert.equal(impJson.config.dingtalk.pollIntervalSec, 30);
+    assert.equal(impJson.config.dingtalk.lookbackDays, 120);
+
+    // 非法串返回 400
+    const bad = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/import-bundle',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ bundle: 'NOT-VALID-BUNDLE' }),
+    });
+    assert.equal(bad.status, 400);
+  } finally {
+    await srv.stop();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('Azure configure URL 校验与 az devops defaults 写回（无 PAT）', async () => {
+  const root = makeTempDir('dd-az-cfg-');
+  const homeDir = path.join(root, 'home');
+  const fakeBin = path.join(root, 'bin');
+  const logFile = path.join(root, 'az-calls.log');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/bin/sh
+echo "$@" >> "${logFile}"
+if [ "$1" = "devops" ] && [ "$2" = "configure" ] && [ "$3" = "-l" ]; then
+  echo "organization = https://dev.azure.com/demo-org"
+  echo "project = DemoProj"
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "show" ]; then
+  echo '{"user":{"name":"dev@example.com"}}'
+  exit 0
+fi
+exit 0
+`
+  );
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  const port = 3916;
+  const srv = await startTempServer({ port, homeDir });
+  try {
+    // 非法域名被 400 拒绝
+    const badUrl = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/configure',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ organization: 'https://evil.example/org', project: 'DemoProj' }),
+    });
+    assert.equal(badUrl.status, 400);
+
+    // 合法 URL 写回 az devops configure --defaults
+    const okCfg = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/configure',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({
+        organization: 'https://dev.azure.com/demo-org',
+        project: 'DemoProj',
+        team: 'Core Team',
+      }),
+    });
+    assert.equal(okCfg.status, 200);
+    const data = JSON.parse(okCfg.body);
+    assert.equal(data.status.loggedIn, true);
+    assert.equal(data.status.configured, true);
+    assert.equal(data.config.azure.team, 'Core Team');
+    assert.equal('pat' in data.config.azure, false);
+    const calls = fs.readFileSync(logFile, 'utf8');
+    assert.match(calls, /devops configure --defaults organization=https:\/\/dev\.azure\.com\/demo-org project=DemoProj/);
+  } finally {
+    await srv.stop();
+    process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Runner 并发上限排队/取消排队/自动接力、模型透传与 AGY --no-server 安全白名单', async () => {
+  const root = makeTempDir('dd-queue-');
+  const homeDir = path.join(root, 'home');
+  const repoDir = path.join(root, 'repo');
+  const argsLog = path.join(root, 'engine-args.log');
+  const fakeCli = path.join(root, 'fake-cli.sh');
+  fs.mkdirSync(repoDir, { recursive: true });
+  writeExecutable(
+    fakeCli,
+    `#!/bin/sh
+echo "$@" >> "${argsLog}"
+sleep 0.45
+echo "【核心结论】已完成排查"
+echo "【代码位置】"
+echo "- index.js:1 测试行"
+echo "【建议方案】"
+echo "1. 保持现状"
+`
+  );
+  const prevHome = process.env.DEVDESK_HOME;
+  process.env.DEVDESK_HOME = homeDir;
+  try {
+    const runner = await import(moduleUrl('server/runner.mjs'));
+    const src = fs.readFileSync(path.join(REPO_ROOT, 'server/runner.mjs'), 'utf8');
+    assert.equal(src.includes("'command(git -C)'"), false);
+    assert.equal(src.includes("'--no-server'"), true);
+    assert.equal(/['"]command\([^)]*\*\)['"]/.test(src), false);
+
+    const cfg = {
+      defaultEngine: 'agy',
+      defaultModels: { agy: 'gemini-4-carbon-medium', codex: 'gpt-6.1-sol' },
+      maxConcurrentRuns: 1,
+      engines: { agy: fakeCli, codex: fakeCli },
+      repos: [{ id: 'r1', name: 'demo', path: repoDir, baseBranch: 'main', prPlatform: '' }],
+      azure: { prMode: 'sandbox' },
+    };
+    const mkTask = (id) => ({
+      id,
+      title: `任务 ${id}`,
+      summary: 'desc',
+      repoId: 'r1',
+      status: 'pending_analysis',
+      inInbox: true,
+      plan: [],
+      correctionHistory: [],
+      revisionHistory: [],
+      authorizations: [],
+    });
+    const state = { nextSeq: 1, logs: [], tasks: [mkTask('Q-1'), mkTask('Q-2'), mkTask('Q-3')] };
+    const persist = () => {};
+    const emit = () => {};
+
+    const r1 = runner.startTaskRun({ task: state.tasks[0], mode: 'analyze', engine: 'agy', model: 'claude-sonnet-5-5-medium', getState: () => state, getConfig: () => cfg, persist, emit });
+    const r2 = runner.startTaskRun({ task: state.tasks[1], mode: 'analyze', engine: 'codex', model: 'gpt-6.1-terra', getState: () => state, getConfig: () => cfg, persist, emit });
+    const r3 = runner.startTaskRun({ task: state.tasks[2], mode: 'analyze', engine: 'agy', getState: () => state, getConfig: () => cfg, persist, emit });
+
+    assert.equal(r1.queued, false);
+    assert.equal(r2.queued, true);
+    assert.equal(r2.queuePosition, 1);
+    assert.equal(r3.queued, true);
+    assert.equal(r3.queuePosition, 2);
+    assert.equal(state.tasks[0].status, 'running');
+    assert.equal(state.tasks[1].status, 'queued');
+    assert.equal(state.tasks[2].status, 'queued');
+    assert.equal(runner.getRunnerConcurrencyState().queuedCount, 2);
+
+    // 取消 Q-2 排队，不影响 Q-1 运行和 Q-3 排队
+    const cancelRes = await runner.stopTaskRun('Q-2', () => state, persist, emit, () => cfg);
+    assert.equal(cancelRes.canceledQueue, true);
+    assert.equal(state.tasks[1].status, 'pending_analysis');
+    assert.equal(runner.getRunnerConcurrencyState().queuedCount, 1);
+
+    // 等待 Q-1 完成后 Q-3 自动接力完成
+    for (let i = 0; i < 40; i++) {
+      if (state.tasks[0].status === 'plan_ready' && state.tasks[2].status === 'plan_ready') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(state.tasks[0].status, 'plan_ready');
+    assert.equal(state.tasks[2].status, 'plan_ready');
+    assert.equal(state.tasks[0].model, 'claude-sonnet-5-5-medium');
+    assert.equal(state.tasks[2].model, 'gemini-4-carbon-medium');
+
+    // 验证 AGY 传了 --model 和 --no-server，且并发归零
+    const logText = fs.readFileSync(argsLog, 'utf8');
+    assert.match(logText, /--model claude-sonnet-5-5-medium/);
+    assert.match(logText, /--no-server/);
+    assert.match(logText, /--model gemini-4-carbon-medium/);
+    assert.equal(runner.getRunnerConcurrencyState().activeCount, 0);
+    assert.equal(runner.getRunnerConcurrencyState().queuedCount, 0);
+
+    // 验证只读白名单已移除可写/可执行命令前缀
+    for (const forbidden of ["'command(git branch)'", "'command(awk)'", "'command(sed)'", "'command(find)'"]) {
+      assert.equal(src.includes(forbidden), false, `readonly allowlist must not include ${forbidden}`);
+    }
+
+    // 排队期间变高风险 & 仓库被移除，出队时均必须拦截
+    const g1 = mkTask('G-1');
+    const gRisk = mkTask('G-RISK');
+    const gNoRepo = mkTask('G-NOREPO');
+    state.tasks.push(g1, gRisk, gNoRepo);
+    const gr1 = runner.startTaskRun({ task: g1, mode: 'analyze', engine: 'agy', getState: () => state, getConfig: () => cfg, persist, emit });
+    const gr2 = runner.startTaskRun({ task: gRisk, mode: 'analyze', engine: 'agy', getState: () => state, getConfig: () => cfg, persist, emit });
+    const gr3 = runner.startTaskRun({ task: gNoRepo, mode: 'analyze', engine: 'agy', getState: () => state, getConfig: () => cfg, persist, emit });
+    assert.equal(gr1.queued, false);
+    assert.equal(gr2.queued, true);
+    assert.equal(gr3.queued, true);
+    gRisk.highRisk = true;
+    gNoRepo.repoId = 'removed-repo-id';
+    for (let i = 0; i < 40; i++) {
+      if (g1.status === 'plan_ready' && gRisk.status !== 'queued' && gNoRepo.status !== 'queued') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(g1.status, 'plan_ready');
+    assert.equal(gRisk.status, 'pending_analysis');
+    assert.equal(gRisk.activeRunId, null);
+    assert.match(gRisk.stopReason || '', /高风险/);
+    assert.equal(gNoRepo.status, 'pending_analysis');
+    assert.equal(gNoRepo.activeRunId, null);
+    assert.match(gNoRepo.stopReason || '', /目标仓库已被移除/);
+
+    // 单独跑一次 Codex 验证 -m 透传
+    const codexTask = mkTask('Q-CODEX');
+    state.tasks.push(codexTask);
+    const rc = runner.startTaskRun({ task: codexTask, mode: 'analyze', engine: 'codex', model: 'gpt-6.1-sol', getState: () => state, getConfig: () => cfg, persist, emit });
+    assert.equal(rc.queued, false);
+    for (let i = 0; i < 30; i++) {
+      if (codexTask.status === 'plan_ready') break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(codexTask.status, 'plan_ready');
+    assert.match(fs.readFileSync(argsLog, 'utf8'), /exec -m gpt-6\.1-sol -s read-only/);
+  } finally {
+    if (prevHome === undefined) delete process.env.DEVDESK_HOME;
+    else process.env.DEVDESK_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('跨引擎显式传参、PUT /api/config 原子校验、钉钉换应用清旧密钥、Azure 切组织防误改', async () => {
+  const root = makeTempDir('dd-fixes-');
+  const homeDir = path.join(root, 'home');
+  const repoDir = path.join(root, 'repo');
+  const fakeCli = path.join(root, 'fake-cli.sh');
+  const fakeBin = path.join(root, 'bin');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+  writeExecutable(fakeCli, '#!/bin/sh\necho "【核心结论】ok"\n');
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/bin/sh
+if [ "$1" = "devops" ] && [ "$2" = "configure" ] && [ "$3" = "-l" ]; then
+  echo "organization = https://dev.azure.com/new-org"
+  echo "project = NewProj"
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "show" ]; then
+  echo '{"user":{"name":"dev@example.com"}}'
+  exit 0
+fi
+exit 0
+`
+  );
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  const port = 3917;
+  const seedConfig = {
+    port,
+    defaultEngine: 'codex',
+    defaultModels: { agy: 'gemini-4-carbon-medium', codex: 'gpt-6.1-sol' },
+    maxConcurrentRuns: 2,
+    engines: { agy: fakeCli, codex: fakeCli },
+    repos: [{ id: 'r1', name: 'demo', path: repoDir, baseBranch: 'main', prPlatform: '' }],
+    dingtalk: {
+      clientId: 'old-app',
+      clientSecret: 'old-secret',
+      syncMode: 'polling',
+      processCodes: ['P1'],
+      approverUserId: 'uid-keep',
+    },
+    azure: { organization: 'https://dev.azure.com/new-org', project: 'NewProj', team: 'Team', prMode: 'sandbox' },
+  };
+  const seedState = {
+    nextSeq: 1,
+    logs: [],
+    sprint: { id: 'iter-1', team: 'Team', columns: [] },
+    tasks: [
+      {
+        id: 'E-AGY',
+        source: 'dingtalk',
+        status: 'pending_analysis',
+        inInbox: true,
+        title: '测试显式选择 AGY',
+        summary: 'desc',
+        repoId: 'r1',
+        engine: 'codex',
+        plan: [],
+        correctionHistory: [],
+        revisionHistory: [],
+        authorizations: [],
+      },
+      {
+        id: 'AZ-OLD-ORG',
+        source: 'azure',
+        azureWorkItemId: 999,
+        workItemType: 'Task',
+        organization: 'https://dev.azure.com/old-org',
+        status: 'not_started',
+        title: '旧组织卡片',
+        summary: 'desc',
+      },
+    ],
+  };
+  const srv = await startTempServer({ port, homeDir, seedConfig, seedState });
+  try {
+    // 1. defaultEngine 为 codex 时，显式传 engine:'agy' 不得被回退为 codex
+    const authRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/E-AGY/authorize',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ mode: 'analyze', engine: 'agy', model: 'gemini-4-carbon-high' }),
+    });
+    assert.equal(authRes.status, 200);
+    const authData = JSON.parse(authRes.body);
+    assert.equal(authData.task.engine, 'agy');
+    assert.equal(authData.task.model, 'gemini-4-carbon-high');
+
+    // 2. PUT /api/config 含非法 codex 模型时返回 400 且不污染原 defaultEngine
+    const badCfg = await httpRequest({
+      port,
+      method: 'PUT',
+      reqPath: '/api/config',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({
+        defaultEngine: 'agy',
+        defaultModels: { agy: 'gemini-4-carbon-high', codex: '--evil-flag' },
+      }),
+    });
+    assert.equal(badCfg.status, 400);
+    const curState = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    assert.equal(curState.config.defaultEngine, 'codex');
+    assert.equal(curState.config.defaultModels.agy, 'gemini-4-carbon-medium');
+
+    // 3. 钉钉导入不同 clientId 且无 clientSecret 时，不得沿用旧应用 Secret
+    const dtMod = await import(moduleUrl('server/dingtalk.mjs'));
+    const noSecretBundle = dtMod.encodeTeamBundle({ clientId: 'new-app-id', clientSecret: '', processCodes: ['P2'] });
+    const imp = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/import-bundle',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ bundle: noSecretBundle }),
+    });
+    assert.equal(imp.status, 200);
+    const impData = JSON.parse(imp.body);
+    assert.equal(impData.config.dingtalk.clientId, 'new-app-id');
+    assert.equal(impData.config.dingtalk.hasSecret, false);
+    assert.equal(impData.config.dingtalk.approverUserId, 'uid-keep');
+
+    // 4. 切换 Azure 组织后拒绝改旧组织同号卡片（返回 409）
+    const azRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/work-items/AZ-OLD-ORG/state',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ state: 'In Progress' }),
+    });
+    assert.equal(azRes.status, 409);
+  } finally {
+    await srv.stop();
+    process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('三级模型 families、reasoningEffort 透传与校验、Azure 登出与过期识别、钉钉 60011 友好报错', async () => {
+  const root = makeTempDir('dd-round3-');
+  const homeDir = path.join(root, 'home');
+  const repoDir = path.join(root, 'repo');
+  const codexHome = path.join(root, 'codex-home');
+  const fakeBin = path.join(root, 'bin');
+  const fakeCli = path.join(root, 'fake-cli.sh');
+  const argsLog = path.join(root, 'cli-args.log');
+  const azLog = path.join(root, 'az.log');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+
+  writeExecutable(
+    fakeCli,
+    `#!/bin/sh
+echo "$@" >> "${argsLog}"
+echo "【核心结论】ok"
+`
+  );
+  fs.writeFileSync(
+    path.join(codexHome, 'config.toml'),
+    'model = "gpt-6.1-sol"\nmodel_reasoning_effort = "high"\n',
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(codexHome, 'models_cache.json'),
+    JSON.stringify({
+      models: [
+        {
+          slug: 'gpt-6.1-sol',
+          display_name: 'GPT-6.1-Sol',
+          visibility: 'list',
+          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'ultra' }],
+        },
+      ],
+    }),
+    'utf8'
+  );
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/bin/sh
+echo "$@" >> "${azLog}"
+if [ "$1" = "account" ] && [ "$2" = "get-access-token" ]; then
+  echo "ERROR: AADSTS700082: The refresh token has expired due to inactivity." >&2
+  exit 1
+fi
+if [ "$1" = "devops" ] && [ "$2" = "configure" ] && [ "$3" = "-l" ]; then
+  printf "[defaults]\nlocation = eastasia\norganization = \nproject = \nUse git alias = No\n"
+  exit 0
+fi
+exit 0
+`
+  );
+
+  // mock 钉钉 60011 权限不足接口
+  const mockDt = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    res.setHeader('Content-Type', 'application/json');
+    if (u.pathname === '/v1.0/oauth2/accessToken') {
+      res.end(JSON.stringify({ accessToken: 'fake-tok', expireIn: 7200 }));
+      return;
+    }
+    if (u.pathname === '/topapi/v2/user/getbymobile') {
+      res.end(JSON.stringify({
+        errcode: 60011,
+        errmsg: 'subcode=60011,submsg=应用尚未开通所需的权限：[qyapi_get_member_by_mobile], https://open-dev.dingtalk.com/appscope/apply?content=SECRET_CLIENT_ID%23qyapi_get_member_by_mobile',
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise((resolve) => mockDt.listen(0, '127.0.0.1', resolve));
+  const dtUrl = `http://127.0.0.1:${mockDt.address().port}`;
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  const port = 3918;
+  const seedConfig = {
+    port,
+    defaultEngine: 'codex',
+    engines: { agy: fakeCli, codex: fakeCli },
+    repos: [{ id: 'r1', name: 'demo', path: repoDir, baseBranch: 'main', prPlatform: '' }],
+    dingtalk: { clientId: 'SECRET_CLIENT_ID', clientSecret: 'fake-sec' },
+    azure: { organization: 'https://dev.azure.com/demo', project: 'Demo', team: 'Team', prMode: 'sandbox' },
+  };
+  const seedState = {
+    nextSeq: 1,
+    logs: [],
+    tasks: [
+      {
+        id: 'EFF-1',
+        source: 'dingtalk',
+        status: 'pending_analysis',
+        inInbox: true,
+        title: '测试思考强度透传',
+        summary: 'desc',
+        repoId: 'r1',
+        plan: [],
+        correctionHistory: [],
+        revisionHistory: [],
+        authorizations: [],
+      },
+    ],
+  };
+  const srv = await startTempServer({ port, homeDir, seedConfig, seedState });
+  try {
+    // 1. models.mjs 三级 families + isValidReasoningEffort
+    const modelsMod = await import(moduleUrl('server/models.mjs'));
+    assert.equal(modelsMod.isValidReasoningEffort('high'), true);
+    assert.equal(modelsMod.isValidReasoningEffort('low'), true);
+    assert.equal(modelsMod.isValidReasoningEffort('ultra'), false);
+    assert.equal(modelsMod.isValidReasoningEffort('high; rm -rf /'), false);
+
+    const agyFams = modelsMod.buildAgyFamilies([
+      { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
+      { id: 'gemini-4-carbon-low', label: 'Gemini Carbon (Low)' },
+      { id: 'gemini-4-carbon-medium', label: 'Gemini Carbon (Medium)' },
+      { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+    ]);
+    const carbon = agyFams.find((f) => f.id === 'gemini-4-carbon');
+    assert.ok(carbon);
+    assert.deepEqual(carbon.levels.map((l) => l.level), ['low', 'medium', 'high']);
+    assert.equal(carbon.defaultLevel, 'medium');
+    assert.equal(agyFams.find((f) => f.id === 'gemini-pro-orchestrator-neon')?.defaultLevel, 'default');
+
+    const codexRes = await modelsMod.listCodexModels({ codexHome });
+    assert.equal(codexRes.defaultReasoningEffort, 'high');
+    assert.deepEqual(codexRes.families[0].levels.map((l) => l.level), ['low', 'medium', 'high', 'xhigh']);
+
+    // 2. 非法 reasoningEffort 被 400 拒绝，合法 high 透传 -c model_reasoning_effort="high"
+    const badEff = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/EFF-1/authorize',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ mode: 'analyze', engine: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'hacked' }),
+    });
+    assert.equal(badEff.status, 400);
+
+    const okEff = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/EFF-1/authorize',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ mode: 'analyze', engine: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' }),
+    });
+    assert.equal(okEff.status, 200);
+    assert.equal(JSON.parse(okEff.body).task.reasoningEffort, 'high');
+    for (let i = 0; i < 30; i++) {
+      if (fs.existsSync(argsLog)) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.match(fs.readFileSync(argsLog, 'utf8'), /exec -m gpt-6\.1-sol -c model_reasoning_effort="high"/);
+
+    // 3. Azure token 过期识别、空默认值不跨换行误解析、不含 accessToken、无 CSRF 403、logout 清空配置
+    const azStatus = JSON.parse((await httpRequest({ port, reqPath: '/api/azure/status' })).body);
+    assert.equal(azStatus.loggedIn, false);
+    assert.equal(azStatus.tokenExpired, true);
+    assert.equal(azStatus.organization, '');
+    assert.equal(azStatus.project, '');
+    assert.equal(azStatus.configured, false);
+    assert.equal('accessToken' in azStatus, false);
+    const outNoCsrf = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/logout',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(outNoCsrf.status, 403);
+    const outRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/logout',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: '{}',
+    });
+    assert.equal(outRes.status, 200);
+    const outJson = JSON.parse(outRes.body);
+    assert.equal('accessToken' in outJson.status, false);
+    assert.equal(outJson.config.azure.organization, '');
+    assert.equal(outJson.config.azure.project, '');
+    assert.equal(outJson.config.azure.team, '');
+    assert.match(fs.readFileSync(azLog, 'utf8'), /logout/);
+
+    // 4. 钉钉 60011 报错返回 403 清晰中文且不泄露 clientId
+    const { DingTalkStreamClient } = await import(moduleUrl('server/dingtalk.mjs'));
+    const dtClient = new DingTalkStreamClient({
+      apiBase: dtUrl,
+      oapiBase: dtUrl,
+      getConfig: () => seedConfig,
+      saveConfig: () => {},
+    });
+    await assert.rejects(
+      () => dtClient.lookupUserIdByMobile('13800000000'),
+      (err) => {
+        assert.equal(err.statusCode, 403);
+        assert.match(err.message, /qyapi_get_member_by_mobile/);
+        assert.equal(err.message.includes('SECRET_CLIENT_ID'), false);
+        assert.equal(err.message.includes('subcode='), false);
+        return true;
+      }
+    );
+  } finally {
+    await srv.stop();
+    await new Promise((resolve) => mockDt.close(resolve));
+    process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('轻量按任务对话记录（jsonl 0600、截断防膨胀、路径防穿越、纠正串联）与去掉回复草稿提示词', async () => {
+  const root = makeTempDir('dd-conv-');
+  const homeDir = path.join(root, 'home');
+  const repoDir = path.join(root, 'repo');
+  const fakeCli = path.join(root, 'fake-cli.sh');
+  fs.mkdirSync(repoDir, { recursive: true });
+  writeExecutable(
+    fakeCli,
+    `#!/bin/sh
+echo "【核心结论】已完成轻量分析"
+echo "【代码位置】"
+echo "- app.js:10 入口"
+echo "【建议方案】"
+echo "1. 调整逻辑"
+`
+  );
+
+  // 1. 排查提示词不再要求【回复草稿】
+  const runnerSrc = fs.readFileSync(path.join(REPO_ROOT, 'server/runner.mjs'), 'utf8');
+  assert.equal(runnerSrc.includes('【回复草稿】\\n'), false);
+
+  const prevHome = process.env.DEVDESK_HOME;
+  process.env.DEVDESK_HOME = homeDir;
+  const port = 3919;
+  const seedConfig = {
+    port,
+    defaultEngine: 'agy',
+    engines: { agy: fakeCli, codex: fakeCli },
+    repos: [{ id: 'r1', name: 'demo', path: repoDir, baseBranch: 'main', prPlatform: '' }],
+    dingtalk: {},
+    azure: { prMode: 'sandbox' },
+  };
+  const seedState = {
+    nextSeq: 1,
+    logs: [],
+    tasks: [
+      {
+        id: 'CONV-1',
+        source: 'dingtalk',
+        status: 'pending_analysis',
+        inInbox: true,
+        title: '测试对话记录留存',
+        summary: 'desc',
+        repoId: 'r1',
+        plan: [],
+        correctionHistory: [],
+        revisionHistory: [],
+        authorizations: [],
+      },
+    ],
+  };
+  const srv = await startTempServer({ port, homeDir, seedConfig, seedState });
+  try {
+    // 2. 直接测 store 路径防穿越、0600 权限与超长截断/120 行滚动保留
+    const storeMod = await import(moduleUrl('server/store.mjs'));
+    storeMod.appendTaskConversation('../evil/path', {
+      role: 'user',
+      kind: 'test',
+      summary: 'A'.repeat(500),
+      details: Array.from({ length: 12 }, (_, i) => `${i}-${'B'.repeat(200)}`),
+    });
+    const travItems = storeMod.readTaskConversation('../evil/path');
+    assert.equal(travItems.length, 1);
+    assert.equal(travItems[0].summary.length, 300);
+    assert.equal(travItems[0].details.length, 8);
+    assert.equal(travItems[0].details[0].length, 120);
+    const convFiles = fs.readdirSync(path.join(homeDir, 'conversations'));
+    assert.ok(convFiles.length === 1 && !convFiles[0].includes('..'));
+    const mode = fs.statSync(path.join(homeDir, 'conversations', convFiles[0])).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    // 超过 120 行自动滚动截断保留最近 100 行
+    for (let i = 0; i < 125; i += 1) {
+      storeMod.appendTaskConversation('ROLL-1', { role: 'system', kind: 'roll', summary: `msg-${i}` });
+    }
+    const rolled = storeMod.readTaskConversation('ROLL-1', { limit: 200 });
+    assert.ok(rolled.length >= 100 && rolled.length <= 120);
+    assert.equal(rolled[rolled.length - 1].summary, 'msg-124');
+
+    // 3. 端到端串联：authorize -> 完成 -> correct -> 完成 -> GET /api/tasks/CONV-1/conversation
+    const a1 = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/CONV-1/authorize',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ mode: 'analyze', engine: 'agy', constraintNote: '先看首页逻辑' }),
+    });
+    assert.equal(a1.status, 200);
+    for (let i = 0; i < 40; i += 1) {
+      const s = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+      if (s.tasks.find((t) => t.id === 'CONV-1')?.status === 'plan_ready') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    const c1 = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/CONV-1/correct',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ feedback: '应该看订单模块而不是首页', engine: 'agy' }),
+    });
+    assert.equal(c1.status, 200);
+    for (let i = 0; i < 40; i += 1) {
+      const s = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+      if (s.tasks.find((t) => t.id === 'CONV-1')?.status === 'plan_ready') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    const convRes = await httpRequest({ port, reqPath: '/api/tasks/CONV-1/conversation' });
+    assert.equal(convRes.status, 200);
+    const convJson = JSON.parse(convRes.body);
+    assert.deepEqual(
+      convJson.items.map((x) => x.kind),
+      ['analyze_request', 'analysis_result', 'correction', 'analyze_request', 'analysis_result']
+    );
+    assert.equal(convJson.items[2].summary, '应该看订单模块而不是首页');
+
+    // state.json 只存轻量 conversationCount，不存对话正文
+    const stateJson = JSON.parse(fs.readFileSync(path.join(homeDir, 'state.json'), 'utf8'));
+    const convTask = stateJson.tasks.find((t) => t.id === 'CONV-1');
+    assert.equal(convTask.conversationCount, 5);
+    assert.equal('conversation' in convTask, false);
+  } finally {
+    await srv.stop();
+    if (prevHome === undefined) delete process.env.DEVDESK_HOME;
+    else process.env.DEVDESK_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

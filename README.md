@@ -89,7 +89,7 @@ flowchart LR
 
 ### 4 大核心模块
 
-- **待办 · 三列任务看板**：按 `待开始` / `执行中` / `已完成` 聚合需跟进的任务；钉钉（天蓝竖条）与迭代（紫色竖条）一眼区分，支持来源切换、搜索和项目过滤。抽屉采用清晰三层层级——**焦点层**（内嵌可折叠 `原始需求` 的任务头卡 + `AI 核心结论`）→ **行动层**（编号圆标阅读态 `AI 建议方案`，点击任意步骤即可就地编辑并失焦自动保存；代码位置胶囊；可复制回复草稿）。
+- **待办 · 三列任务看板**：按 `待开始` / `执行中` / `已完成` 聚合需跟进的任务；钉钉（天蓝竖条）与迭代（紫色竖条）一眼区分，支持来源切换、搜索和项目过滤。抽屉采用清晰三层层级——**焦点层**（内嵌可折叠 `原始需求` 的任务头卡）→ **行动层**（一体化的 **AI 核心结论与建议方案卡**，编号圆标阅读态，点击任意步骤即可就地编辑并失焦自动保存；代码位置胶囊）→ **底部控制栏**（三段式模型选择：`引擎 → 模型族 → 推理档位` + 并发执行队列，默认最多 2 个并行，支持排队取消）。
 - **钉钉 · 轻量收件箱**：只读工单池，全宽列表展示模板标签、正文摘要、提交人与时间；点击滑出轻量抽屉查看全文和拆分的补充评论，行尾直接 `+ 加入待办` 或 `结束`。
 - **迭代 · Azure DevOps 动态泳道看板**：通过本机 `az` CLI 同步当前迭代的 PBI、Task / Bug 与父子关系，**自动读取并渲染团队真实自定义列**（兼容默认 `To Do / In Progress / Done` 与任意自定义中文列，如 `计划 / Bug 确认 / 进行中 / 待测试 / 完成`）。跨列拖拽真实写回 Azure 状态与自定义列（若自定义列 PATCH 失败，服务端返回 HTTP `502`，前端自动回滚并重新拉取 Azure 真实状态），拖入完成列自动归档。
 - **原生 macOS 菜单栏 App**：基于 `AppKit` + `WKWebView` 编译（`macos/build-app.sh`），内置原生脚本生成 Sequoia 风格 `.icns` 图标；自动托管本地 Node 服务，关闭窗口缩回菜单栏图标 `DD`，退出时一并停止后台进程。
@@ -143,7 +143,11 @@ npm run build:app
 open "DevDesk AI.app"
 ```
 
-> 构建脚本会通过 `macos/make-icon.swift` + `iconutil` 自动生成 `AppIcon.icns`，并编译 `DevDesk AI.app`（`.app` 产物已加入 `.gitignore`）。
+> 构建脚本会通过 `macos/make-icon.swift` + `iconutil` 自动生成 `AppIcon.icns`，并编译 Universal（`arm64 + x86_64`）自包含 `DevDesk AI.app`（`.app` 与 `.dmg` 产物已加入 `.gitignore`）。如需打包可分发安装包：
+>
+> ```bash
+> bash macos/build-app.sh --dmg /path/to/DevDesk-AI-1.0.0.dmg
+> ```
 
 ### 3. 配置接入（全部在界面「设置」中完成）
 
@@ -161,22 +165,20 @@ open "DevDesk AI.app"
 
 1. 在钉钉开放平台自建应用开通 `Workflow.Form.Read`、`Workflow.Instance.Read` 只读权限。
 2. 在「设置 → 常规配置 → 钉钉 OA 审批接入」填入 `Client ID (AppKey)`、`Client Secret`、你的 `UserID` 以及需监听的审批模板 `ProcessCode`（支持点「拉取模板」勾选）。
-3. **同步模式建议**：
+3. **同步与团队共享**：
    - 复用公司线上已发布应用：务必选择 **「仅只读定时轮询」**（避免与线上服务抢占 Stream 事件）。
    - 新建专用应用：可启用 **「Stream 实时长连接 + 轮询」**。
+   - 支持导出/导入 **团队配置串**（`DEVDESK-DT1:` 前缀），导出时自动剔除个人 `UserID`，方便同事一键复用模板与连接配置。
+   - 已办结、已撤销或已移出待办的钉钉工单会自动归档（正在执行、排队中或待验收的任务保留并提示）。
 
 </details>
 
 <details>
 <summary><strong>🧱 Azure DevOps 迭代同步（可选）</strong></summary>
 
-1. 本机执行一次默认配置（确保 `az` 已登录）：
-   ```bash
-   az extension add --name azure-devops
-   az devops configure --defaults organization=https://dev.azure.com/<your-org> project=<your-project>
-   ```
-2. 打开「设置 → 常规配置 → Azure DevOps 关联状态」，留空 Team 时会调用 `az devops team list` 并取返回列表的首个 Team，也可手动指定团队名。
-3. 切到左侧「迭代」点击 **「同步」** 即可拉取当前迭代与真实自定义列；跨列拖拽写回自定义列时若 PATCH 失败，接口会返回 HTTP `502`，界面会回滚并重新拉取真实状态。
+1. 确保本机已安装 `az` 与 `azure-devops` 扩展（`az extension add --name azure-devops`）。
+2. 打开「设置 → 常规配置 → Azure DevOps 关联状态」，直接点击 **「浏览器登录 Azure」**（无需手填 PAT、组织 URL 或团队名）；也可随时点击 **「退出登录」** 清理会话。
+3. 服务端会自动校验真实 Token 有效期（检测过期会提示重新登录），并自动发现组织、项目与首个团队。切到左侧「迭代」点击 **「同步」** 即可拉取当前迭代与真实自定义列；跨列拖拽写回自定义列时若 PATCH 失败，接口会返回 HTTP `502`，界面会回滚并重新拉取真实状态。
 
 </details>
 
@@ -190,6 +192,7 @@ open "DevDesk AI.app"
 | --- | --- |
 | `~/.devdesk-ai/config.json` | 仓库映射、钉钉凭证与 Team 配置（权限 `0600`，前端脱敏回显） |
 | `~/.devdesk-ai/state.json` | 工单状态、方案与审计记录（重启时自动把中断中的任务标为已停止，绝不自动重跑） |
+| `~/.devdesk-ai/conversations/` | 按任务存储的紧凑 JSONL 对话步骤记录（权限 `0600`） |
 | `~/.devdesk-ai/worktrees/` | 开发期临时 `git worktree` 隔离目录，结束/中止后自动清理 |
 
 ---
@@ -207,8 +210,9 @@ devdesk-ai/
 ├── server/
 │   ├── index.mjs          # HTTP + SSE 本地服务与 API 路由
 │   ├── store.mjs          # 配置/状态持久化与安全红线定义
-│   ├── runner.mjs         # AGY/Codex 调度、预检索、worktree 隔离与提 PR
-│   ├── dingtalk.mjs       # 钉钉 OA 只读轮询与 Stream 客户端
+│   ├── runner.mjs         # AGY/Codex 调度、并发队列、预检索、worktree 隔离与提 PR
+│   ├── models.mjs         # AGY / Codex 模型族与推理档位发现
+│   ├── dingtalk.mjs       # 钉钉 OA 只读轮询、团队配置串与 Stream 客户端
 │   ├── azure.mjs          # Azure DevOps 动态看板同步与状态写回
 │   └── seed.mjs           # 空初始状态
 ├── test/                  # Node 原生回归测试（node --test）

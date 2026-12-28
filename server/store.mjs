@@ -6,6 +6,7 @@ export const DATA_DIR = process.env.DEVDESK_HOME || path.join(os.homedir(), '.de
 export const STATE_FILE = path.join(DATA_DIR, 'state.json');
 export const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 export const WORKTREES_DIR = path.join(DATA_DIR, 'worktrees');
+export const CONVERSATIONS_DIR = path.join(DATA_DIR, 'conversations');
 
 function detectCliBinary(name) {
   const home = os.homedir();
@@ -58,12 +59,105 @@ export function detectHighRisk(text = '') {
 export function ensureDataDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
+  fs.mkdirSync(CONVERSATIONS_DIR, { recursive: true, mode: 0o700 });
+}
+
+function resolveConversationFile(taskId) {
+  ensureDataDirs();
+  const safeName = String(taskId || '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 80) || 'unknown';
+  const base = path.resolve(CONVERSATIONS_DIR);
+  const target = path.resolve(base, `${safeName}.jsonl`);
+  if (!target.startsWith(base + path.sep)) {
+    throw new Error('非法任务对话记录路径');
+  }
+  return target;
+}
+
+// 轻量追加单步对话记录（每单最多保留最近 100 行，绝不存完整 Prompt / rawOutput / diff）
+export function appendTaskConversation(taskId, entry = {}) {
+  try {
+    const file = resolveConversationFile(taskId);
+    const role = ['user', 'assistant', 'system'].includes(entry.role) ? entry.role : 'system';
+    const record = {
+      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: entry.ts || new Date().toISOString(),
+      role,
+      kind: String(entry.kind || 'event').slice(0, 40),
+      ...(entry.engine ? { engine: String(entry.engine).slice(0, 20) } : {}),
+      ...(entry.model ? { model: String(entry.model).slice(0, 80) } : {}),
+      ...(entry.reasoningEffort ? { reasoningEffort: String(entry.reasoningEffort).slice(0, 20) } : {}),
+      ...(Number.isFinite(entry.planVersion) && entry.planVersion > 0 ? { planVersion: entry.planVersion } : {}),
+      summary: String(entry.summary || '').trim().slice(0, 300),
+      ...(Array.isArray(entry.details) && entry.details.length > 0
+        ? { details: entry.details.map((s) => String(s || '').trim().slice(0, 120)).filter(Boolean).slice(0, 8) }
+        : {}),
+    };
+    fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      // 忽略不支持 chmod 的文件系统
+    }
+    const rawLines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    if (rawLines.length > 120) {
+      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, `${rawLines.slice(-100).join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, file);
+    }
+    return record;
+  } catch (err) {
+    console.error(`[store] 追加对话记录失败（${taskId}）：`, err?.message || err);
+    return null;
+  }
+}
+
+export function readTaskConversation(taskId, { limit = 100 } = {}) {
+  try {
+    const file = resolveConversationFile(taskId);
+    if (!fs.existsSync(file)) return [];
+    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    const items = [];
+    for (const line of lines) {
+      try {
+        items.push(JSON.parse(line));
+      } catch {
+        // 跳过损坏单行
+      }
+    }
+    const max = Math.max(1, Math.min(200, Number(limit) || 100));
+    return items.slice(-max);
+  } catch {
+    return [];
+  }
+}
+
+function clampMaxConcurrentRuns(value) {
+  if (value === undefined || value === null || value === '') return 2;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 2;
+  return Math.min(5, Math.max(1, Math.round(num)));
+}
+
+function sanitizeDefaultModels(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    agy: String(src.agy ?? '').trim(),
+    codex: String(src.codex ?? '').trim(),
+  };
 }
 
 export function defaultConfig() {
   return {
     port: 3847,
     defaultEngine: 'agy',
+    defaultModels: {
+      agy: '',
+      codex: '',
+    },
+    maxConcurrentRuns: 2,
     engines: {
       agy: detectCliBinary('agy'),
       codex: detectCliBinary('codex'),
@@ -177,6 +271,8 @@ export function loadConfig() {
   return {
     ...base,
     ...parsed,
+    defaultModels: sanitizeDefaultModels({ ...base.defaultModels, ...(parsed?.defaultModels || {}) }),
+    maxConcurrentRuns: clampMaxConcurrentRuns(parsed?.maxConcurrentRuns || base.maxConcurrentRuns),
     engines: { ...base.engines, ...(parsed?.engines || {}) },
     dingtalk: { ...base.dingtalk, ...(parsed?.dingtalk || {}) },
     azure: { ...base.azure, ...(parsed?.azure || {}) },
@@ -194,6 +290,8 @@ export function getSafeConfig(cfg) {
   return {
     port: cfg.port,
     defaultEngine: cfg.defaultEngine,
+    defaultModels: sanitizeDefaultModels(cfg.defaultModels),
+    maxConcurrentRuns: clampMaxConcurrentRuns(cfg.maxConcurrentRuns),
     engines: cfg.engines,
     repos: cfg.repos,
     dingtalk: {
@@ -241,9 +339,11 @@ export function loadState(createSeedState) {
   let dirty = false;
   const legacyDummyPlanRe = /^(在隔离工作区新建独立开发分支|按需求修改代码并补全单测|推送分支并自动提交 PR，等待你审核|只读扫描代码库相关逻辑分支|输出一句话问题结论与代码位置证据|生成可复制的简明回复草稿)$/;
   for (const task of state.tasks || []) {
-    if (task.status === 'running') {
+    if (task.status === 'running' || task.status === 'queued') {
+      const wasQueued = task.status === 'queued';
       task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
       task.activeRunId = null;
+      task.runStage = null;
       task.stopReason = '应用重启中断，不会自动重跑';
       task.updatedAt = new Date().toISOString();
       state.logs = state.logs || [];
@@ -253,7 +353,9 @@ export function loadState(createSeedState) {
         taskTitle: task.title,
         actor: '系统',
         action: '重启中断保护',
-        summary: '检测到上次退出时任务仍在执行，已安全停止等待手动重新发起',
+        summary: wasQueued
+          ? '检测到上次退出时任务仍在排队，已安全停止等待手动重新发起'
+          : '检测到上次退出时任务仍在执行，已安全停止等待手动重新发起',
         level: 'warn',
         createdAt: new Date().toISOString(),
       });

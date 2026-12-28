@@ -89,10 +89,10 @@ flowchart LR
 
 ### Core Modules
 
-- **Task Board (`Inbox`)**: 3-column Kanban (`To Start` / `Running` / `Done`) with clear source differentiation (sky-blue bar for DingTalk, violet bar for Azure Sprint items). Clicking any card opens a wide 3-tier drawer with an embedded collapsible original request, highlighted **AI Conclusion**, and numbered read-mode **Plan Cards** (click any step to edit inline, auto-saves on blur).
-- **DingTalk Inbox**: Lightweight read-only ticket pool with clean list rows, a slide-over detail drawer separating body text from follow-up comments, and one-click `Add to Inbox` / `Close`.
-- **Azure DevOps Sprint Board**: Syncs the current iteration's PBIs, Tasks/Bugs, and parent-child links via the local `az` CLI. **Automatically mirrors custom Taskboard columns** (from standard `To Do / In Progress / Done` to custom localized workflows) with drag-and-drop write-back. Leaving Team blank runs `az devops team list` and picks the first returned Team; if a custom-column PATCH fails, the server returns HTTP `502` and the UI rolls back and re-syncs the true Azure state.
-- **Native macOS Menu Bar App**: Compiled from `macos/main.swift` (`AppKit` + `WKWebView`) with a build-time generated Sequoia-style `.icns` icon via `macos/make-icon.swift`. Auto-manages the local Node server and keeps standard macOS `⌘C/⌘V/⌘X/⌘A/⌘Z/⌘R` shortcuts working.
+- **Task Board (`Inbox`)**: 3-column Kanban (`To Start` / `Running` / `Done`) with clear source differentiation (sky-blue bar for DingTalk, violet bar for Azure Sprint items). Clicking any card opens a wide 3-tier drawer featuring an embedded collapsible original request, a **unified AI Conclusion & Editable Plan card** (click any numbered step to edit inline, auto-saves on blur), a **3-level model picker** (`Engine → Model Family → Reasoning Effort`), and a FIFO concurrency queue (default max 2 concurrent runs, cancellable while queued).
+- **DingTalk Inbox**: Lightweight read-only ticket pool with clean list rows, a slide-over detail drawer separating body text from follow-up comments, and one-click `Add to Inbox` / `Close`. Supports `DEVDESK-DT1:` team config bundle export/import (automatically strips personal `UserID` on export) and auto-archives completed, terminated, or removed OA tickets (preserving running/queued/pending-review tasks with notices).
+- **Azure DevOps Sprint Board**: Syncs the current iteration's PBIs, Tasks/Bugs, and parent-child links via the local `az` CLI using browser login (no PAT, manual org URL, or team input required). Automatically detects real token expiration and discovers orgs, projects, and the first team. **Mirrors custom Taskboard columns** (from standard `To Do / In Progress / Done` to custom localized workflows) with drag-and-drop write-back; if a custom-column PATCH fails, the server returns HTTP `502` and the UI rolls back and re-syncs the true Azure state.
+- **Native macOS Menu Bar App**: Compiled from `macos/main.swift` (`AppKit` + `WKWebView`) as a self-contained Universal (`arm64 + x86_64`) bundle with a build-time generated Sequoia-style `.icns` icon via `macos/make-icon.swift`. Auto-manages the local Node server and keeps standard macOS `⌘C/⌘V/⌘X/⌘A/⌘Z/⌘R` shortcuts working.
 
 ---
 
@@ -141,7 +141,12 @@ Open `http://127.0.0.1:3847`.
 ```bash
 npm run build:app
 open "DevDesk AI.app"
+
+# Optional: build a distributable Universal (arm64 + x86_64) DMG
+bash macos/build-app.sh --dmg /path/to/DevDesk-AI-1.0.0.dmg
 ```
+
+> Azure DevOps setup is also browser-based inside **Settings → Azure DevOps**: click **Browser Login** / **Logout** (no PAT, manual org URL, or team input needed).
 
 ---
 
@@ -153,6 +158,7 @@ Local configuration, masked secret previews, and task records are stored solely 
 | --- | --- |
 | `~/.devdesk-ai/config.json` | Local repo mappings, DingTalk credentials, Azure Team (`0600` permissions, masked in API) |
 | `~/.devdesk-ai/state.json` | Task state, plans, and audit logs (in-flight runs safely stop on restart) |
+| `~/.devdesk-ai/conversations/` | Per-task compact JSONL conversation step logs (`0600` permissions) |
 | `~/.devdesk-ai/worktrees/` | Temporary `git worktree` sandboxes, auto-removed after completion or stop |
 
 ## 📂 Project Structure
@@ -161,7 +167,7 @@ Local configuration, masked secret previews, and task records are stored solely 
 devdesk-ai/
 ├── docs/assets/   # README preview screenshots (fictional sample data)
 ├── macos/         # Native macOS WKWebView menu bar app & icon builder
-├── server/        # Local HTTP/SSE API, store, runner, DingTalk & Azure connectors
+├── server/        # Local HTTP/SSE API, store, runner, models, DingTalk & Azure connectors
 ├── test/          # Regression tests (node --test)
 ├── ui/            # Zero-dependency frontend assets
 ├── LICENSE
