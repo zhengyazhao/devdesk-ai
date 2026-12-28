@@ -1651,3 +1651,132 @@ echo "1. 调整逻辑"
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Codex/AGY 报错提取（额度耗尽/末尾错误）、非交互参数与 git -C Prompt 禁令', async () => {
+  const root = makeTempDir('dd-codex-flags-');
+  const repoDir = path.join(root, 'repo');
+  const fakeCli = path.join(root, 'fake-codex.sh');
+  const argsLog = path.join(root, 'args.log');
+  fs.mkdirSync(repoDir, { recursive: true });
+  writeExecutable(
+    fakeCli,
+    `#!/bin/sh
+echo "$@" >> "${argsLog}"
+if echo "$*" | grep -q "DEV_MODE_MARKER"; then
+  echo "updated" >> app.txt
+  echo "done"
+else
+  echo "【核心结论】ok"
+fi
+`
+  );
+  git(repoDir, ['init', '-b', 'main']);
+  git(repoDir, ['config', 'user.email', 'test@example.com']);
+  git(repoDir, ['config', 'user.name', 'Test User']);
+  fs.writeFileSync(path.join(repoDir, 'app.txt'), 'hello\n', 'utf8');
+  git(repoDir, ['add', 'app.txt']);
+  git(repoDir, ['commit', '-m', 'init']);
+
+  try {
+    const runner = await import(moduleUrl('server/runner.mjs'));
+
+    // 1. 额度耗尽识别（不让开头 stdin/approval 警告掩盖末尾 ERROR）
+    const limitMsg = runner.formatEngineFailure('CODEX', {
+      code: 1,
+      stderr: [
+        'Reading additional input from stdin. Close stdin to start the turn.',
+        'WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.',
+        '- To review requests yourself, run this turn from the TUI.',
+        'x'.repeat(350),
+        'ERROR: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), or try again at 4:02 AM.',
+      ].join('\n'),
+      stdout: '',
+    });
+    assert.match(limitMsg, /CODEX 账号额度已用尽（预计 4:02 AM 恢复）/);
+    assert.doesNotMatch(limitMsg, /Reading additional input/);
+
+    // 2. 长 stderr 末尾报错优先提取
+    const tailMsg = runner.formatEngineFailure('CODEX', {
+      code: 1,
+      stderr: `Reading additional input from stdin.\n${'noise line\n'.repeat(40)}ERROR: backend connection reset by peer`,
+      stdout: '',
+    }, { phase: 'develop' });
+    assert.match(tailMsg, /开发执行异常（code 1）/);
+    assert.match(tailMsg, /backend connection reset by peer/);
+    assert.doesNotMatch(tailMsg, /Reading additional input/);
+
+    // 3. runner.mjs 依然禁止 command(git -C)，且只读 Prompt 明确禁止 git -C
+    const src = fs.readFileSync(path.join(REPO_ROOT, 'server/runner.mjs'), 'utf8');
+    assert.equal(src.includes("'command(git -C)'"), false);
+    assert.equal(src.includes("'command(git rev-parse)'"), true);
+    assert.match(src, /禁止使用 git -C/);
+
+    // 4. codex 只读分析参数：-c approval_policy="never" --ephemeral --skip-git-repo-check
+    const state = { nextSeq: 1, logs: [], tasks: [] };
+    const cfg = {
+      defaultEngine: 'codex',
+      maxConcurrentRuns: 2,
+      engines: { agy: fakeCli, codex: fakeCli },
+      repos: [{ id: 'r1', name: 'demo', path: repoDir, baseBranch: 'main', prPlatform: '' }],
+      azure: { prMode: 'sandbox' },
+    };
+    const task = {
+      id: 'CX-1',
+      source: 'dingtalk',
+      status: 'pending_analysis',
+      inInbox: true,
+      title: '测试 Codex 只读参数',
+      summary: 'desc',
+      repoId: 'r1',
+      plan: [],
+      correctionHistory: [],
+      revisionHistory: [],
+      authorizations: [],
+    };
+    state.tasks.push(task);
+    const r1 = runner.startTaskRun({
+      task,
+      mode: 'analyze',
+      engine: 'codex',
+      model: 'gpt-6.1-sol',
+      getState: () => state,
+      getConfig: () => cfg,
+      persist: () => {},
+      emit: () => {},
+    });
+    assert.equal(r1.ok, true);
+    for (let i = 0; i < 40; i += 1) {
+      if (task.status === 'plan_ready') break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.equal(task.status, 'plan_ready');
+    const analyzeArgs = fs.readFileSync(argsLog, 'utf8').trim();
+    assert.match(analyzeArgs, /-s read-only -c approval_policy="never" --ephemeral --skip-git-repo-check -C/);
+
+    // 5. codex 开发模式参数：含 -c approval_policy="never"，不含 --ephemeral / --skip-git-repo-check
+    fs.writeFileSync(argsLog, '', 'utf8');
+    task.title = 'DEV_MODE_MARKER';
+    const r2 = runner.startTaskRun({
+      task,
+      mode: 'develop',
+      engine: 'codex',
+      model: 'gpt-6.1-sol',
+      getState: () => state,
+      getConfig: () => cfg,
+      persist: () => {},
+      emit: () => {},
+    });
+    assert.equal(r2.ok, true);
+    for (let i = 0; i < 60; i += 1) {
+      if (task.status === 'pending_review' || task.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.equal(task.status, 'pending_review', task.lastError || '');
+    const devArgs = fs.readFileSync(argsLog, 'utf8').trim();
+    assert.match(devArgs, /-s workspace-write -c approval_policy="never" -C/);
+    assert.doesNotMatch(devArgs, /--ephemeral/);
+    assert.doesNotMatch(devArgs, /--skip-git-repo-check/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

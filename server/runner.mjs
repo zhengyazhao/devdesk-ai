@@ -477,6 +477,35 @@ function recordTurn(task, entry) {
   return saved;
 }
 
+export function formatEngineFailure(engineLabel, result = {}, { phase = 'analyze' } = {}) {
+  const stderr = String(result.stderr || '').trim();
+  const stdout = String(result.stdout || '').trim();
+  const combined = `${stderr}\n${stdout}`.trim();
+
+  if (/print timeout|DEADLINE_EXCEEDED/i.test(combined)) {
+    return phase === 'develop'
+      ? `${engineLabel} 开发执行超时（已超过 5 分钟），请拆分任务或缩小修改范围后重试`
+      : 'AI 查代码超时（已超过 5 分钟，仓库较大或检索范围偏宽），请在「补充方向」里写具体页面/表名/接口名后重试';
+  }
+
+  if (/hit your usage limit|usage limit reached|rate_limit_exceeded/i.test(combined)) {
+    const resetMatch = combined.match(/try again at ([^\n.]+)/i);
+    const resetHint = resetMatch ? `（预计 ${resetMatch[1].trim()} 恢复）` : '';
+    return `${engineLabel} 账号额度已用尽${resetHint}，请稍后重试或切换其他引擎`;
+  }
+
+  const errLineRe = /(?:^|\s)(?:ERROR:|Error:|fatal:)|agy:\s*no output produced|permission check failed|auto-denied|not inside a trusted directory|unauthorized|authentication failed/i;
+  const errLines = combined
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && errLineRe.test(l));
+  const detail = (errLines.length > 0 ? errLines.slice(-2).join(' | ') : (stderr || stdout || '无输出')).slice(-300);
+  const prefix = phase === 'develop'
+    ? `${engineLabel} 开发执行异常（code ${result.code}）：`
+    : `${engineLabel} 未返回有效结果（code ${result.code}）：`;
+  return `${prefix}${detail}`;
+}
+
 function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEffort = '', cwd, extraDirs = [], prompt, onChunk, onRegister }) {
   return new Promise((resolve, reject) => {
     const effectiveEffort = sanitizeReasoningEffort(reasoningEffort);
@@ -487,11 +516,16 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
       args = ['exec'];
       if (effectiveModel) args.push('-m', effectiveModel);
       if (effectiveEffort) args.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
-      args.push('-s', sandbox, '-C', cwd, prompt);
+      args.push('-s', sandbox, '-c', 'approval_policy="never"');
+      if (mode !== 'develop') {
+        args.push('--ephemeral', '--skip-git-repo-check');
+      }
+      args.push('-C', cwd, prompt);
     } else {
       // 会话级最小权限白名单（不改全局 settings.json，不开 --dangerously-skip-permissions）
       // 注意：agy 的 command(...) 按字面词前缀匹配，禁止写尾随 * 或放开 git -C
       const readonlyCommands = [
+        'command(git rev-parse)',
         'command(git grep)',
         'command(git ls-files)',
         'command(git status)',
@@ -918,7 +952,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
           const prompt = [
             `请只读查看代码，诊断这个工单到底是什么问题并给出具体改动方案。禁止修改任何文件。`,
-            `【重要效率要求】优先用 read_file 查看候选文件；仅执行单条简单检索命令，禁止用 &&、|、; 拼接复合命令，禁止派发子代理（invoke_subagent / run_workflow / swarm）！请直接用 git grep（不要写 cd ... &&）和 read_file 在 3~6 次工具调用内快速定位并直接作答。`,
+            `【重要效率要求】优先用 read_file 查看候选文件；仅执行单条简单检索命令，禁止用 &&、|、; 拼接复合命令，禁止使用 git -C（会被无头权限策略直接拦截），禁止派发子代理（invoke_subagent / run_workflow / swarm）！请直接用 git grep（当前目录，不要写 cd ... && 或 git -C）、rg / grep（跨目录或子仓库检索请直接传路径）和 read_file 在 3~6 次工具调用内快速定位并直接作答。`,
             `当前代码工作目录：${analyzeCwd}${extraDirs.length ? `\n包含的子 Git 仓库：\n${extraDirs.join('\n')}` : ''}`,
             corrections.length
               ? `【负责人纠正意见（务必优先遵照）】\n${corrections.map((c, i) => `${i + 1}. ${c.feedback}`).join('\n')}`
@@ -959,10 +993,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           result.stdout.includes('【核心结论】');
 
         if (!hasUsablePartial && (result.code !== 0 || !result.stdout || /no output produced/i.test(result.stderr || ''))) {
-          if (isTimeout) {
-            throw new Error('AI 查代码超时（已超过 5 分钟，仓库较大或检索范围偏宽），请在「补充方向」里写具体页面/表名/接口名后重试');
-          }
-          throw new Error(`${engineLabel} 未返回有效结果（code ${result.code}）：${(result.stderr || result.stdout || '无输出').slice(0, 300)}`);
+          throw new Error(formatEngineFailure(engineLabel, result, { phase: 'analyze' }));
         }
 
         const parsed = parseAnalysisOutput(result.stdout, task);
@@ -1038,7 +1069,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       const files = await listRepoFiles(worktreePath);
       const prompt = [
         `你正在一个独立的 git worktree 隔离分支（${branch}）内开发任务。`,
-        `严格禁止：派发子代理（invoke_subagent / run_workflow / swarm）、合并主干、执行 git push/git commit、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
+        `严格禁止：使用 git -C（会被无头权限策略拦截）、派发子代理（invoke_subagent / run_workflow / swarm）、合并主干、执行 git push/git commit、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
         files.length ? `仓库文件清单：\n${files.join('\n')}` : '',
         `任务标题：${task.title}`,
         `需求描述：${task.summary}`,
@@ -1068,7 +1099,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       if (!isStillActive()) return;
 
       if (result.code !== 0) {
-        throw new Error(`${engineLabel} 开发执行异常（code ${result.code}）：${(result.stderr || result.stdout || '').slice(-300)}`);
+        throw new Error(formatEngineFailure(engineLabel, result, { phase: 'develop' }));
       }
 
       // 确定性脚本收尾：检查变更 -> 提交 -> 跑测试 -> push -> 创建 PR
