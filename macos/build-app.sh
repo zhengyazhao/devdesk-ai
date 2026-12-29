@@ -71,6 +71,9 @@ echo "Bundling clean server and UI resources..."
 cp -R "$ROOT/server" "$RES_DIR/server"
 cp -R "$ROOT/ui" "$RES_DIR/ui"
 cp "$ROOT/package.json" "$RES_DIR/package.json"
+if [[ -f "$ROOT/LICENSE" ]]; then
+  cp "$ROOT/LICENSE" "$RES_DIR/LICENSE"
+fi
 find "$RES_DIR" -name '.DS_Store' -delete
 
 echo "Compiling native macOS wrapper..."

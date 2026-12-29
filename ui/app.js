@@ -19,6 +19,7 @@
     sprintSearch: '',
     settingsTab: 'general', // general | archived
     settingsDirty: false,
+    _azEventSeq: 0,
     archiveSearch: '',
     archiveSource: 'all', // all | dingtalk | azure
     tasks: [],
@@ -399,9 +400,17 @@
       const isEditingSettings =
         state.nav === 'settings' &&
         (state.settingsDirty || activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
-      if (state.nav === 'settings' && state.settingsTab === 'general' && !isEditingSettings) {
+    if (state.nav === 'settings' && state.settingsTab === 'general') {
+      if (!isEditingSettings) {
         renderDetail();
+      } else {
+        const azCard = document.getElementById('azSettingsCard');
+        if (azCard && !azCard.contains(document.activeElement)) {
+          azCard.innerHTML = renderAzureSettingsCardInner();
+          bindAzureSettingsCardActions();
+        }
       }
+    }
     } catch {
       // ignore
     }
@@ -2267,6 +2276,142 @@
     if (state.drawerTaskId) renderDrawer();
   }
 
+  function renderAzureSettingsCardInner() {
+    const az = state.azureStatus;
+    const cfg = state.config || { azure: {} };
+    return `
+      <div class="panel-card-head">
+        <span class="panel-card-title">Azure DevOps 账号登录</span>
+        <span class="status-pill-plain">
+          <span class="status-dot ${az?.loggedIn ? 'dot-green' : (az?.loginInProgress ? 'dot-indigo' : (az?.tokenExpired || az?.cliInstalled ? 'dot-amber' : 'dot-red'))}"></span>
+          ${az?.loggedIn
+            ? `已登录${az?.user ? `（${esc(az.user)}）` : ''}`
+            : (az?.loginInProgress
+              ? '等待浏览器完成授权…'
+              : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled ? '未登录 Azure' : '未检测到 az CLI')))}
+        </span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        ${az?.loggedIn
+          ? `
+            <button class="btn btn-secondary btn-sm" id="azLogoutBtn" type="button">退出登录</button>
+            <button class="btn btn-secondary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待浏览器授权…' : '重新登录'}</button>
+          `
+          : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待浏览器授权…' : '浏览器登录 Azure'}</button>`}
+        ${(az?.organization || cfg.azure?.organization)
+          ? `<span style="font-size:12.5px;color:var(--text-subtle);margin-left:auto">已关联：${esc(az?.organization || cfg.azure?.organization)}${(az?.project || cfg.azure?.project) ? ` / ${esc(az?.project || cfg.azure?.project)}` : '（请选择下方项目并点应用所选）'}</span>`
+          : ''}
+      </div>
+      ${az?.loggedIn && ((az.organizations || []).length > 1 || (az.projects || []).length > 1) ? `
+        <div class="form-grid" style="margin-top:12px">
+          ${(az.organizations || []).length > 1 ? `
+            <div class="field">
+              <label>选择组织</label>
+              <select id="azOrgSelect">
+                ${az.organizations.map((o) => `<option value="${esc(o.url)}" ${o.url === (az.organization || cfg.azure?.organization) ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}
+              </select>
+            </div>` : ''}
+          ${(az.projects || []).length > 1 ? `
+            <div class="field">
+              <label>选择项目</label>
+              <select id="azProjectSelect">
+                ${az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+              </select>
+            </div>` : ''}
+          <div class="field" style="display:flex;align-items:flex-end">
+            <button class="btn btn-primary btn-sm" id="saveAzPickBtn" type="button">应用所选</button>
+          </div>
+        </div>
+      ` : ''}
+      ${az?.error ? `<div style="margin-top:8px;font-size:12px;color:var(--text-subtle)">${esc(az.error)}</div>` : ''}
+    `;
+  }
+
+  function bindAzureSettingsCardActions() {
+    const az = state.azureStatus;
+    const cfg = state.config || { azure: {} };
+    const azLogoutBtn = document.getElementById('azLogoutBtn');
+    if (azLogoutBtn) {
+      azLogoutBtn.onclick = async () => {
+        azLogoutBtn.disabled = true;
+        azLogoutBtn.textContent = '退出中';
+        try {
+          const r = await api('/api/azure/logout', { method: 'POST' });
+          state.azureStatus = r.status;
+          toast('已退出 Azure 登录并清除本地关联');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          azLogoutBtn.disabled = false;
+          azLogoutBtn.textContent = '退出登录';
+        }
+      };
+    }
+
+    const azOrgSel = document.getElementById('azOrgSelect');
+    if (azOrgSel) {
+      azOrgSel.onchange = () => {
+        const projSel = document.getElementById('azProjectSelect');
+        const curOrg = (az?.organization || cfg.azure?.organization || '').replace(/\/+$/, '').toLowerCase();
+        const nextOrg = azOrgSel.value.replace(/\/+$/, '').toLowerCase();
+        if (projSel && nextOrg !== curOrg) {
+          projSel.innerHTML = '<option value="">切换组织后请先点「应用所选」</option>';
+          projSel.disabled = true;
+        } else if (projSel && (az?.projects || []).length > 0) {
+          projSel.innerHTML = az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('');
+          projSel.disabled = false;
+        }
+      };
+    }
+
+    const saveAzPickBtn = document.getElementById('saveAzPickBtn');
+    if (saveAzPickBtn) {
+      saveAzPickBtn.onclick = async () => {
+        const organization = document.getElementById('azOrgSelect')?.value || az?.organization || cfg.azure?.organization || '';
+        const projSel = document.getElementById('azProjectSelect');
+        const project = projSel && !projSel.disabled ? (projSel.value || '') : '';
+        try {
+          const r = await api('/api/azure/configure', {
+            method: 'POST',
+            body: JSON.stringify({ organization, project }),
+          });
+          state.azureStatus = r.status;
+          toast('已切换并关联所选 Azure 组织/项目');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+
+    const azLoginBtn = document.getElementById('azLoginBtn');
+    if (azLoginBtn) {
+      azLoginBtn.onclick = async () => {
+        const seqBefore = state._azEventSeq;
+        azLoginBtn.disabled = true;
+        azLoginBtn.textContent = '拉起登录页…';
+        try {
+          const r = await api('/api/azure/login', { method: 'POST' });
+          toast(r.message || '已在浏览器打开 Azure 登录页，完成授权后将自动同步');
+          // 仅在请求往返期间尚未收到完成态 SSE 时置为等待中，防止把已完成的 SSE 状态覆盖回禁用态
+          if (state._azEventSeq === seqBefore && state.azureStatus) {
+            state.azureStatus.loginInProgress = Boolean(r.loginInProgress);
+            const azCard = document.getElementById('azSettingsCard');
+            if (azCard) {
+              azCard.innerHTML = renderAzureSettingsCardInner();
+              bindAzureSettingsCardActions();
+            }
+          }
+        } catch (err) {
+          azLoginBtn.disabled = false;
+          azLoginBtn.textContent = az?.loggedIn ? '重新登录' : '浏览器登录 Azure';
+          toast(err.message, 'error');
+        }
+      };
+    }
+  }
+
   function renderSettingsPage() {
     const cfg = state.config || { repos: [], dingtalk: {}, azure: {}, redlines: [] };
     const archivedTasks = state.tasks.filter((t) => t.status === 'archived');
@@ -2386,50 +2531,8 @@
           <h1 class="page-title">设置</h1>
           ${tabsHtml}
 
-          <div class="panel-card">
-            <div class="panel-card-head">
-              <span class="panel-card-title">Azure DevOps 账号登录</span>
-              <span class="status-pill-plain">
-                <span class="status-dot ${az?.loggedIn ? 'dot-green' : (az?.tokenExpired || az?.cliInstalled ? 'dot-amber' : 'dot-red')}"></span>
-                ${az?.loggedIn
-                  ? `已登录${az?.user ? `（${esc(az.user)}）` : ''}`
-                  : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled ? '未登录 Azure' : '未检测到 az CLI'))}
-              </span>
-            </div>
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-              ${az?.loggedIn
-                ? `
-                  <button class="btn btn-secondary btn-sm" id="azLogoutBtn" type="button">退出登录</button>
-                  <button class="btn btn-secondary btn-sm" id="azLoginBtn" type="button">重新登录</button>
-                `
-                : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button">浏览器登录 Azure</button>`}
-              <button class="btn btn-secondary btn-sm" id="azRefreshBtn" type="button">检测状态</button>
-              ${(az?.organization || cfg.azure?.organization)
-                ? `<span style="font-size:12.5px;color:var(--text-subtle);margin-left:auto">已关联：${esc(az?.organization || cfg.azure?.organization)}${(az?.project || cfg.azure?.project) ? ` / ${esc(az?.project || cfg.azure?.project)}` : ''}</span>`
-                : ''}
-            </div>
-            ${az?.loggedIn && ((az.organizations || []).length > 1 || (az.projects || []).length > 1) ? `
-              <div class="form-grid" style="margin-top:12px">
-                ${(az.organizations || []).length > 1 ? `
-                  <div class="field">
-                    <label>选择组织</label>
-                    <select id="azOrgSelect">
-                      ${az.organizations.map((o) => `<option value="${esc(o.url)}" ${o.url === (az.organization || cfg.azure?.organization) ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}
-                    </select>
-                  </div>` : ''}
-                ${(az.projects || []).length > 1 ? `
-                  <div class="field">
-                    <label>选择项目</label>
-                    <select id="azProjectSelect">
-                      ${az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('')}
-                    </select>
-                  </div>` : ''}
-                <div class="field" style="display:flex;align-items:flex-end">
-                  <button class="btn btn-primary btn-sm" id="saveAzPickBtn" type="button">应用所选</button>
-                </div>
-              </div>
-            ` : ''}
-            ${az?.error ? `<div style="margin-top:8px;font-size:12px;color:var(--text-subtle)">${esc(az.error)}</div>` : ''}
+          <div class="panel-card" id="azSettingsCard">
+            ${renderAzureSettingsCardInner()}
           </div>
 
           <div class="panel-card">
@@ -2555,90 +2658,7 @@
       };
     });
 
-    const azLogoutBtn = document.getElementById('azLogoutBtn');
-    if (azLogoutBtn) {
-      azLogoutBtn.onclick = async () => {
-        azLogoutBtn.disabled = true;
-        azLogoutBtn.textContent = '退出中';
-        try {
-          const r = await api('/api/azure/logout', { method: 'POST' });
-          state.azureStatus = r.status;
-          toast('已退出 Azure 登录并清除本地关联');
-          await loadState(true);
-        } catch (err) {
-          toast(err.message, 'error');
-        } finally {
-          azLogoutBtn.disabled = false;
-          azLogoutBtn.textContent = '退出登录';
-        }
-      };
-    }
-
-    const azOrgSel = document.getElementById('azOrgSelect');
-    if (azOrgSel) {
-      azOrgSel.onchange = () => {
-        const projSel = document.getElementById('azProjectSelect');
-        const curOrg = (az?.organization || cfg.azure?.organization || '').replace(/\/+$/, '').toLowerCase();
-        const nextOrg = azOrgSel.value.replace(/\/+$/, '').toLowerCase();
-        if (projSel && nextOrg !== curOrg) {
-          projSel.innerHTML = '<option value="">切换组织后请先点「应用所选」</option>';
-          projSel.disabled = true;
-        } else if (projSel && (az?.projects || []).length > 0) {
-          projSel.innerHTML = az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('');
-          projSel.disabled = false;
-        }
-      };
-    }
-
-    const saveAzPickBtn = document.getElementById('saveAzPickBtn');
-    if (saveAzPickBtn) {
-      saveAzPickBtn.onclick = async () => {
-        const organization = document.getElementById('azOrgSelect')?.value || '';
-        const projSel = document.getElementById('azProjectSelect');
-        const project = projSel && !projSel.disabled ? (projSel.value || '') : '';
-        try {
-          const r = await api('/api/azure/configure', {
-            method: 'POST',
-            body: JSON.stringify({ organization, project }),
-          });
-          state.azureStatus = r.status;
-          toast('已切换并关联所选 Azure 组织/项目');
-          await loadState(true);
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
-    }
-
-    document.getElementById('azLoginBtn').onclick = async () => {
-      try {
-        const r = await api('/api/azure/login', { method: 'POST' });
-        toast(r.message || '已在浏览器打开 Azure 登录页');
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    };
-
-    document.getElementById('azRefreshBtn').onclick = async () => {
-      const btn = document.getElementById('azRefreshBtn');
-      btn.disabled = true;
-      btn.textContent = '检测中';
-      try {
-        state.azureStatus = await api('/api/azure/status');
-        toast(
-          state.azureStatus.loggedIn
-            ? '已检测到 Azure 登录状态'
-            : (state.azureStatus.tokenExpired ? 'Azure 登录已过期，请重新登录' : '尚未完成 Azure 登录'),
-          state.azureStatus.loggedIn ? 'info' : 'error'
-        );
-        renderDetail();
-      } catch (err) {
-        toast(err.message, 'error');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '检测状态';
-      }
-    };
+    bindAzureSettingsCardActions();
 
     document.getElementById('refreshModelsBtn').onclick = async () => {
       const btn = document.getElementById('refreshModelsBtn');
@@ -2922,7 +2942,7 @@
         state.settingsDirty = false;
       }
       closeDrawer();
-      if (state.nav === 'settings' && !state.azureStatus) {
+      if (state.nav === 'settings') {
         loadAzureStatus();
       }
       render();
@@ -2954,6 +2974,38 @@
             const labelSpan = bar.querySelector('span:nth-child(2)');
             if (labelSpan) labelSpan.textContent = payload.runStage;
             else bar.innerHTML = `<span class="status-dot dot-indigo"></span><span>${esc(payload.runStage)}</span>`;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('azure:status', (e) => {
+      try {
+        state._azEventSeq += 1;
+        const nextAz = JSON.parse(e.data);
+        const wasLoggedIn = Boolean(state.azureStatus?.loggedIn);
+        const wasPending = Boolean(state.azureStatus?.loginInProgress);
+        state.azureStatus = nextAz;
+        if (state.config?.azure && nextAz.configured) {
+          state.config.azure.organization = nextAz.organization || state.config.azure.organization;
+          state.config.azure.project = nextAz.project || state.config.azure.project;
+        }
+        if (!wasLoggedIn && nextAz.loggedIn && wasPending) {
+          toast(`Azure 已自动登录${nextAz.user ? `（${nextAz.user}）` : ''}`);
+        }
+        if (state.nav === 'settings' && state.settingsTab === 'general') {
+          const hasSettingsFocus =
+            els.detailPane.contains(document.activeElement) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+          if (!state.settingsDirty && !hasSettingsFocus) {
+            renderDetail();
+          } else {
+            const azCard = document.getElementById('azSettingsCard');
+            if (azCard && !azCard.contains(document.activeElement)) {
+              azCard.innerHTML = renderAzureSettingsCardInner();
+              bindAzureSettingsCardActions();
+            }
           }
         }
       } catch {
@@ -3013,6 +3065,12 @@
       }
     });
   }
+
+  window.addEventListener('focus', () => {
+    if (state.nav === 'settings' || state.azureStatus?.loginInProgress) {
+      loadAzureStatus();
+    }
+  });
 
   loadState(false).then(() => {
     loadAzureStatus();
