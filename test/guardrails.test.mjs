@@ -1780,3 +1780,140 @@ fi
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('方案超过 15 步返回 400 拒绝静默截断（plan 与 authorize 原子校验）', async () => {
+  const root = makeTempDir('dd-plan-limit-');
+  const homeDir = path.join(root, 'home');
+  const repoA = path.join(root, 'repoA');
+  const repoB = path.join(root, 'repoB');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+
+  const port = 3920;
+  const seedConfig = {
+    port,
+    defaultEngine: 'codex',
+    repos: [
+      { id: 'r-a', name: 'repoA', path: repoA, baseBranch: 'main', prPlatform: 'azure', testCommand: '', isDefault: true },
+      { id: 'r-b', name: 'repoB', path: repoB, baseBranch: 'main', prPlatform: 'azure', testCommand: '', isDefault: false },
+    ],
+    azure: { prMode: 'sandbox' },
+  };
+  const fpA = `r-a|${path.resolve(repoA)}|main|azure`;
+  const seedState = {
+    nextSeq: 1,
+    sprint: null,
+    logs: [],
+    tasks: [
+      {
+        id: 'T-PLAN-1',
+        source: 'dingtalk',
+        status: 'plan_ready',
+        inInbox: true,
+        title: '测试方案步数硬校验',
+        summary: 'desc',
+        repoId: 'r-a',
+        analyzedRepoId: 'r-a',
+        analyzedRepoFingerprint: fpA,
+        analysisReady: true,
+        analysis: { headline: 'ok', facts: [] },
+        constraintNote: '原始约束',
+        plan: ['原始步骤1', '原始步骤2'],
+        correctionHistory: [],
+        revisionHistory: [],
+        authorizations: [],
+      },
+    ],
+  };
+
+  const srv = await startTempServer({ port, homeDir, seedConfig, seedState });
+  try {
+    const hdrs = { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token };
+    const sixteenSteps = Array.from({ length: 16 }, (_, idx) => `步骤 ${idx + 1}`);
+
+    // 1. POST /api/tasks/:id/plan 传 16 步非空内容 -> 400，且原 task.plan 未被截断覆盖
+    const plan16Res = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-PLAN-1/plan',
+      headers: hdrs,
+      body: JSON.stringify({ plan: sixteenSteps }),
+    });
+    assert.equal(plan16Res.status, 400);
+    const plan16Body = JSON.parse(plan16Res.body);
+    assert.equal(plan16Body.ok, false);
+    assert.equal(plan16Body.error, '建议方案最多支持 15 个步骤，请合并部分步骤后再保存');
+
+    const stAfterPlan16 = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const taskAfterPlan16 = stAfterPlan16.tasks.find((t) => t.id === 'T-PLAN-1');
+    assert.deepEqual(taskAfterPlan16.plan, ['原始步骤1', '原始步骤2']);
+
+    // 2. POST /api/tasks/:id/plan 传 15 步非空内容 + 若干空字符串 -> 200，且 /api/state 完整返回 15 步
+    const fifteenValidSteps = Array.from({ length: 15 }, (_, idx) => `有效步骤 ${idx + 1}`);
+    const paddedFifteen = ['', '   ', ...fifteenValidSteps.slice(0, 7), '\n\t', ...fifteenValidSteps.slice(7), '  '];
+    const plan15Res = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-PLAN-1/plan',
+      headers: hdrs,
+      body: JSON.stringify({ plan: paddedFifteen }),
+    });
+    assert.equal(plan15Res.status, 200);
+    assert.equal(JSON.parse(plan15Res.body).ok, true);
+
+    const stAfterPlan15 = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const taskAfterPlan15 = stAfterPlan15.tasks.find((t) => t.id === 'T-PLAN-1');
+    assert.deepEqual(taskAfterPlan15.plan, fifteenValidSteps);
+    assert.equal(taskAfterPlan15.plan.length, 15);
+
+    // 3. POST /api/tasks/:id/authorize 传 16 步 plan + constraintNote + repoId -> 400，且原 plan/constraintNote/repoId 均未被污染
+    const auth16Res = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-PLAN-1/authorize',
+      headers: hdrs,
+      body: JSON.stringify({
+        mode: 'develop',
+        repoId: 'r-b',
+        constraintNote: '不应被写入',
+        plan: sixteenSteps,
+      }),
+    });
+    assert.equal(auth16Res.status, 400);
+    const auth16Body = JSON.parse(auth16Res.body);
+    assert.equal(auth16Body.ok, false);
+    assert.equal(auth16Body.error, '建议方案最多支持 15 个步骤，请合并部分步骤后再执行');
+
+    const stAfterAuth16 = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const taskAfterAuth16 = stAfterAuth16.tasks.find((t) => t.id === 'T-PLAN-1');
+    assert.deepEqual(taskAfterAuth16.plan, fifteenValidSteps);
+    assert.equal(taskAfterAuth16.constraintNote, '原始约束');
+    assert.equal(taskAfterAuth16.repoId, 'r-a');
+    assert.equal(taskAfterAuth16.analysisReady, true);
+
+    // 4. POST /api/tasks/:id/authorize (mode: 'develop') 传合法步数但跨仓库 repoId: 'r-b' -> 403，且不得半截污染内存态
+    const devWrongRepo = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-PLAN-1/authorize',
+      headers: hdrs,
+      body: JSON.stringify({
+        mode: 'develop',
+        repoId: 'r-b',
+        constraintNote: '跨仓不应被写入',
+        plan: ['跨仓不应覆盖步骤'],
+      }),
+    });
+    assert.equal(devWrongRepo.status, 403);
+    const stAfterWrongRepo = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const taskAfterWrongRepo = stAfterWrongRepo.tasks.find((t) => t.id === 'T-PLAN-1');
+    assert.equal(taskAfterWrongRepo.status, 'plan_ready');
+    assert.equal(taskAfterWrongRepo.repoId, 'r-a');
+    assert.equal(taskAfterWrongRepo.analysisReady, true);
+    assert.equal(taskAfterWrongRepo.constraintNote, '原始约束');
+    assert.deepEqual(taskAfterWrongRepo.plan, fifteenValidSteps);
+  } finally {
+    await srv.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

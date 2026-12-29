@@ -1,4 +1,6 @@
 (() => {
+  const MAX_PLAN_STEPS = 15;
+
   const state = {
     nav: 'inbox', // inbox | dingtalk | sprint | settings
     tab: 'all',
@@ -16,6 +18,7 @@
     sprintType: 'all', // all | PBI | Task
     sprintSearch: '',
     settingsTab: 'general', // general | archived
+    settingsDirty: false,
     archiveSearch: '',
     archiveSource: 'all', // all | dingtalk | azure
     tasks: [],
@@ -182,7 +185,29 @@
     return lastAuth?.authorizedAt || task.updatedAt || null;
   }
 
-  function getRepoName(repoId) {
+  function hasStaleBoundRepo(task) {
+    const repos = state.config?.repos || [];
+    if (!task || (!task.analysisReady && !task.pr)) return false;
+    return Boolean(task.repoId && !repos.some((r) => r.id === task.repoId));
+  }
+
+  function resolveTaskRepo(task) {
+    const repos = state.config?.repos || [];
+    if (repos.length === 0) return null;
+    if (task?.repoId) {
+      const exact = repos.find((r) => r.id === task.repoId);
+      if (exact) return exact;
+      // 已有分析方案或 PR 但原绑定仓库已被移除：禁止静默改绑到其他仓库
+      if (hasStaleBoundRepo(task)) return null;
+    }
+    if (repos.length === 1) return repos[0];
+    return repos.find((r) => r.isDefault) || repos[0] || null;
+  }
+
+  function getRepoName(repoId, task = null) {
+    if (task) {
+      return resolveTaskRepo(task)?.name || '';
+    }
     const repo = (state.config?.repos || []).find((r) => r.id === repoId);
     return repo ? repo.name : '';
   }
@@ -320,7 +345,7 @@
     return data;
   }
 
-  async function loadState(preserveSelection = true) {
+  async function loadState(preserveSelection = true, { fromEvent = false } = {}) {
     const data = await api('/api/state');
     state.tasks = data.tasks || [];
     state.logs = data.logs || [];
@@ -341,8 +366,23 @@
       activeDrawerTask.status === prevDrawerStatus
     );
     state._lastDrawerStatus = activeDrawerTask?.status || null;
+    const hasSettingsFocus =
+      state.nav === 'settings' &&
+      state.settingsTab === 'general' &&
+      els.detailPane.contains(document.activeElement) &&
+      ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+    const protectSettingsDraft =
+      fromEvent &&
+      state.nav === 'settings' &&
+      state.settingsTab === 'general' &&
+      (state.settingsDirty || hasSettingsFocus);
     renderNav();
-    if (!inDrawerEdit || state.nav !== 'inbox') {
+    if (protectSettingsDraft) {
+      const archTab = els.detailPane.querySelector('[data-stab="archived"]');
+      if (archTab) {
+        archTab.textContent = `已归档 ${state.tasks.filter((t) => t.status === 'archived').length}`;
+      }
+    } else if (!inDrawerEdit || state.nav !== 'inbox') {
       renderDetail();
     } else {
       renderInboxBoard();
@@ -356,7 +396,9 @@
     try {
       state.azureStatus = await api('/api/azure/status');
       const activeTag = document.activeElement?.tagName;
-      const isEditingSettings = state.nav === 'settings' && (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
+      const isEditingSettings =
+        state.nav === 'settings' &&
+        (state.settingsDirty || activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
       if (state.nav === 'settings' && state.settingsTab === 'general' && !isEditingSettings) {
         renderDetail();
       }
@@ -372,7 +414,8 @@
         state.engineModels = { agy: r.agy, codex: r.codex };
         const activeTag = document.activeElement?.tagName;
         const isEditing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
-        if (state.nav === 'settings' && state.settingsTab === 'general' && !isEditing) {
+        const isEditingSettings = state.nav === 'settings' && (state.settingsDirty || isEditing);
+        if (state.nav === 'settings' && state.settingsTab === 'general' && !isEditingSettings) {
           renderDetail();
         }
         if (state.drawerTaskId && !isEditing) {
@@ -485,11 +528,18 @@
 
   function renderRepoPicker(task) {
     const repos = state.config?.repos || [];
-    if (repos.length <= 1) return '';
+    if (repos.length === 0) return '';
+    const staleRepo = hasStaleBoundRepo(task);
+    if (repos.length === 1 && !staleRepo) {
+      const onlyRepo = resolveTaskRepo(task) || repos[0];
+      return `<strong>${esc(onlyRepo.name)}</strong>`;
+    }
+    const resolvedId = staleRepo ? '' : (resolveTaskRepo(task)?.id || task.repoId || '');
     return `
       <div class="engine-select-wrap">
         <select class="engine-select repo-picker-select" id="repoSelect" aria-label="选择目标仓库" title="选择 AI 要扫描/开发的本地仓库">
-          ${repos.map((r) => `<option value="${esc(r.id)}" ${r.id === task.repoId ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
+          ${staleRepo ? '<option value="" selected disabled>原仓库已移除，请重选</option>' : ''}
+          ${repos.map((r) => `<option value="${esc(r.id)}" ${r.id === resolvedId ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
         </select>
         <svg class="engine-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="6 9 12 15 18 9"></polyline>
@@ -586,13 +636,17 @@
 
     const persistPlanDraft = async (steps) => {
       const cleaned = steps.map((s) => String(s || '').trim()).filter(Boolean);
+      if (cleaned.length > MAX_PLAN_STEPS) {
+        toast(`建议方案最多支持 ${MAX_PLAN_STEPS} 个步骤，请合并部分步骤后再保存`, 'error');
+        return false;
+      }
       const hintEl = q('#planSaveHint');
       try {
-        await api(`/api/tasks/${encodeURIComponent(task.id)}/plan`, {
+        const res = await api(`/api/tasks/${encodeURIComponent(task.id)}/plan`, {
           method: 'POST',
           body: JSON.stringify({ plan: cleaned }),
         });
-        task.plan = cleaned;
+        task.plan = Array.isArray(res?.task?.plan) ? res.task.plan : cleaned;
         delete state.planDrafts[task.id];
         if (hintEl) {
           hintEl.textContent = '已保存';
@@ -600,8 +654,10 @@
             if (hintEl.textContent === '已保存') hintEl.textContent = '';
           }, 1800);
         }
+        return true;
       } catch (err) {
         toast(err.message, 'error');
+        return false;
       }
     };
 
@@ -675,6 +731,10 @@
       const addBtn = q('#addPlanStepBtn');
       if (addBtn) {
         addBtn.onclick = () => {
+          if (getCurrentPlan().length >= MAX_PLAN_STEPS) {
+            toast(`建议方案最多支持 ${MAX_PLAN_STEPS} 个步骤`, 'error');
+            return;
+          }
           const nextSteps = [...getCurrentPlan(), ''];
           const newIdx = nextSteps.length - 1;
           state.planDrafts[task.id] = nextSteps;
@@ -697,22 +757,29 @@
         const chosenFam = q('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
         const chosenLv = q('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
         const { model: chosenModel, reasoningEffort } = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
-        const chosenRepo = q('#repoSelect')?.value || task.repoId;
+        const chosenRepo = q('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId;
         const note = state.constraintDrafts[task.id] ?? task.constraintNote ?? '';
         const latestPlan = Array.isArray(state.planDrafts[task.id])
           ? state.planDrafts[task.id].map((s) => String(s || '').trim()).filter(Boolean)
           : (task.plan || []);
+        if (mode === 'develop' && latestPlan.length > MAX_PLAN_STEPS) {
+          toast(`建议方案最多支持 ${MAX_PLAN_STEPS} 个步骤，请合并部分步骤后再保存`, 'error');
+          return;
+        }
+        const payload = {
+          mode,
+          engine: chosenEngine,
+          model: chosenModel,
+          reasoningEffort,
+          repoId: chosenRepo,
+          constraintNote: note,
+        };
+        if (mode === 'develop') {
+          payload.plan = latestPlan;
+        }
         const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/authorize`, {
           method: 'POST',
-          body: JSON.stringify({
-            mode,
-            engine: chosenEngine,
-            model: chosenModel,
-            reasoningEffort,
-            repoId: chosenRepo,
-            constraintNote: note,
-            plan: latestPlan,
-          }),
+          body: JSON.stringify(payload),
         });
         delete state.planDrafts[task.id];
         if (r.queued) {
@@ -766,7 +833,7 @@
           engine: chosenEngine,
           model,
           reasoningEffort,
-          repoId: q('#repoSelect')?.value || task.repoId,
+          repoId: q('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId,
         });
       };
     }
@@ -903,7 +970,7 @@
       const selectedClass = state.drawerTaskId === t.id && state.drawerMode === 'inbox' ? 'is-selected' : '';
       const srcBadge = `<span class="src-badge ${isAz ? 'azure' : 'dingtalk'}">${isAz ? `迭代 · ${esc(t.shortType || 'Task')}` : '钉钉'}</span>`;
       const person = t.assignee || t.submitter || '未知';
-      const repoName = getRepoName(t.repoId);
+      const repoName = getRepoName(t.repoId, t);
       const analysis = t.analysis || t.investigation;
 
       let midHtml = '';
@@ -1110,10 +1177,11 @@
         const id = btn.dataset.cardAnalyze;
         const tk = state.tasks.find((x) => x.id === id);
         if (!tk) return;
-        if (!tk.repoId && (state.config?.repos || []).length === 0) {
+        if ((state.config?.repos || []).length === 0) {
           toast('请先在「设置 → 本地仓库映射」添加至少一个项目仓库', 'error');
           return;
         }
+        const targetRepoId = resolveTaskRepo(tk)?.id || tk.repoId;
         try {
           const r = await api(`/api/tasks/${encodeURIComponent(id)}/authorize`, {
             method: 'POST',
@@ -1122,7 +1190,7 @@
               engine: tk.engine || state.config?.defaultEngine || 'agy',
               model: tk.model || '',
               reasoningEffort: tk.reasoningEffort || '',
-              repoId: tk.repoId,
+              repoId: targetRepoId,
             }),
           });
           toast(r.queued ? `当前并发已满，已加入排队（第 ${r.queuePosition || 1} 位）` : '已启动 AI 只读查代码并拟定方案');
@@ -1303,6 +1371,7 @@
       const currentPlan = Array.isArray(state.planDrafts[task.id])
         ? state.planDrafts[task.id]
         : (Array.isArray(task.plan) ? [...task.plan] : []);
+      const planAtLimit = currentPlan.length >= MAX_PLAN_STEPS;
       tier2Html += `
         <div class="ai-proposal-card" id="planEditor">
           <div class="ai-proposal-conclusion">
@@ -1331,7 +1400,7 @@
                 `;
               }).join('')}
             </div>
-            <button class="plan-add-btn" id="addPlanStepBtn" type="button">+ 添加步骤</button>
+            <button class="plan-add-btn" id="addPlanStepBtn" type="button" ${planAtLimit ? 'disabled' : ''}>${planAtLimit ? `已达 ${MAX_PLAN_STEPS} 步上限` : '+ 添加步骤'}</button>
           </div>
         </div>
         <div class="drawer-tier-section">
@@ -1884,7 +1953,11 @@
         try {
           await api(`/api/tasks/${encodeURIComponent(task.id)}/authorize`, {
             method: 'POST',
-            body: JSON.stringify({ mode: 'analyze', engine: state.config?.defaultEngine || 'agy', repoId: task.repoId }),
+            body: JSON.stringify({
+              mode: 'analyze',
+              engine: state.config?.defaultEngine || 'agy',
+              repoId: resolveTaskRepo(task)?.id || task.repoId,
+            }),
           });
           toast('已加入待办并启动 AI 只读查代码');
           await loadState(true);
@@ -2206,6 +2279,7 @@
     `;
 
     if (state.settingsTab === 'archived') {
+      state.settingsDirty = false;
       let filtered = archivedTasks;
       if (state.archiveSource !== 'all') {
         filtered = filtered.filter((t) => t.source === state.archiveSource);
@@ -2299,7 +2373,7 @@
           <div style="font-weight:600;font-size:13px">${esc(r.name)}${r.isDefault ? ' · 默认' : ''}</div>
           <div class="repo-meta">${esc(r.path)} · 分支 ${esc(r.baseBranch)} · PR 平台 ${esc(r.prPlatform)}${r.testCommand ? ` · 测试：${esc(r.testCommand)}` : ''}</div>
         </div>
-        <button class="btn btn-secondary btn-sm" data-del-repo="${i}" type="button">移除</button>
+        <button class="btn btn-secondary btn-sm" data-del-repo-id="${esc(r.id)}" type="button">移除</button>
       </div>
     `
           )
@@ -2393,7 +2467,7 @@
           <div class="panel-card">
             <div class="panel-card-head">
               <span class="panel-card-title">钉钉 OA 审批接入（只读轮询 / Stream）</span>
-              <span class="status-pill-plain"><span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}</span>
+              <span class="status-pill-plain" id="dtSettingsStatusPill"><span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}</span>
             </div>
             <div class="form-grid">
               <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(cfg.dingtalk?.clientId || '')}" placeholder="填写企业自建应用 ClientId" /></div>
@@ -2672,6 +2746,7 @@
         if (chk.checked) current.add(chk.value);
         else current.delete(chk.value);
         input.value = [...current].join(', ');
+        state.settingsDirty = true;
       };
     });
 
@@ -2696,6 +2771,7 @@
           try {
             const r = await api('/api/dingtalk/lookup-user', { method: 'POST', body: JSON.stringify({ mobile }) });
             document.getElementById('dtApproverUserId').value = r.userId;
+            state.settingsDirty = true;
             toast(`已查到 UserID：${r.userId}`);
           } catch (err) {
             toast(err.message, 'error');
@@ -2773,6 +2849,7 @@
           if (r.baseBranch) {
             document.getElementById('newRepoBranch').value = r.baseBranch;
           }
+          state.settingsDirty = true;
           toast(`已选中目录：${r.suggestedName || r.path}`);
         }
       } catch (err) {
@@ -2791,7 +2868,8 @@
       const testCommand = document.getElementById('newRepoTestCmd')?.value.trim() || '';
       if (!name || !repoPath) return toast('请填写名称和本地绝对路径', 'error');
       const curScroll = els.detailPane.querySelector('.page-scroll')?.scrollTop || 0;
-      const repos = [...(cfg.repos || []), { id: `repo-${Date.now()}`, name, path: repoPath, baseBranch, prPlatform, testCommand, isDefault: (cfg.repos || []).length === 0, isSandbox: false }];
+      const latestRepos = state.config?.repos || [];
+      const repos = [...latestRepos, { id: `repo-${Date.now()}`, name, path: repoPath, baseBranch, prPlatform, testCommand, isDefault: latestRepos.length === 0, isSandbox: false }];
       await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
       toast('已添加本地仓库');
       await loadState(true);
@@ -2800,11 +2878,11 @@
       document.getElementById('newRepoName')?.focus({ preventScroll: true });
     };
 
-    els.detailPane.querySelectorAll('[data-del-repo]').forEach((btn) => {
+    els.detailPane.querySelectorAll('[data-del-repo-id]').forEach((btn) => {
       btn.onclick = async () => {
         const curScroll = els.detailPane.querySelector('.page-scroll')?.scrollTop || 0;
-        const idx = Number(btn.dataset.delRepo);
-        const repos = (cfg.repos || []).filter((_, i) => i !== idx);
+        const delId = btn.dataset.delRepoId;
+        const repos = (state.config?.repos || []).filter((r) => r.id !== delId);
         await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
         toast('已移除仓库');
         await loadState(true);
@@ -2813,6 +2891,14 @@
       };
     });
 
+    state.settingsDirty = false;
+    els.detailPane.querySelectorAll('input, textarea, select').forEach((el) => {
+      const markDirty = () => {
+        state.settingsDirty = true;
+      };
+      el.addEventListener('input', markDirty);
+      el.addEventListener('change', markDirty);
+    });
   }
 
   function renderDetail() {
@@ -2832,6 +2918,9 @@
     btn.onclick = () => {
       state.nav = btn.dataset.nav;
       state.tab = 'all';
+      if (state.nav !== 'settings') {
+        state.settingsDirty = false;
+      }
       closeDrawer();
       if (state.nav === 'settings' && !state.azureStatus) {
         loadAzureStatus();
@@ -2849,7 +2938,7 @@
 
   function connectEvents() {
     const es = new EventSource('/api/events');
-    es.addEventListener('state:changed', () => loadState(true));
+    es.addEventListener('state:changed', () => loadState(true, { fromEvent: true }));
     es.addEventListener('task:stage', (e) => {
       try {
         const payload = JSON.parse(e.data);
@@ -2874,7 +2963,26 @@
     es.addEventListener('dingtalk:status', (e) => {
       try {
         state.dingtalkStatus = JSON.parse(e.data);
-        if (state.nav === 'settings' && state.settingsTab === 'general') renderDetail();
+        if (state.nav === 'settings' && state.settingsTab === 'general') {
+          const hasSettingsFocus =
+            els.detailPane.contains(document.activeElement) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+          if (!state.settingsDirty && !hasSettingsFocus) {
+            renderDetail();
+          } else {
+            const dtPill = document.getElementById('dtSettingsStatusPill');
+            if (dtPill) {
+              dtPill.innerHTML = `<span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}`;
+            }
+            const connectBtn = document.getElementById('connectDtBtn');
+            if (connectBtn) {
+              const modeVal = document.getElementById('dtSyncMode')?.value || state.config?.dingtalk?.syncMode || 'polling';
+              connectBtn.textContent = state.dingtalkStatus?.connected
+                ? (modeVal === 'polling' ? '停止自动轮询' : '断开连接')
+                : (modeVal === 'polling' ? '开启自动轮询' : '连接钉钉');
+            }
+          }
+        }
         if (state.nav === 'inbox') {
           const pill = els.detailPane.querySelector('.sync-pill');
           if (pill) {

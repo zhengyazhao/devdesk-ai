@@ -34,6 +34,8 @@ import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resol
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, '../ui');
 const SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
+// 建议方案单任务允许的最大步骤数
+const MAX_PLAN_STEPS = 15;
 
 let config = loadConfig();
 let state = loadState(createSeedState);
@@ -1021,7 +1023,13 @@ const server = http.createServer(async (req, res) => {
         if (!Array.isArray(body.plan)) {
           return json(res, 400, { ok: false, error: 'plan 必须为数组' });
         }
-        const cleaned = body.plan.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 15);
+        const cleaned = body.plan.map((s) => String(s || '').trim()).filter(Boolean);
+        if (cleaned.length > MAX_PLAN_STEPS) {
+          return json(res, 400, {
+            ok: false,
+            error: `建议方案最多支持 ${MAX_PLAN_STEPS} 个步骤，请合并部分步骤后再保存`,
+          });
+        }
         task.plan = cleaned;
         task.updatedAt = new Date().toISOString();
         persist();
@@ -1084,36 +1092,52 @@ const server = http.createServer(async (req, res) => {
         if (requestedEffort && !isValidReasoningEffort(requestedEffort)) {
           return json(res, 400, { ok: false, error: '思考强度参数不合法' });
         }
-        if (typeof body.repoId === 'string' && body.repoId.trim() !== '') {
-          if (!config.repos.some((r) => r.id === body.repoId)) {
-            return json(res, 400, { ok: false, error: '目标仓库不存在' });
-          }
-          invalidateAnalysisOnRepoChange(task, body.repoId);
-        }
-        if (typeof body.constraintNote === 'string') {
-          task.constraintNote = body.constraintNote.trim();
-        }
-        if (Array.isArray(body.plan)) {
-          const cleanedPlan = body.plan.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 15);
-          if (cleanedPlan.length > 0) task.plan = cleanedPlan;
-        }
         const rawMode = body.mode;
         const mode = (rawMode === 'analyze' || rawMode === 'investigate') ? 'analyze' : 'develop';
-        // 强约束：未先让 AI 只读查代码出方案前，或目标仓库/路径/分支指纹不一致时，禁止开发
-        if (mode === 'develop' && !task.analysisReady) {
-          return json(res, 403, {
-            ok: false,
-            error: '请先点「让 AI 查代码给方案」，确认方案后再发起开发提 PR',
-          });
+        const requestedRepoId = typeof body.repoId === 'string' ? body.repoId.trim() : '';
+        if (requestedRepoId && !config.repos.some((r) => r.id === requestedRepoId)) {
+          return json(res, 400, { ok: false, error: '目标仓库不存在' });
         }
+        // 在产生任何 task 字段变更前校验 plan 步数上限，避免 400 请求留下半截副作用
+        let cleanedPlan = null;
+        if (Array.isArray(body.plan)) {
+          cleanedPlan = body.plan.map((s) => String(s || '').trim()).filter(Boolean);
+          if (cleanedPlan.length > MAX_PLAN_STEPS) {
+            return json(res, 400, {
+              ok: false,
+              error: `建议方案最多支持 ${MAX_PLAN_STEPS} 个步骤，请合并部分步骤后再执行`,
+            });
+          }
+        }
+        // 强约束：develop 必须在产生任何 task 字段变更前完成授权指纹核验，防止 403 失败请求半截污染内存态
         if (mode === 'develop') {
-          const targetRepo = config.repos.find((r) => r.id === task.repoId);
-          if (!targetRepo || task.analyzedRepoFingerprint !== getRepoFingerprint(targetRepo)) {
+          if (!task.analysisReady) {
+            return json(res, 403, {
+              ok: false,
+              error: '请先点「让 AI 查代码给方案」，确认方案后再发起开发提 PR',
+            });
+          }
+          const effectiveRepoId = requestedRepoId || task.repoId;
+          const targetRepo = config.repos.find((r) => r.id === effectiveRepoId);
+          if (
+            !targetRepo ||
+            (requestedRepoId && task.repoId && requestedRepoId !== task.repoId) ||
+            task.analyzedRepoFingerprint !== getRepoFingerprint(targetRepo)
+          ) {
             return json(res, 403, {
               ok: false,
               error: '目标仓库或配置已变更，请先在当前仓库重新执行只读排查',
             });
           }
+        }
+        if (requestedRepoId) {
+          invalidateAnalysisOnRepoChange(task, requestedRepoId);
+        }
+        if (typeof body.constraintNote === 'string') {
+          task.constraintNote = body.constraintNote.trim();
+        }
+        if (cleanedPlan && cleanedPlan.length > 0) {
+          task.plan = cleanedPlan;
         }
         const engine = (body.engine === 'agy' || body.engine === 'codex')
           ? body.engine
