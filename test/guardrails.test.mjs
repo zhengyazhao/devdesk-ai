@@ -1705,11 +1705,16 @@ fi
     assert.match(tailMsg, /backend connection reset by peer/);
     assert.doesNotMatch(tailMsg, /Reading additional input/);
 
-    // 3. runner.mjs 依然禁止 command(git -C)，且只读 Prompt 明确禁止 git -C
+    // 3. runner.mjs 依然禁止无界 command(git -C)，精确放行只读 git -C 正则并显式指定 --mode accept-edits + 只读 deny write_file
     const src = fs.readFileSync(path.join(REPO_ROOT, 'server/runner.mjs'), 'utf8');
     assert.equal(src.includes("'command(git -C)'"), false);
     assert.equal(src.includes("'command(git rev-parse)'"), true);
-    assert.match(src, /禁止使用 git -C/);
+    assert.equal(
+      src.includes("'command(regex:git -C [^\\\\s-](\\\\S+)? (grep|ls-files|status|log|show|diff|rev-parse))'"),
+      true
+    );
+    assert.equal(src.includes("'--mode', 'accept-edits'"), true);
+    assert.equal(src.includes("deny: ['write_file(*)']"), true);
 
     // 4. codex 只读分析参数：-c approval_policy="never" --ephemeral --skip-git-repo-check
     const state = { nextSeq: 1, logs: [], tasks: [] };
@@ -1776,6 +1781,66 @@ fi
     assert.match(devArgs, /-s workspace-write -c approval_policy="never" -C/);
     assert.doesNotMatch(devArgs, /--ephemeral/);
     assert.doesNotMatch(devArgs, /--skip-git-repo-check/);
+
+    // 6. AGY 只读与开发模式参数透传：--mode accept-edits、只读带 deny write_file(*)、开发放开 write_file(*)
+    fs.writeFileSync(argsLog, '', 'utf8');
+    const agyTask = {
+      id: 'AGY-MODE-1',
+      source: 'dingtalk',
+      status: 'pending_analysis',
+      inInbox: true,
+      title: '测试 AGY mode 与 deny',
+      summary: 'desc',
+      repoId: 'r1',
+      plan: [],
+      correctionHistory: [],
+      revisionHistory: [],
+      authorizations: [],
+    };
+    state.tasks.push(agyTask);
+    const ra1 = runner.startTaskRun({
+      task: agyTask,
+      mode: 'analyze',
+      engine: 'agy',
+      model: 'gemini-4-carbon-low',
+      getState: () => state,
+      getConfig: () => cfg,
+      persist: () => {},
+      emit: () => {},
+    });
+    assert.equal(ra1.ok, true);
+    for (let i = 0; i < 40; i += 1) {
+      if (agyTask.status === 'plan_ready') break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.equal(agyTask.status, 'plan_ready');
+    const agyAnalyzeArgs = fs.readFileSync(argsLog, 'utf8').trim();
+    assert.match(agyAnalyzeArgs, /--no-server --mode accept-edits --model gemini-4-carbon-low/);
+    assert.match(agyAnalyzeArgs, /"deny":\["write_file\(\*\)"\]/);
+    assert.doesNotMatch(agyAnalyzeArgs, /"allow":\[[^\]]*"write_file\(\*\)"/);
+
+    fs.writeFileSync(argsLog, '', 'utf8');
+    agyTask.title = 'DEV_MODE_MARKER';
+    const ra2 = runner.startTaskRun({
+      task: agyTask,
+      mode: 'develop',
+      engine: 'agy',
+      model: 'gemini-4-carbon-high',
+      getState: () => state,
+      getConfig: () => cfg,
+      persist: () => {},
+      emit: () => {},
+    });
+    assert.equal(ra2.ok, true);
+    for (let i = 0; i < 60; i += 1) {
+      if (agyTask.status === 'pending_review' || agyTask.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.equal(agyTask.status, 'pending_review', agyTask.lastError || '');
+    const agyDevArgs = fs.readFileSync(argsLog, 'utf8').trim();
+    assert.match(agyDevArgs, /--no-server --mode accept-edits --model gemini-4-carbon-high/);
+    assert.match(agyDevArgs, /"write_file\(\*\)"/);
+    assert.doesNotMatch(agyDevArgs, /"deny"/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -523,8 +523,10 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
       args.push('-C', cwd, prompt);
     } else {
       // 会话级最小权限白名单（不改全局 settings.json，不开 --dangerously-skip-permissions）
-      // 注意：agy 的 command(...) 按字面词前缀匹配，禁止写尾随 * 或放开 git -C
+      // 注意：agy 的 command(...) 按字面词前缀匹配，禁止写尾随 * 或无界放开 command(git -C)；
+      // 对 git -C <path> 仅用词级锚定正则精确放行纯只读子命令（兼容项目 CLAUDE.md 的 git -C 规范，封死 push/commit/reset）
       const readonlyCommands = [
+        'command(regex:git -C [^\\s-](\\S+)? (grep|ls-files|status|log|show|diff|rev-parse))',
         'command(git rev-parse)',
         'command(git grep)',
         'command(git ls-files)',
@@ -544,15 +546,16 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
         'command(stat)',
         'command(file)',
       ];
-      const allowTools = mode === 'develop'
-        ? [...new Set(['read_file(*)', 'write_file(*)', 'command(git diff)', ...readonlyCommands])]
-        : ['read_file(*)', ...readonlyCommands];
+      const permissions = mode === 'develop'
+        ? { allow: [...new Set(['read_file(*)', 'write_file(*)', 'command(git diff)', ...readonlyCommands])] }
+        : { allow: ['read_file(*)', ...readonlyCommands], deny: ['write_file(*)'] };
       const effectiveModel = sanitizeModel(model) || (mode === 'develop' ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium');
       const hasEffortSuffix = /-(low|medium|high|xhigh|max)$/i.test(effectiveModel);
-      const sessionSettings = JSON.stringify({ permissions: { allow: allowTools } });
+      const sessionSettings = JSON.stringify({ permissions });
       args = [
         '-p', prompt,
         '--no-server',
+        '--mode', 'accept-edits',
         '--model', effectiveModel,
         ...(!hasEffortSuffix && effectiveEffort ? ['--effort', effectiveEffort] : []),
         '--disable-slash-commands',
@@ -952,7 +955,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
           const prompt = [
             `请只读查看代码，诊断这个工单到底是什么问题并给出具体改动方案。禁止修改任何文件。`,
-            `【重要效率要求】优先用 read_file 查看候选文件；仅执行单条简单检索命令，禁止用 &&、|、; 拼接复合命令，禁止使用 git -C（会被无头权限策略直接拦截），禁止派发子代理（invoke_subagent / run_workflow / swarm）！请直接用 git grep（当前目录，不要写 cd ... && 或 git -C）、rg / grep（跨目录或子仓库检索请直接传路径）和 read_file 在 3~6 次工具调用内快速定位并直接作答。`,
+            `【重要效率要求】优先用 read_file 查看候选文件；仅执行单条简单只读检索命令（如 git grep、git -C <仓库目录> grep、rg 或 grep），禁止用 &&、|、; 拼接复合命令，禁止任何写操作或 git 写子命令，禁止派发子代理（invoke_subagent / run_workflow / swarm）！请在 3~6 次工具调用内快速定位并直接作答。`,
             `当前代码工作目录：${analyzeCwd}${extraDirs.length ? `\n包含的子 Git 仓库：\n${extraDirs.join('\n')}` : ''}`,
             corrections.length
               ? `【负责人纠正意见（务必优先遵照）】\n${corrections.map((c, i) => `${i + 1}. ${c.feedback}`).join('\n')}`
@@ -1069,7 +1072,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       const files = await listRepoFiles(worktreePath);
       const prompt = [
         `你正在一个独立的 git worktree 隔离分支（${branch}）内开发任务。`,
-        `严格禁止：使用 git -C（会被无头权限策略拦截）、派发子代理（invoke_subagent / run_workflow / swarm）、合并主干、执行 git push/git commit、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
+        `严格禁止：派发子代理（invoke_subagent / run_workflow / swarm）、合并主干、执行 git push/git commit/git reset、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
         files.length ? `仓库文件清单：\n${files.join('\n')}` : '',
         `任务标题：${task.title}`,
         `需求描述：${task.summary}`,
