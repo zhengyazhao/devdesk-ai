@@ -10,7 +10,7 @@ Unify **DingTalk OA tickets**, **Azure DevOps dynamic sprint swimlanes**, and lo
 **Read-only root-cause analysis first. Human approval before any edit. Isolated `git worktree` PRs — never auto-merged.**
 
 <p>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg" alt="License: MITNC-1.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D%2020-339933?logo=node.js&logoColor=white" alt="Node.js >= 20" />
   <img src="https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white" alt="macOS 13+" />
   <img src="https://img.shields.io/badge/dependencies-zero-10b981" alt="Zero Dependencies" />
@@ -200,4 +200,4 @@ Issues and Pull Requests are welcome! Please run `npm run check` (per-file synta
 
 ## 📄 License
 
-Licensed under the [MIT License](./LICENSE).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE).

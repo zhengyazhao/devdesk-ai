@@ -10,7 +10,7 @@
 **先只读查代码出方案，人工拍板后再在 `git worktree` 隔离分支开发并提 PR，绝不自动合并主干。**
 
 <p>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-blue.svg" alt="License: MITNC-1.0" /></a>
   <img src="https://img.shields.io/badge/Node.js-%3E%3D%2020-339933?logo=node.js&logoColor=white" alt="Node.js >= 20" />
   <img src="https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white" alt="macOS 13+" />
   <img src="https://img.shields.io/badge/dependencies-zero-10b981" alt="Zero Dependencies" />
@@ -280,4 +280,4 @@ devdesk-ai/
 
 ## 📄 License
 
-本项目基于 [MIT License](./LICENSE) 开源。
+本项目基于 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) 许可发布。
