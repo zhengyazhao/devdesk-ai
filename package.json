@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": false,
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "DevDesk AI · 零依赖本地 macOS AI 研发工作台（钉钉 OA + Azure DevOps 迭代 + 本机 AGY/Codex 隔离开发提 PR）",
   "scripts": {
     "start": "node server/index.mjs",
