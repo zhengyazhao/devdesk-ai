@@ -685,39 +685,50 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    const syncAzureStatusToConfig = async () => {
+      const status = await getAzureStatus({
+        fallbackOrg: config.azure?.organization || '',
+        fallbackProject: config.azure?.project || '',
+      });
+      if (status.loggedIn && status.configured) {
+        const nextOrg = status.organization || '';
+        const nextProj = status.project || '';
+        if (config.azure.organization !== nextOrg || config.azure.project !== nextProj) {
+          config.azure.organization = nextOrg;
+          config.azure.project = nextProj;
+          saveConfig(config);
+        }
+      }
+      return status;
+    };
+
     // Azure 状态、浏览器登录、配置写回与 Sprint 同步
     if (method === 'GET' && pathname === '/api/azure/status') {
-      const status = await getAzureStatus();
-      if (status.configured) {
-        config.azure.organization = status.organization;
-        config.azure.project = status.project;
-        saveConfig(config);
-      } else if (status.cliInstalled && !status.organization && (config.azure.organization || config.azure.project)) {
-        config.azure.organization = '';
-        config.azure.project = '';
-        saveConfig(config);
-      }
+      const status = await syncAzureStatusToConfig();
       return json(res, 200, status);
     }
     if (method === 'POST' && pathname === '/api/azure/configure') {
       const body = await readBody(req);
-      const organization = typeof body.organization === 'string' ? body.organization.trim() : '';
+      const organization = typeof body.organization === 'string'
+        ? body.organization.trim()
+        : (config.azure?.organization || '');
+      const effectiveOrg = organization || String(config.azure?.organization || '').trim();
       const project = typeof body.project === 'string' ? body.project.trim() : '';
       const team = typeof body.team === 'string' ? body.team.trim() : null;
       const prevOrg = String(config.azure.organization || '').replace(/\/+$/, '').toLowerCase();
-      const orgChanged = Boolean(organization) && prevOrg && organization.replace(/\/+$/, '').toLowerCase() !== prevOrg;
+      const orgChanged = Boolean(effectiveOrg) && prevOrg && effectiveOrg.replace(/\/+$/, '').toLowerCase() !== prevOrg;
       try {
         let status;
-        if (organization || project) {
+        if (effectiveOrg || project) {
           status = await configureAzureDefaults({
-            organization,
+            organization: effectiveOrg,
             project,
             clearProject: orgChanged && !project,
           });
-          config.azure.organization = status.organization || organization;
+          config.azure.organization = status.organization || effectiveOrg;
           config.azure.project = orgChanged && !project ? '' : (status.project || project);
         } else {
-          status = await getAzureStatus();
+          status = await syncAzureStatusToConfig();
         }
         if (team !== null) {
           config.azure.team = team;
@@ -726,6 +737,7 @@ const server = http.createServer(async (req, res) => {
         }
         saveConfig(config);
         emit('state:changed', { reason: 'config' });
+        emit('azure:status', status);
         return json(res, 200, { ok: true, status, config: getSafeConfig(config) });
       } catch (err) {
         return json(res, err.statusCode || 400, { ok: false, error: err.message || '保存 Azure 配置失败' });
@@ -733,7 +745,12 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'POST' && pathname === '/api/azure/login') {
       try {
-        const r = await triggerAzureLogin();
+        const r = await triggerAzureLogin({
+          onSettled: async () => {
+            const latestStatus = await syncAzureStatusToConfig();
+            emit('azure:status', latestStatus);
+          },
+        });
         return json(res, r.ok ? 200 : 400, r);
       } catch (err) {
         return json(res, 500, { ok: false, error: err.message || '启动 Azure 登录失败' });
@@ -747,6 +764,7 @@ const server = http.createServer(async (req, res) => {
         config.azure.team = '';
         saveConfig(config);
         emit('state:changed', { reason: 'config' });
+        emit('azure:status', r.status);
         return json(res, 200, { ok: true, status: r.status, config: getSafeConfig(config) });
       } catch (err) {
         return json(res, err.statusCode || 500, { ok: false, error: err.message || '退出 Azure 登录失败' });
@@ -754,7 +772,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && pathname === '/api/azure/sprint') {
       const team = config.azure?.team || '';
-      const result = await fetchAzureSprintBoard({ team });
+      const result = await fetchAzureSprintBoard({
+        team,
+        organization: config.azure?.organization || '',
+        project: config.azure?.project || '',
+      });
       if (result.ok) {
         state.sprint = result.sprint;
         // 首次同步真实 Azure 迭代卡片时，清掉内置假种子卡片
@@ -963,6 +985,7 @@ const server = http.createServer(async (req, res) => {
           iterationId: state.sprint?.id || '',
           columns: state.sprint?.columns || [],
           organization: taskOrg || currentOrg,
+          project: state.sprint?.project || config.azure?.project || '',
         });
         const now = new Date().toISOString();
         const prevLabel = task.taskboardColumn || task.azureState || '未知';

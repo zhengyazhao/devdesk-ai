@@ -1982,3 +1982,208 @@ test('方案超过 15 步返回 400 拒绝静默截断（plan 与 authorize 原�
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('新机器 Azure 无全局 defaults 全自动登录与同步：login_experience_v2 禁用、扩展 WARNING 过滤、单组织多项目显式传参、移除检测状态按钮', async () => {
+  const root = makeTempDir('dd-az-fresh-');
+  const homeDir = path.join(root, 'home');
+  const fakeBin = path.join(root, 'bin');
+  const azLog = path.join(root, 'az-fresh.log');
+  const envLog = path.join(root, 'az-env.log');
+  const loggedInFlag = path.join(root, 'logged-in.flag');
+  fs.mkdirSync(fakeBin, { recursive: true });
+
+  // 模拟同事全新机器：az devops configure -l 返回空 organization/project，且输出扩展安装 WARNING
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/bin/sh
+echo "$@" >> "${azLog}"
+printf "LOGIN_V2=%s|DYN=%s|PREVIEW=%s\n" "$AZURE_CORE_LOGIN_EXPERIENCE_V2" "$AZURE_EXTENSION_USE_DYNAMIC_INSTALL" "$AZURE_EXTENSION_DYNAMIC_INSTALL_ALLOW_PREVIEW" >> "${envLog}"
+echo "WARNING: Preview version of extension is disabled by default for extension installation, enabled for modules without stable versions." >&2
+echo "WARNING: Please run 'az config set extension.dynamic_install_allow_preview=true or false' to config it specifically." >&2
+echo "WARNING: The command requires the extension azure-devops. It will be installed first." >&2
+
+if [ "$1" = "login" ]; then
+  sleep 0.15
+  touch "${loggedInFlag}"
+  exit 0
+fi
+if [ "$1" = "devops" ] && [ "$2" = "configure" ] && [ "$3" = "-l" ]; then
+  printf "[defaults]\norganization = \nproject = \n"
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "show" ]; then
+  if [ -f "${loggedInFlag}" ]; then
+    echo '{"user":{"name":"colleague@example.com"}}'
+    exit 0
+  fi
+  echo "ERROR: Please run 'az login' to setup account." >&2
+  exit 1
+fi
+if [ "$1" = "account" ] && [ "$2" = "get-access-token" ]; then
+  exit 1
+fi
+if [ "$1" = "devops" ] && [ "$2" = "team" ] && [ "$3" = "list" ]; then
+  # 严格校验必须显式带 --organization 和 --project，否则模拟真实新机器报错
+  case "$*" in
+    *"--organization https://dev.azure.com/team-org"*"--project CenterProj"*)
+      echo '[{"name":"CenterProj Team"}]'
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Organization and project must be specified." >&2
+      exit 1
+      ;;
+  esac
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list" ]; then
+  case "$*" in
+    *"--organization https://dev.azure.com/team-org"*"--project CenterProj"*"--team CenterProj Team"*)
+      echo '[{"id":"iter-99","name":"Sprint 99","path":"CenterProj/Sprint 99","attributes":{}}]'
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Missing explicit org/project on iteration list" >&2
+      exit 1
+      ;;
+  esac
+fi
+if [ "$1" = "devops" ] && [ "$2" = "invoke" ]; then
+  case "$*" in
+    *"--organization https://dev.azure.com/team-org"*)
+      echo '{"columns":[],"value":[]}'
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Missing --organization on devops invoke" >&2
+      exit 1
+      ;;
+  esac
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list-work-items" ]; then
+  case "$*" in
+    *"--organization https://dev.azure.com/team-org"*"--project CenterProj"*)
+      echo '{"workItemRelations":[{"target":{"id":801}}]}'
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Missing explicit org/project on list-work-items" >&2
+      exit 1
+      ;;
+  esac
+fi
+if [ "$1" = "boards" ] && [ "$2" = "query" ]; then
+  case "$*" in
+    *"--organization https://dev.azure.com/team-org"*"--project CenterProj"*)
+      echo '[{"id":801,"fields":{"System.Title":"新同事同步任务","System.WorkItemType":"Task","System.State":"To Do"}}]'
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Missing explicit org/project on boards query" >&2
+      exit 1
+      ;;
+  esac
+fi
+exit 0
+`
+  );
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  const port = 3922;
+  const seedConfig = {
+    port,
+    azure: { organization: 'https://dev.azure.com/team-org', project: '', team: '', prMode: 'sandbox' },
+  };
+  const srv = await startTempServer({ port, homeDir, seedConfig });
+  try {
+    // 1. UI 已彻底移除手动「检测状态」按钮
+    const uiSrc = fs.readFileSync(path.join(REPO_ROOT, 'ui/app.js'), 'utf8');
+    assert.equal(uiSrc.includes('azRefreshBtn'), false);
+
+    // 2. stripAzWarnings 过滤 3 行扩展 WARNING 不污染错误文案
+    const azMod = await import(moduleUrl('server/azure.mjs'));
+    const cleanedWarn = azMod.stripAzWarnings(
+      'WARNING: Preview version of extension is disabled\nWARNING: The command requires the extension azure-devops.\nERROR: Real error here'
+    );
+    assert.equal(cleanedWarn, 'ERROR: Real error here');
+    assert.equal(azMod.stripAzWarnings('WARNING: only warning line'), '');
+
+    const hdrs = { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token };
+
+    // 3. 发起浏览器登录：不轮询 /status，直接监听 /api/events SSE 收到 event: azure:status 且 loggedIn=true
+    const ssePromise = new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/api/events' }, (res) => {
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          buf += chunk;
+          const blocks = buf.split('\n\n');
+          buf = blocks.pop() || '';
+          for (const blk of blocks) {
+            if (blk.includes('event: azure:status')) {
+              const dataLine = blk.split('\n').find((l) => l.startsWith('data: '));
+              if (dataLine) {
+                const parsed = JSON.parse(dataLine.slice(6));
+                if (parsed.loggedIn) {
+                  req.destroy();
+                  resolve(parsed);
+                  return;
+                }
+              }
+            }
+          }
+        });
+      });
+      req.on('error', () => {});
+      setTimeout(() => {
+        req.destroy();
+        reject(new Error('等待 SSE azure:status 超时'));
+      }, 4000);
+    });
+
+    const loginRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/login',
+      headers: hdrs,
+      body: '{}',
+    });
+    assert.equal(loginRes.status, 200);
+    const afterLogin = await ssePromise;
+    assert.equal(afterLogin.loggedIn, true);
+    assert.equal(afterLogin.loginInProgress, false);
+    assert.equal(afterLogin.user, 'colleague@example.com');
+    assert.equal(afterLogin.error, '');
+    const envText = fs.readFileSync(envLog, 'utf8');
+    assert.match(envText, /LOGIN_V2=off\|DYN=yes_without_prompt\|PREVIEW=false/);
+
+    // 4. 单组织多项目：前端或请求未传 organization（仅传 project）时，自动补齐已关联的 organization 落盘
+    const cfgRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/configure',
+      headers: hdrs,
+      body: JSON.stringify({ organization: '', project: 'CenterProj' }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgData = JSON.parse(cfgRes.body);
+    assert.equal(cfgData.config.azure.organization, 'https://dev.azure.com/team-org');
+    assert.equal(cfgData.config.azure.project, 'CenterProj');
+    assert.match(
+      fs.readFileSync(azLog, 'utf8'),
+      /devops configure --defaults organization=https:\/\/dev\.azure\.com\/team-org project=CenterProj/
+    );
+
+    // 5. 即使本机 az devops configure -l 依然为空，同步迭代也通过显式 --organization / --project 自动查出默认 Team 并拉取成功
+    const spRes = await httpRequest({ port, reqPath: '/api/azure/sprint' });
+    assert.equal(spRes.status, 200);
+    const spData = JSON.parse(spRes.body);
+    assert.equal(spData.ok, true, spData.error || '');
+    assert.equal(spData.sprint.team, 'CenterProj Team');
+    assert.equal(spData.total, 1);
+  } finally {
+    await srv.stop();
+    process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
