@@ -1,0 +1,10 @@
+{
+  "name": "agent-base",
+  "version": "0.1.0",
+  "description": "通用项目基座脚手架：一句 $base-init 将 5 个自适应基座文件生成进项目仓库随代码提交，适配前后端与新老项目的三档四步人机协同闭环。",
+  "category": "Developer Tools",
+  "interface": {
+    "displayName": "Agent Base",
+    "category": "Developer Tools"
+  }
+}

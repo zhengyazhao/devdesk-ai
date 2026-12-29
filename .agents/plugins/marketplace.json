@@ -1,0 +1,20 @@
+{
+  "name": "agent-base",
+  "interface": {
+    "displayName": "Agent Base"
+  },
+  "plugins": [
+    {
+      "name": "agent-base",
+      "source": {
+        "source": "local",
+        "path": "./plugins/agent-base"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

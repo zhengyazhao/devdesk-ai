@@ -1,0 +1,4 @@
+interface:
+  display_name: "独立验收与 4 行明白账"
+  short_description: "实跑 verify.sh 与安全真源核验，分清真测与 Mock，输出 4 行明白账"
+  default_prompt: "使用 $verifier 独立验收当前改动，输出固定 4 行明白账。"
