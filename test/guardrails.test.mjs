@@ -44,7 +44,7 @@ function httpRequest({ port, method = 'GET', reqPath = '/', headers = {}, body =
   });
 }
 
-async function startTempServer({ port, homeDir, seedState = null, seedConfig = null }) {
+async function startTempServer({ port, homeDir, seedState = null, seedConfig = null, extraEnv = {} }) {
   fs.mkdirSync(path.join(homeDir, 'worktrees'), { recursive: true });
   if (seedConfig) {
     fs.writeFileSync(path.join(homeDir, 'config.json'), JSON.stringify(seedConfig, null, 2), { mode: 0o600 });
@@ -53,7 +53,7 @@ async function startTempServer({ port, homeDir, seedState = null, seedConfig = n
     fs.writeFileSync(path.join(homeDir, 'state.json'), JSON.stringify(seedState, null, 2), { mode: 0o600 });
   }
   const proc = spawn(process.execPath, [SERVER_ENTRY], {
-    env: { ...process.env, PORT: String(port), DEVDESK_HOME: homeDir },
+    env: { ...process.env, PORT: String(port), DEVDESK_HOME: homeDir, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let started = false;
@@ -2184,6 +2184,258 @@ exit 0
   } finally {
     await srv.stop();
     process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、CSRF 防护、404 容错与原子下载', async () => {
+  const updaterMod = await import(moduleUrl('server/updater.mjs'));
+
+  // 1. Semver 版本号比较（含 SemVer 2.0 预发布段比较）
+  assert.equal(updaterMod.compareSemver('1.0.1', '1.0.0'), 1);
+  assert.equal(updaterMod.compareSemver('v1.0.0', '1.0.0'), 0);
+  assert.equal(updaterMod.compareSemver('1.1.0', '1.1.0-beta.1'), 1);
+  assert.equal(updaterMod.compareSemver('1.1.0-beta.10', '1.1.0-beta.2'), 1);
+  assert.equal(updaterMod.compareSemver('1.1.0-alpha.1', '1.1.0-1'), 1);
+  assert.equal(updaterMod.compareSemver('0.9.9', '1.0.0'), -1);
+  assert.equal(updaterMod.compareSemver('not-a-semver', '1.0.0'), 0);
+
+  // 2. Release 页面与 DMG 下载地址白名单拦截
+  assert.equal(updaterMod.isAllowedReleasePageUrl('https://github.com/zhengyazhao/devdesk-ai/releases/tag/v1.2.0'), true);
+  assert.equal(updaterMod.isAllowedReleasePageUrl('https://evil.example/zhengyazhao/devdesk-ai/releases/tag/v1.2.0'), false);
+  assert.equal(updaterMod.isAllowedReleasePageUrl('http://github.com/zhengyazhao/devdesk-ai/releases/tag/v1.2.0'), false);
+  assert.equal(
+    updaterMod.isAllowedDmgDownloadUrl('https://github.com/zhengyazhao/devdesk-ai/releases/download/v1.2.0/DevDesk-AI-1.2.0.dmg'),
+    true
+  );
+  assert.equal(
+    updaterMod.isAllowedDmgDownloadUrl('https://evil.example/zhengyazhao/devdesk-ai/releases/download/v1.2.0/DevDesk-AI-1.2.0.dmg'),
+    false
+  );
+  assert.equal(
+    updaterMod.isAllowedDmgDownloadUrl('https://user:pass@github.com/zhengyazhao/devdesk-ai/releases/download/v1.2.0/DevDesk-AI-1.2.0.dmg'),
+    false
+  );
+  assert.equal(
+    updaterMod.isAllowedDmgDownloadUrl('https://github.com/zhengyazhao/devdesk-ai/releases/download/v1.2.0/payload.pkg'),
+    false
+  );
+
+  // 3. 启动本机模拟 GitHub Release 服务（支持 404 / 非法标签 / 非白名单资产 / 恶意 302 重定向拦截 / 合法 302 原子下载）
+  const root = makeTempDir('dd-updater-');
+  const homeDir = path.join(root, 'home');
+  const downloadsDir = path.join(root, 'downloads');
+  fs.mkdirSync(downloadsDir, { recursive: true });
+
+  let releaseMode = 'not_found';
+  let mockPort = 0;
+  const fakeDmgPayload = Buffer.from('FAKE_UDZO_DMG_BINARY_CONTENT_FOR_DEVDESK_AI_9_9_1', 'utf8');
+
+  const mockReleaseServer = http.createServer((req, res) => {
+    const mockOrigin = `http://127.0.0.1:${mockPort}`;
+    if (req.url === '/repos/zhengyazhao/devdesk-ai/releases/latest') {
+      if (releaseMode === 'not_found') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Not Found' }));
+        return;
+      }
+      if (releaseMode === 'bad_semver') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ tag_name: 'nightly-latest', html_url: 'https://github.com/zhengyazhao/devdesk-ai/releases' }));
+        return;
+      }
+      if (releaseMode === 'evil_asset') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            tag_name: 'v9.9.0',
+            html_url: 'https://evil.example/phishing',
+            body: '恶意地址应被剥离回退官方页面',
+            assets: [{ browser_download_url: 'https://evil.example/DevDesk-AI-9.9.0.dmg' }],
+          })
+        );
+        return;
+      }
+      if (releaseMode === 'evil_redirect') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            tag_name: 'v9.9.2',
+            html_url: 'https://github.com/zhengyazhao/devdesk-ai/releases/tag/v9.9.2',
+            assets: [{ browser_download_url: `${mockOrigin}/evil-redirect/DevDesk-AI-9.9.2.dmg` }],
+          })
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          tag_name: 'v9.9.1',
+          html_url: 'https://github.com/zhengyazhao/devdesk-ai/releases/tag/v9.9.1',
+          body: '- 支持设置页一键检查更新与下载 DMG',
+          published_at: '2026-12-29T08:00:00Z',
+          assets: [{ browser_download_url: `${mockOrigin}/redirect/DevDesk-AI-9.9.1.dmg` }],
+        })
+      );
+      return;
+    }
+    if (req.url === '/evil-redirect/DevDesk-AI-9.9.2.dmg') {
+      res.writeHead(302, { Location: 'https://evil.example/payload.dmg' });
+      res.end();
+      return;
+    }
+    if (req.url === '/redirect/DevDesk-AI-9.9.1.dmg') {
+      res.writeHead(302, { Location: `${mockOrigin}/cdn/DevDesk-AI-9.9.1.dmg` });
+      res.end();
+      return;
+    }
+    if (req.url === '/cdn/DevDesk-AI-9.9.1.dmg') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(fakeDmgPayload.length) });
+      res.end(fakeDmgPayload);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockReleaseServer.listen(0, '127.0.0.1', resolve));
+  mockPort = mockReleaseServer.address().port;
+  const port = 3928;
+  let srv = null;
+
+  try {
+    srv = await startTempServer({
+      port,
+      homeDir,
+      extraEnv: {
+        DEVDESK_TEST_UPDATE_API_URL: `http://127.0.0.1:${mockPort}/repos/zhengyazhao/devdesk-ai/releases/latest`,
+        DEVDESK_TEST_DOWNLOADS_DIR: downloadsDir,
+      },
+    });
+
+    // /api/health 返回当前应用版本号
+    const healthRes = await httpRequest({ port, reqPath: '/api/health' });
+    assert.equal(healthRes.status, 200);
+    assert.equal(JSON.parse(healthRes.body).version, updaterMod.getCurrentAppVersion());
+
+    // 未携带 CSRF 令牌调用下载接口 -> 403 拒绝
+    const noCsrfRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/system/update/download',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(noCsrfRes.status, 403);
+
+    // 404 尚未发版 -> 静默返回 ok:true, hasUpdate:false, noReleaseYet:true
+    const nfRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(nfRes.status, 200);
+    const nfJson = JSON.parse(nfRes.body);
+    assert.equal(nfJson.ok, true);
+    assert.equal(nfJson.hasUpdate, false);
+    assert.equal(nfJson.noReleaseYet, true);
+
+    // 非 SemVer 标签 -> 返回 ok:false，不误报「已是最新」
+    releaseMode = 'bad_semver';
+    const badTagRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(badTagRes.status, 200);
+    const badTagJson = JSON.parse(badTagRes.body);
+    assert.equal(badTagJson.ok, false);
+    assert.equal(badTagJson.hasUpdate, false);
+
+    // 非白名单 html_url 与 dmgUrl 被自动剥离；调用下载接口返回安全回退 releaseUrl
+    releaseMode = 'evil_asset';
+    const evilRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(evilRes.status, 200);
+    const evilJson = JSON.parse(evilRes.body);
+    assert.equal(evilJson.ok, true);
+    assert.equal(evilJson.hasUpdate, true);
+    assert.equal(evilJson.latestVersion, '9.9.0');
+    assert.equal(evilJson.dmgUrl, '');
+    assert.equal(evilJson.releaseUrl, 'https://github.com/zhengyazhao/devdesk-ai/releases');
+
+    const fallbackOpenRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/system/update/download',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: '{}',
+    });
+    assert.equal(fallbackOpenRes.status, 200);
+    const fallbackOpenJson = JSON.parse(fallbackOpenRes.body);
+    assert.equal(fallbackOpenJson.downloaded, false);
+    assert.equal(fallbackOpenJson.releaseUrl, 'https://github.com/zhengyazhao/devdesk-ai/releases');
+
+    // 恶意 302 重定向到非白名单域名 -> 502 拦截且不回退 curl、不落盘任何文件
+    releaseMode = 'evil_redirect';
+    const evilRedirDl = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/system/update/download',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: '{}',
+    });
+    assert.equal(evilRedirDl.status, 502);
+    assert.match(JSON.parse(evilRedirDl.body).error, /白名单/);
+    assert.deepEqual(fs.readdirSync(downloadsDir), []);
+
+    // 合法新版本 + 302 重定向 -> 原子写入目标下载目录且无残留 .part 文件
+    releaseMode = 'valid_release';
+    const okRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(okRes.status, 200);
+    const okJson = JSON.parse(okRes.body);
+    assert.equal(okJson.hasUpdate, true);
+    assert.equal(okJson.latestVersion, '9.9.1');
+    assert.equal(okJson.dmgName, 'DevDesk-AI-9.9.1.dmg');
+
+    const dlRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/system/update/download',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: '{}',
+    });
+    assert.equal(dlRes.status, 200);
+    const dlJson = JSON.parse(dlRes.body);
+    assert.equal(dlJson.ok, true);
+    assert.equal(dlJson.downloaded, true);
+    assert.equal(dlJson.fileName, 'DevDesk-AI-9.9.1.dmg');
+
+    // 二次下载同名版本 -> 不覆盖已有文件，自动落盘为 DevDesk-AI-9.9.1-1.dmg
+    const dlRes2 = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/system/update/download',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: '{}',
+    });
+    assert.equal(dlRes2.status, 200);
+    assert.equal(JSON.parse(dlRes2.body).fileName, 'DevDesk-AI-9.9.1-1.dmg');
+
+    const files = fs.readdirSync(downloadsDir).sort();
+    assert.deepEqual(files, ['DevDesk-AI-9.9.1-1.dmg', 'DevDesk-AI-9.9.1.dmg']);
+    assert.deepEqual(fs.readFileSync(path.join(downloadsDir, 'DevDesk-AI-9.9.1.dmg')), fakeDmgPayload);
+
+    // 写盘权限异常（目录只读）-> 安全返回 502 错误且服务进程不崩溃
+    fs.chmodSync(downloadsDir, 0o555);
+    try {
+      const roRes = await httpRequest({
+        port,
+        method: 'POST',
+        reqPath: '/api/system/update/download',
+        headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+        body: '{}',
+      });
+      assert.equal(roRes.status, 502);
+      const aliveRes = await httpRequest({ port, reqPath: '/api/health' });
+      assert.equal(aliveRes.status, 200);
+    } finally {
+      fs.chmodSync(downloadsDir, 0o755);
+    }
+  } finally {
+    if (srv) await srv.stop();
+    await new Promise((resolve) => mockReleaseServer.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
