@@ -1,0 +1,7 @@
+interface:
+  display_name: "项目基座初始化"
+  short_description: "扫描项目，生成 AGENTS.md 与统一验收入口"
+  default_prompt: "使用 $base-init 给当前项目生成基座。"
+
+policy:
+  allow_implicit_invocation: false
