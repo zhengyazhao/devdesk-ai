@@ -39,6 +39,9 @@
     modelDrafts: {},
     modelFamilyDrafts: {},
     modelLevelDrafts: {},
+    updateInfo: null,
+    updateChecking: false,
+    updateDownloading: false,
     pendingAction: false,
   };
 
@@ -46,6 +49,7 @@
     detailPane: document.getElementById('detailPane'),
     inboxBadge: document.getElementById('inboxBadge'),
     runningDot: document.getElementById('runningDot'),
+    updateDot: document.getElementById('updateDot'),
     drawerBackdrop: document.getElementById('drawerBackdrop'),
     drawerPanel: document.getElementById('drawerPanel'),
     toastStack: document.getElementById('toastStack'),
@@ -533,6 +537,9 @@
     els.inboxBadge.hidden = inboxCount === 0;
     const hasRunning = state.tasks.some((t) => t.status === 'running' || t.status === 'queued');
     els.runningDot.hidden = !hasRunning;
+    if (els.updateDot) {
+      els.updateDot.hidden = !state.updateInfo?.hasUpdate;
+    }
   }
 
   function renderRepoPicker(task) {
@@ -2412,6 +2419,120 @@
     }
   }
 
+  function renderSettingsVersionBarInner() {
+    const u = state.updateInfo;
+    if (u?.hasUpdate) {
+      const notesBtn = u.notes
+        ? '<button class="diff-toggle" id="viewReleaseNotesBtn" type="button">更新说明</button>'
+        : '';
+      const dlLabel = u.dmgUrl
+        ? (state.updateDownloading ? '下载中…' : '下载更新 (.dmg)')
+        : (state.updateDownloading ? '打开中…' : '前往下载页 ↗');
+      const dlBtn = `<button class="btn btn-primary btn-sm" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${dlLabel}</button>`;
+      return `
+        <span class="version-pill-new"><span class="status-dot dot-indigo"></span>发现新版本 v${esc(u.latestVersion)}</span>
+        ${notesBtn}
+        ${dlBtn}
+        <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking || state.updateDownloading ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '重新检查'}</button>
+      `;
+    }
+    const ver = u?.currentVersion || '1.0.0';
+    const suffix = u?.ok ? ' · 已是最新' : '';
+    return `
+      <span class="version-current">v${esc(ver)}${suffix}</span>
+      <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '检查更新'}</button>
+    `;
+  }
+
+  function updateSettingsVersionBarInPlace() {
+    renderNav();
+    const bar = document.getElementById('settingsVersionBar');
+    if (bar) {
+      bar.innerHTML = renderSettingsVersionBarInner();
+      bindSettingsVersionBarActions();
+    }
+  }
+
+  async function downloadAppUpdate() {
+    if (state.updateDownloading) return;
+    state.updateDownloading = true;
+    updateSettingsVersionBarInPlace();
+    try {
+      const r = await api('/api/system/update/download', { method: 'POST', body: '{}' });
+      if (r.downloaded) {
+        toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，拖入应用程序覆盖即可（配置自动保留）`);
+      } else if (r.upToDate) {
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || '1.0.0'}`);
+      } else if (r.releaseUrl) {
+        if (!r.openedInBrowser) {
+          window.open(r.releaseUrl, '_blank', 'noopener,noreferrer');
+        }
+        toast('已为你打开官方 Release 下载页');
+      }
+    } catch (err) {
+      toast(err.message || '下载安装包失败', 'error');
+    } finally {
+      state.updateDownloading = false;
+      updateSettingsVersionBarInPlace();
+    }
+  }
+
+  async function checkAppUpdate(manual = false) {
+    if (state.updateChecking) return;
+    state.updateChecking = true;
+    updateSettingsVersionBarInPlace();
+    try {
+      const info = await api(`/api/system/update?force=${manual ? '1' : '0'}`);
+      state.updateInfo = info;
+      if (manual) {
+        if (!info.ok) {
+          toast(info.error || '检查更新失败，请稍后重试', 'error');
+        } else if (info.hasUpdate) {
+          toast(`发现新版本 v${info.latestVersion}，可点击「下载更新 (.dmg)」安装`);
+        } else {
+          toast(`当前已是最新版本 v${info.currentVersion || '1.0.0'}`);
+        }
+      }
+    } catch (err) {
+      if (manual) {
+        toast(err.message || '检查更新失败', 'error');
+      }
+    } finally {
+      state.updateChecking = false;
+      updateSettingsVersionBarInPlace();
+    }
+  }
+
+  function bindSettingsVersionBarActions() {
+    const checkBtn = document.getElementById('checkUpdateBtn');
+    if (checkBtn) {
+      checkBtn.onclick = () => checkAppUpdate(true);
+    }
+    const dlBtn = document.getElementById('downloadUpdateBtn');
+    if (dlBtn) {
+      dlBtn.onclick = () => downloadAppUpdate();
+    }
+    const notesBtn = document.getElementById('viewReleaseNotesBtn');
+    if (notesBtn) {
+      notesBtn.onclick = () => {
+        const u = state.updateInfo;
+        if (!u?.notes) return;
+        openModal({
+          title: `DevDesk AI v${u.latestVersion} 更新说明`,
+          desc: '下载新版 .dmg 后拖入「应用程序」覆盖即可，本地 ~/.devdesk-ai 配置与历史数据全部自动保留。',
+          withInput: true,
+          readOnly: true,
+          initialValue: u.notes,
+          confirmText: u.dmgUrl ? '下载更新 (.dmg)' : '前往下载页',
+          cancelText: '关闭',
+          onConfirm: async () => {
+            await downloadAppUpdate();
+          },
+        });
+      };
+    }
+  }
+
   function renderSettingsPage() {
     const cfg = state.config || { repos: [], dingtalk: {}, azure: {}, redlines: [] };
     const archivedTasks = state.tasks.filter((t) => t.status === 'archived');
@@ -2458,7 +2579,10 @@
       els.detailPane.innerHTML = `
         <div class="page-scroll">
           <div class="page-inner">
-            <h1 class="page-title">设置</h1>
+            <div class="settings-title-row">
+              <h1 class="page-title">设置</h1>
+              <div class="version-bar" id="settingsVersionBar">${renderSettingsVersionBarInner()}</div>
+            </div>
             ${tabsHtml}
             <div class="archive-toolbar">
               <div class="type-seg" id="archSourceSeg">
@@ -2502,6 +2626,7 @@
           await loadState(true);
         };
       });
+      bindSettingsVersionBarActions();
       return;
     }
 
@@ -2528,7 +2653,10 @@
     els.detailPane.innerHTML = `
       <div class="page-scroll">
         <div class="page-inner">
-          <h1 class="page-title">设置</h1>
+          <div class="settings-title-row">
+            <h1 class="page-title">设置</h1>
+            <div class="version-bar" id="settingsVersionBar">${renderSettingsVersionBarInner()}</div>
+          </div>
           ${tabsHtml}
 
           <div class="panel-card" id="azSettingsCard">
@@ -2912,6 +3040,7 @@
     });
 
     state.settingsDirty = false;
+    bindSettingsVersionBarActions();
     els.detailPane.querySelectorAll('input, textarea, select').forEach((el) => {
       const markDirty = () => {
         state.settingsDirty = true;
@@ -3075,6 +3204,8 @@
   loadState(false).then(() => {
     loadAzureStatus();
     loadEngineModels();
+    checkAppUpdate(false);
+    setInterval(() => checkAppUpdate(false), 12 * 3600 * 1000);
     connectEvents();
   });
 })();

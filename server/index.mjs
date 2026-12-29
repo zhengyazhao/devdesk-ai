@@ -30,6 +30,7 @@ import {
 import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
 import { isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
 import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, startTaskRun, stopTaskRun } from './runner.mjs';
+import { checkForAppUpdate, downloadLatestUpdateDmg, getCurrentAppVersion } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, '../ui');
@@ -494,7 +495,7 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     if (method === 'GET' && pathname === '/api/health') {
-      return json(res, 200, { ok: true, pid: process.pid, port: PORT });
+      return json(res, 200, { ok: true, pid: process.pid, port: PORT, version: getCurrentAppVersion() });
     }
 
     // 所有非健康检查 /api/* 接口校验 Origin / Sec-Fetch-Site；写接口额外校验 CSRF token 与 JSON Content-Type
@@ -510,6 +511,21 @@ const server = http.createServer(async (req, res) => {
         if (!(ct === 'application/json' || ct.startsWith('application/json;'))) {
           return json(res, 415, { ok: false, error: '请求 Content-Type 必须为 application/json' });
         }
+      }
+    }
+
+    // 应用版本更新检查与安全 DMG 下载（受上方 Origin / CSRF / Content-Type 门卫保护）
+    if (method === 'GET' && pathname === '/api/system/update') {
+      const force = url.searchParams.get('force') === '1';
+      const info = await checkForAppUpdate({ force });
+      return json(res, 200, info);
+    }
+    if (method === 'POST' && pathname === '/api/system/update/download') {
+      try {
+        const dl = await downloadLatestUpdateDmg();
+        return json(res, 200, dl);
+      } catch (err) {
+        return json(res, err.statusCode || 502, { ok: false, error: err.message || '下载更新包失败' });
       }
     }
 
