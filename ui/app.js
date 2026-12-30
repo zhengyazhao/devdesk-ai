@@ -400,6 +400,7 @@
       if (archTab) {
         archTab.textContent = `已归档 ${state.tasks.filter((t) => t.status === 'archived').length}`;
       }
+      updateSettingsStatusStripInPlace();
     } else if (!inDrawerEdit || state.nav !== 'inbox') {
       renderDetail();
     } else {
@@ -417,17 +418,18 @@
       const isEditingSettings =
         state.nav === 'settings' &&
         (state.settingsDirty || activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
-    if (state.nav === 'settings' && state.settingsTab === 'general') {
-      if (!isEditingSettings) {
-        renderDetail();
-      } else {
-        const azCard = document.getElementById('azSettingsCard');
-        if (azCard && !azCard.contains(document.activeElement)) {
-          azCard.innerHTML = renderAzureSettingsCardInner();
-          bindAzureSettingsCardActions();
+      if (state.nav === 'settings') {
+        if (state.settingsTab === 'general' && !isEditingSettings) {
+          renderDetail();
+        } else {
+          const azCard = document.getElementById('azSettingsCard');
+          if (azCard && !azCard.contains(document.activeElement)) {
+            azCard.innerHTML = renderAzureSettingsCardInner();
+            bindAzureSettingsCardActions();
+          }
+          updateSettingsStatusStripInPlace();
         }
       }
-    }
     } catch {
       // ignore
     }
@@ -2342,7 +2344,7 @@
           `
           : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待浏览器授权…' : '浏览器登录 Azure'}</button>`}
         ${(az?.organization || cfg.azure?.organization)
-          ? `<span style="font-size:12.5px;color:var(--text-subtle);margin-left:auto">已关联：${esc(az?.organization || cfg.azure?.organization)}${(az?.project || cfg.azure?.project) ? ` / ${esc(az?.project || cfg.azure?.project)}` : '（请选择下方项目并点应用所选）'}</span>`
+          ? `<span class="az-linked-meta">已关联：${esc(az?.organization || cfg.azure?.organization)}${(az?.project || cfg.azure?.project) ? ` / ${esc(az?.project || cfg.azure?.project)}` : '（请选择下方项目并点应用所选）'}</span>`
           : ''}
       </div>
       ${az?.loggedIn && ((az.organizations || []).length > 1 || (az.projects || []).length > 1) ? `
@@ -2445,6 +2447,7 @@
               azCard.innerHTML = renderAzureSettingsCardInner();
               bindAzureSettingsCardActions();
             }
+            updateSettingsStatusStripInPlace();
           }
         } catch (err) {
           azLoginBtn.disabled = false;
@@ -2452,6 +2455,26 @@
           toast(err.message, 'error');
         }
       };
+    }
+  }
+
+  // 渲染设置页顶栏只读环境状态速览胶囊
+  function renderSettingsStatusStripInner() {
+    const az = state.azureStatus;
+    const cfg = state.config || { repos: [] };
+    return `
+      <span class="settings-stat-pill"><span class="status-dot ${az?.loggedIn ? 'dot-green' : 'dot-gray'}"></span>Azure · ${az?.loggedIn ? '已登录' : '未登录'}</span>
+      <span class="settings-stat-pill"><span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>钉钉 OA · ${state.dingtalkStatus?.connected ? '已连接' : '未连接'}</span>
+      <span class="settings-stat-pill">本地仓库 · ${(cfg.repos || []).length} 个</span>
+      <span class="settings-stat-pill">v${esc(state.updateInfo?.currentVersion || state.appVersion || '1.0.0')}</span>
+    `;
+  }
+
+  // 局部刷新设置页顶栏状态速览条（避免整页重绘冲掉未保存草稿）
+  function updateSettingsStatusStripInPlace() {
+    const strip = document.getElementById('settingsStatusStrip');
+    if (strip) {
+      strip.innerHTML = renderSettingsStatusStripInner();
     }
   }
 
@@ -2463,40 +2486,40 @@
       const notesBtn = u.notes
         ? '<button class="btn btn-secondary btn-sm" id="viewReleaseNotesBtn" type="button">更新说明</button>'
         : '';
-      const dlLabel = u.dmgUrl
-        ? (state.updateDownloading ? '下载中…' : '下载更新 (.dmg)')
-        : (state.updateDownloading ? '打开中…' : '前往下载页 ↗');
+      const dlBtnHtml = u.hasDmg === false
+        ? '<button class="btn btn-secondary btn-sm" id="downloadUpdateBtn" type="button" disabled>安装包准备中</button>'
+        : `<button class="btn btn-primary btn-sm" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${state.updateDownloading ? '下载中…' : '下载更新 (.dmg)'}</button>`;
       return `
         <div class="panel-card-head">
-          <span class="panel-card-title">关于 DevDesk AI</span>
+          <span class="panel-card-title">版本更新</span>
           <span class="version-pill-new"><span class="status-dot dot-indigo"></span>发现新版本 v${esc(u.latestVersion)}</span>
         </div>
         <div class="about-card-body">
           <div class="about-version-meta">
             <div class="about-version-line">当前版本 <strong>v${esc(currentVer)}</strong> → 最新版本 <strong>v${esc(u.latestVersion)}</strong></div>
-            <div class="about-version-sub">下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地 ~/.devdesk-ai 配置与工单记录全部自动保留。</div>
+            <div class="about-version-sub">下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地配置与工单记录自动保留。</div>
           </div>
           <div class="about-card-actions">
             ${notesBtn}
-            <button class="btn btn-primary btn-sm" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${dlLabel}</button>
+            ${dlBtnHtml}
             <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking || state.updateDownloading ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '重新检查'}</button>
           </div>
         </div>
       `;
     }
 
-    const headBadgeSuffix = u?.ok ? (u.noReleaseYet ? ' · 暂未发布线上 Release' : ' · 已是最新') : '';
+    const headBadgeSuffix = u?.ok ? (u.noReleaseYet ? ' · 暂无更新包' : ' · 已是最新') : '';
     const statusText = u?.ok
-      ? (u.noReleaseYet ? '官方 GitHub Releases 尚未发布线上安装包，当前运行本地构建版本' : '当前已是最新版本')
-      : (u?.error ? u.error : '支持从 GitHub Releases 检查并一键下载新版安装包（自动保留本地配置）');
+      ? (u.noReleaseYet ? '暂未发布线上更新包，当前已是最新可用版本。' : '当前已是最新版本，覆盖升级会自动保留本地全部配置与记录。')
+      : (u?.error ? u.error : '支持在线检查并一键下载新版安装包，覆盖安装自动保留本地配置。');
     return `
       <div class="panel-card-head">
-        <span class="panel-card-title">关于 DevDesk AI</span>
+        <span class="panel-card-title">版本更新</span>
         <span class="version-current">v${esc(currentVer)}${headBadgeSuffix}</span>
       </div>
       <div class="about-card-body">
         <div class="about-version-meta">
-          <div class="about-version-sub">${esc(statusText)} · <a class="diff-toggle" href="https://github.com/zhengyazhao/devdesk-ai" target="_blank" rel="noopener noreferrer" style="text-decoration:none">GitHub 仓库 ↗</a></div>
+          <div class="about-version-sub">${esc(statusText)}</div>
         </div>
         <div class="about-card-actions">
           <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '检查更新'}</button>
@@ -2512,10 +2535,11 @@
       card.innerHTML = renderAboutSettingsCardInner();
       bindAboutSettingsCardActions();
     }
+    updateSettingsStatusStripInPlace();
   }
 
   async function downloadAppUpdate() {
-    if (state.updateDownloading) return;
+    if (state.updateDownloading || state.updateInfo?.hasDmg === false) return;
     state.updateDownloading = true;
     updateAboutCardInPlace();
     try {
@@ -2529,11 +2553,6 @@
       } else if (r.upToDate) {
         if (state.updateInfo) state.updateInfo.hasUpdate = false;
         toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.0'}`);
-      } else if (r.releaseUrl) {
-        if (!r.openedInBrowser) {
-          window.open(r.releaseUrl, '_blank', 'noopener,noreferrer');
-        }
-        toast('已为你打开官方 Release 下载页');
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
@@ -2559,9 +2578,13 @@
         if (!info.ok) {
           toast(info.error || '检查更新失败，请稍后重试', 'error');
         } else if (info.hasUpdate) {
-          toast(`发现新版本 v${info.latestVersion}，可点击「下载更新 (.dmg)」安装`);
+          toast(
+            info.hasDmg === false
+              ? `发现新版本 v${info.latestVersion}，安装包准备中`
+              : `发现新版本 v${info.latestVersion}，可点击「下载更新 (.dmg)」安装`
+          );
         } else if (info.noReleaseYet) {
-          toast(`当前版本 v${info.currentVersion || state.appVersion || '1.0.0'}（线上尚未发布新 Release）`);
+          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.0'}`);
         } else {
           toast(`当前已是最新版本 v${info.currentVersion || state.appVersion || '1.0.0'}`);
         }
@@ -2583,7 +2606,7 @@
       checkBtn.onclick = () => checkAppUpdate(true);
     }
     const dlBtn = document.getElementById('downloadUpdateBtn');
-    if (dlBtn) {
+    if (dlBtn && !dlBtn.disabled) {
       dlBtn.onclick = () => downloadAppUpdate();
     }
     const notesBtn = document.getElementById('viewReleaseNotesBtn');
@@ -2591,17 +2614,20 @@
       notesBtn.onclick = () => {
         const u = state.updateInfo;
         if (!u?.notes) return;
+        const canDownloadDmg = u.hasDmg !== false;
         openModal({
           title: `DevDesk AI v${u.latestVersion} 更新说明`,
-          desc: '下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地 ~/.devdesk-ai 配置与历史数据全部自动保留。',
+          desc: '下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地配置与历史数据全部自动保留。',
           withInput: true,
           readOnly: true,
           initialValue: u.notes,
-          confirmText: u.dmgUrl ? '下载更新 (.dmg)' : '前往下载页',
+          confirmText: canDownloadDmg ? '下载更新 (.dmg)' : '知道了',
           cancelText: '关闭',
-          onConfirm: async () => {
-            await downloadAppUpdate();
-          },
+          onConfirm: canDownloadDmg
+            ? async () => {
+                await downloadAppUpdate();
+              }
+            : null,
         });
       };
     }
@@ -2623,6 +2649,13 @@
   function renderSettingsPage() {
     const cfg = state.config || { repos: [], dingtalk: {}, azure: {}, redlines: [] };
     const archivedTasks = state.tasks.filter((t) => t.status === 'archived');
+
+    const topHeadHtml = `
+      <div class="settings-top-head">
+        <h1 class="page-title">设置</h1>
+        <div class="settings-status-strip" id="settingsStatusStrip">${renderSettingsStatusStripInner()}</div>
+      </div>
+    `;
 
     const tabsHtml = `
       <div class="settings-tabs">
@@ -2665,8 +2698,8 @@
 
       els.detailPane.innerHTML = `
         <div class="page-scroll">
-          <div class="page-inner">
-            <h1 class="page-title">设置</h1>
+          <div class="page-inner settings-page-inner">
+            ${topHeadHtml}
             ${tabsHtml}
             <div class="archive-toolbar">
               <div class="type-seg" id="archSourceSeg">
@@ -2716,11 +2749,10 @@
     const prevScrollEl = els.detailPane.querySelector('.page-scroll');
     const savedScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
 
-    const az = state.azureStatus;
     const reposHtml = (cfg.repos || []).length > 0
       ? (cfg.repos || [])
           .map(
-            (r, i) => `
+            (r) => `
       <div class="repo-item">
         <div>
           <div style="font-weight:600;font-size:13px">${esc(r.name)}${r.isDefault ? ' · 默认' : ''}</div>
@@ -2735,129 +2767,135 @@
 
     els.detailPane.innerHTML = `
       <div class="page-scroll">
-        <div class="page-inner">
-          <h1 class="page-title">设置</h1>
+        <div class="page-inner settings-page-inner">
+          ${topHeadHtml}
           ${tabsHtml}
 
-          <div class="panel-card" id="azSettingsCard">
-            ${renderAzureSettingsCardInner()}
-          </div>
-
-          <div class="panel-card">
-            <div class="panel-card-head">
-              <span class="panel-card-title">AI 引擎、模型与并发</span>
-              <button class="btn btn-secondary btn-sm" id="refreshModelsBtn" type="button">刷新本机模型</button>
-            </div>
-            <div class="form-grid">
-              <div class="field">
-                <label>默认执行引擎</label>
-                <select id="defaultEngineSel">
-                  <option value="agy" ${(cfg.defaultEngine || 'agy') === 'agy' ? 'selected' : ''}>AGY</option>
-                  <option value="codex" ${cfg.defaultEngine === 'codex' ? 'selected' : ''}>Codex</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>最大并发任务数（1~5，超出自动排队）</label>
-                <input id="maxConcurrentInput" type="number" min="1" max="5" value="${esc(cfg.maxConcurrentRuns || 2)}" />
-              </div>
-              <div class="field">
-                <label>AGY 默认模型（${state.engineModels?.agy?.source === 'cli' ? `已探测 ${state.engineModels.agy.models.length} 个` : '兜底列表'}）</label>
-                <select id="defaultAgyModelSel">${renderModelOptions('agy', cfg.defaultModels?.agy || '', { includeDefaultLabel: false })}</select>
-              </div>
-              <div class="field">
-                <label>Codex 默认模型（${state.engineModels?.codex?.source === 'cache' ? `已探测 ${state.engineModels.codex.models.length} 个` : '兜底列表'}）</label>
-                <select id="defaultCodexModelSel">${renderModelOptions('codex', cfg.defaultModels?.codex || '', { includeDefaultLabel: false })}</select>
-              </div>
-            </div>
-            <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
-              <button class="btn btn-primary btn-sm" id="saveEngineCfgBtn" type="button">保存引擎配置</button>
-              <span style="font-size:12px;color:var(--text-subtle)">单个任务可在抽屉底部临时切换模型</span>
-            </div>
-          </div>
-
-          <div class="panel-card">
-            <div class="panel-card-head">
-              <span class="panel-card-title">钉钉 OA 审批接入（只读轮询 / Stream）</span>
-              <span class="status-pill-plain" id="dtSettingsStatusPill"><span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}</span>
-            </div>
-            <div class="form-grid">
-              <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(cfg.dingtalk?.clientId || '')}" placeholder="填写企业自建应用 ClientId" /></div>
-              <div class="field"><label>Client Secret ${cfg.dingtalk?.hasSecret ? `（已保存 ${esc(cfg.dingtalk.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空表示保持原密钥不变" /></div>
-              <div class="field">
-                <label>同步方式</label>
-                <select id="dtSyncMode">
-                  <option value="polling" ${(cfg.dingtalk?.syncMode || 'polling') === 'polling' ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
-                  <option value="stream" ${cfg.dingtalk?.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>你的钉钉 UserID（用于仅拉流转到你的单）</label>
-                <div class="field-inline">
-                  <input id="dtApproverUserId" value="${esc(cfg.dingtalk?.approverUserId || '')}" placeholder="例如：员工 UserID" />
-                  <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
+          <div class="settings-workbench-grid">
+            <div class="settings-col-main">
+              <div class="panel-card">
+                <div class="panel-card-head">
+                  <span class="panel-card-title">钉钉 OA 审批接入（只读轮询 / Stream）</span>
+                  <span class="status-pill-plain" id="dtSettingsStatusPill"><span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}</span>
+                </div>
+                <div class="form-grid">
+                  <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(cfg.dingtalk?.clientId || '')}" placeholder="填写企业自建应用 ClientId" /></div>
+                  <div class="field"><label>Client Secret ${cfg.dingtalk?.hasSecret ? `（已保存 ${esc(cfg.dingtalk.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空表示保持原密钥不变" /></div>
+                  <div class="field">
+                    <label>同步方式</label>
+                    <select id="dtSyncMode">
+                      <option value="polling" ${(cfg.dingtalk?.syncMode || 'polling') === 'polling' ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
+                      <option value="stream" ${cfg.dingtalk?.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>你的钉钉 UserID（用于仅拉流转到你的单）</label>
+                    <div class="field-inline">
+                      <input id="dtApproverUserId" value="${esc(cfg.dingtalk?.approverUserId || '')}" placeholder="例如：员工 UserID" />
+                      <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
+                    </div>
+                  </div>
+                  <div class="field field-span-full" style="grid-column:1 / -1">
+                    <label>OA 审批模板 ProcessCode（多个用逗号分隔）</label>
+                    <div class="field-inline">
+                      <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX" />
+                      <button class="btn btn-secondary btn-sm" id="fetchTplBtn" type="button">拉取模板</button>
+                    </div>
+                  </div>
+                </div>
+                ${state.oaTemplates.length > 0 ? `
+                  <div class="template-picker" id="tplPicker">
+                    ${state.oaTemplates.map((t) => {
+                      const checked = (cfg.dingtalk?.processCodes || []).includes(t.processCode);
+                      return `<div class="template-item">
+                        <label><input type="checkbox" class="tpl-check" value="${esc(t.processCode)}" ${checked ? 'checked' : ''} /> ${esc(t.name)}</label>
+                        <span class="template-code">${esc(t.processCode)}</span>
+                      </div>`;
+                    }).join('')}
+                  </div>
+                ` : ''}
+                <div class="check-row">
+                  <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${cfg.dingtalk?.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单（口径 A）</label>
+                  <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${cfg.dingtalk?.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
+                </div>
+                <div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                  <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存配置</button>
+                  <button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">${state.dingtalkStatus?.connected ? ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '停止自动轮询' : '断开连接') : ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '开启自动轮询' : '连接钉钉')}</button>
+                  <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步 OA</button>
+                  <button class="btn btn-secondary btn-sm" id="exportDtBundleBtn" type="button">导出团队配置</button>
+                  <button class="btn btn-secondary btn-sm" id="importDtBundleBtn" type="button">导入团队配置</button>
+                  ${cfg.dingtalk?.lastSyncAt ? `<span style="font-size:12px;color:var(--text-subtle);margin-left:auto">上次同步：${relTime(cfg.dingtalk.lastSyncAt)}</span>` : ''}
                 </div>
               </div>
-              <div class="field" style="grid-column:1 / -1">
-                <label>OA 审批模板 ProcessCode（多个用逗号分隔）</label>
-                <div class="field-inline">
-                  <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX" />
-                  <button class="btn btn-secondary btn-sm" id="fetchTplBtn" type="button">拉取模板</button>
+
+              <div class="panel-card">
+                <div class="panel-card-head"><span class="panel-card-title">本地仓库映射</span></div>
+                ${reposHtml}
+                <div class="form-grid" style="margin-top:12px">
+                  <div class="field"><label>项目显示名</label><input id="newRepoName" placeholder="如：管理后台" /></div>
+                  <div class="field">
+                    <label>本地绝对路径</label>
+                    <div class="field-inline">
+                      <input id="newRepoPath" placeholder="/Users/..." />
+                      <button class="btn btn-secondary btn-sm" id="pickFolderBtn" type="button">选择文件夹</button>
+                    </div>
+                  </div>
+                  <div class="field"><label>目标主干分支</label><input id="newRepoBranch" value="main" /></div>
+                  <div class="field"><label>PR 平台</label><select id="newRepoPlatform"><option value="azure">Azure DevOps (az repos pr create)</option></select></div>
+                  <div class="field field-span-full" style="grid-column:1 / -1"><label>测试命令（可选，开发完成后自动执行；失败或超时将阻断提交与推送）</label><input id="newRepoTestCmd" placeholder="例如：npm test 或 pnpm test（留空则跳过测试并显式标注）" /></div>
+                </div>
+                <div style="margin-top:12px"><button class="btn btn-secondary btn-sm" id="addRepoBtn" type="button">添加仓库</button></div>
+              </div>
+            </div>
+
+            <div class="settings-col-side">
+              <div class="panel-card" id="azSettingsCard">
+                ${renderAzureSettingsCardInner()}
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-card-head">
+                  <span class="panel-card-title">AI 引擎、模型与并发</span>
+                  <button class="btn btn-secondary btn-sm" id="refreshModelsBtn" type="button">刷新本机模型</button>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label>默认执行引擎</label>
+                    <select id="defaultEngineSel">
+                      <option value="agy" ${(cfg.defaultEngine || 'agy') === 'agy' ? 'selected' : ''}>AGY</option>
+                      <option value="codex" ${cfg.defaultEngine === 'codex' ? 'selected' : ''}>Codex</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>最大并发任务数（1~5，超出自动排队）</label>
+                    <input id="maxConcurrentInput" type="number" min="1" max="5" value="${esc(cfg.maxConcurrentRuns || 2)}" />
+                  </div>
+                  <div class="field field-span-full" style="grid-column:1 / -1">
+                    <label id="defaultAgyModelLabel">AGY 默认模型（${state.engineModels?.agy?.source === 'cli' ? `已探测 ${state.engineModels.agy.models.length} 个` : '兜底列表'}）</label>
+                    <select id="defaultAgyModelSel">${renderModelOptions('agy', cfg.defaultModels?.agy || '', { includeDefaultLabel: false })}</select>
+                  </div>
+                  <div class="field field-span-full" style="grid-column:1 / -1">
+                    <label id="defaultCodexModelLabel">Codex 默认模型（${state.engineModels?.codex?.source === 'cache' ? `已探测 ${state.engineModels.codex.models.length} 个` : '兜底列表'}）</label>
+                    <select id="defaultCodexModelSel">${renderModelOptions('codex', cfg.defaultModels?.codex || '', { includeDefaultLabel: false })}</select>
+                  </div>
+                </div>
+                <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <button class="btn btn-primary btn-sm" id="saveEngineCfgBtn" type="button">保存引擎配置</button>
+                  <span style="font-size:12px;color:var(--text-subtle)">单个任务可在抽屉底部临时切换模型</span>
                 </div>
               </div>
-            </div>
-            ${state.oaTemplates.length > 0 ? `
-              <div class="template-picker" id="tplPicker">
-                ${state.oaTemplates.map((t) => {
-                  const checked = (cfg.dingtalk?.processCodes || []).includes(t.processCode);
-                  return `<div class="template-item">
-                    <label><input type="checkbox" class="tpl-check" value="${esc(t.processCode)}" ${checked ? 'checked' : ''} /> ${esc(t.name)}</label>
-                    <span class="template-code">${esc(t.processCode)}</span>
-                  </div>`;
-                }).join('')}
+
+              <div class="panel-card" id="aboutSettingsCard">
+                ${renderAboutSettingsCardInner()}
               </div>
-            ` : ''}
-            <div class="check-row">
-              <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${cfg.dingtalk?.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单（口径 A）</label>
-              <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${cfg.dingtalk?.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
-            </div>
-            <div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-              <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存配置</button>
-              <button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">${state.dingtalkStatus?.connected ? ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '停止自动轮询' : '断开连接') : ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '开启自动轮询' : '连接钉钉')}</button>
-              <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步 OA</button>
-              <button class="btn btn-secondary btn-sm" id="exportDtBundleBtn" type="button">导出团队配置</button>
-              <button class="btn btn-secondary btn-sm" id="importDtBundleBtn" type="button">导入团队配置</button>
-              ${cfg.dingtalk?.lastSyncAt ? `<span style="font-size:12px;color:var(--text-subtle);margin-left:auto">上次同步：${relTime(cfg.dingtalk.lastSyncAt)}</span>` : ''}
-            </div>
-          </div>
 
-          <div class="panel-card">
-            <div class="panel-card-head"><span class="panel-card-title">本地仓库映射</span></div>
-            ${reposHtml}
-            <div class="form-grid" style="margin-top:12px">
-              <div class="field"><label>项目显示名</label><input id="newRepoName" placeholder="如：管理后台" /></div>
-              <div class="field">
-                <label>本地绝对路径</label>
-                <div class="field-inline">
-                  <input id="newRepoPath" placeholder="/Users/..." />
-                  <button class="btn btn-secondary btn-sm" id="pickFolderBtn" type="button">选择文件夹</button>
-                </div>
+              <div class="panel-card">
+                <div class="panel-card-head"><span class="panel-card-title">系统硬红线（代码层锁死，不可关闭）</span></div>
+                <ul class="redline-list">
+                  ${(cfg.redlines || []).map((r) => `<li>${esc(r)}</li>`).join('')}
+                </ul>
               </div>
-              <div class="field"><label>目标主干分支</label><input id="newRepoBranch" value="main" /></div>
-              <div class="field"><label>PR 平台</label><select id="newRepoPlatform"><option value="azure">Azure DevOps (az repos pr create)</option></select></div>
-              <div class="field" style="grid-column:1 / -1"><label>测试命令（可选，开发完成后自动执行；失败或超时将阻断提交与推送）</label><input id="newRepoTestCmd" placeholder="例如：npm test 或 pnpm test（留空则跳过测试并显式标注）" /></div>
             </div>
-            <div style="margin-top:12px"><button class="btn btn-secondary btn-sm" id="addRepoBtn" type="button">添加仓库</button></div>
-          </div>
-
-          <div class="panel-card">
-            <div class="panel-card-head"><span class="panel-card-title">系统硬红线（代码层锁死，不可关闭）</span></div>
-            <ul class="redline-list">
-              ${(cfg.redlines || []).map((r) => `<li>${esc(r)}</li>`).join('')}
-            </ul>
-          </div>
-
-          <div class="panel-card" id="aboutSettingsCard">
-            ${renderAboutSettingsCardInner()}
           </div>
         </div>
       </div>
@@ -2883,12 +2921,24 @@
         } else {
           toast(`已刷新模型列表（AGY ${state.engineModels.agy.models.length} / Codex ${state.engineModels.codex.models.length}）`);
         }
-        renderDetail();
+        if (state.settingsDirty) {
+          const agySel = document.getElementById('defaultAgyModelSel');
+          const codexSel = document.getElementById('defaultCodexModelSel');
+          const agyLbl = document.getElementById('defaultAgyModelLabel');
+          const codexLbl = document.getElementById('defaultCodexModelLabel');
+          if (agySel) agySel.innerHTML = renderModelOptions('agy', agySel.value || cfg.defaultModels?.agy || '', { includeDefaultLabel: false });
+          if (codexSel) codexSel.innerHTML = renderModelOptions('codex', codexSel.value || cfg.defaultModels?.codex || '', { includeDefaultLabel: false });
+          if (agyLbl) agyLbl.textContent = `AGY 默认模型（${state.engineModels?.agy?.source === 'cli' ? `已探测 ${state.engineModels.agy.models.length} 个` : '兜底列表'}）`;
+          if (codexLbl) codexLbl.textContent = `Codex 默认模型（${state.engineModels?.codex?.source === 'cache' ? `已探测 ${state.engineModels.codex.models.length} 个` : '兜底列表'}）`;
+        } else {
+          renderDetail();
+        }
       } catch (err) {
         toast(err.message, 'error');
       } finally {
-        btn.disabled = false;
-        btn.textContent = '刷新本机模型';
+        const latestBtn = document.getElementById('refreshModelsBtn') || btn;
+        latestBtn.disabled = false;
+        latestBtn.textContent = '刷新本机模型';
       }
     };
 
@@ -3207,11 +3257,12 @@
         if (!wasLoggedIn && nextAz.loggedIn && wasPending) {
           toast(`Azure 已自动登录${nextAz.user ? `（${nextAz.user}）` : ''}`);
         }
-        if (state.nav === 'settings' && state.settingsTab === 'general') {
+        if (state.nav === 'settings') {
           const hasSettingsFocus =
+            state.settingsTab === 'general' &&
             els.detailPane.contains(document.activeElement) &&
             ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
-          if (!state.settingsDirty && !hasSettingsFocus) {
+          if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus) {
             renderDetail();
           } else {
             const azCard = document.getElementById('azSettingsCard');
@@ -3219,6 +3270,7 @@
               azCard.innerHTML = renderAzureSettingsCardInner();
               bindAzureSettingsCardActions();
             }
+            updateSettingsStatusStripInPlace();
           }
         }
       } catch {
@@ -3228,11 +3280,12 @@
     es.addEventListener('dingtalk:status', (e) => {
       try {
         state.dingtalkStatus = JSON.parse(e.data);
-        if (state.nav === 'settings' && state.settingsTab === 'general') {
+        if (state.nav === 'settings') {
           const hasSettingsFocus =
+            state.settingsTab === 'general' &&
             els.detailPane.contains(document.activeElement) &&
             ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
-          if (!state.settingsDirty && !hasSettingsFocus) {
+          if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus) {
             renderDetail();
           } else {
             const dtPill = document.getElementById('dtSettingsStatusPill');
@@ -3246,6 +3299,7 @@
                 ? (modeVal === 'polling' ? '停止自动轮询' : '断开连接')
                 : (modeVal === 'polling' ? '开启自动轮询' : '连接钉钉');
             }
+            updateSettingsStatusStripInPlace();
           }
         }
         if (state.nav === 'inbox') {
