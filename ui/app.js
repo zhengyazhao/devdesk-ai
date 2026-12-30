@@ -63,7 +63,173 @@
     modalInput: document.getElementById('modalInput'),
     modalCancel: document.getElementById('modalCancel'),
     modalConfirm: document.getElementById('modalConfirm'),
+    imgLightboxBackdrop: document.getElementById('imgLightboxBackdrop'),
+    imgLightboxImg: document.getElementById('imgLightboxImg'),
+    imgLightboxClose: document.getElementById('imgLightboxClose'),
+    imgLightboxCaption: document.getElementById('imgLightboxCaption'),
   };
+
+  let lastLightboxTrigger = null;
+
+  const RASTER_DATA_IMG_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
+  const ICON_ZOOM_IN = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>`;
+  const ICON_PAPERCLIP = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>`;
+
+  function resolveTaskImageSrc(rawUrl) {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    if (RASTER_DATA_IMG_RE.test(clean)) return clean;
+    return `/api/azure/image?url=${encodeURIComponent(clean)}`;
+  }
+
+  function collectTaskImages(task) {
+    const blocks = Array.isArray(task?.contentBlocks) ? task.contentBlocks : [];
+    const attachments = Array.isArray(task?.attachments) ? task.attachments : [];
+    const seen = new Set();
+    const all = [];
+    for (const b of blocks) {
+      if (b?.type === 'image' && b.url) {
+        const key = b.guid || b.url;
+        if (!seen.has(key)) {
+          seen.add(key);
+          all.push({ url: b.url, name: b.name || '卡片截图', guid: b.guid || '' });
+        }
+      }
+    }
+    for (const a of attachments) {
+      if (a?.url) {
+        const key = a.guid || a.url;
+        if (!seen.has(key)) {
+          seen.add(key);
+          all.push({ url: a.url, name: a.name || '附件截图', guid: a.guid || '' });
+        }
+      }
+    }
+    return { blocks, attachments, allImages: all };
+  }
+
+  function renderTaskPicButton(imgItem, { showCaption = false } = {}) {
+    const src = resolveTaskImageSrc(imgItem?.url);
+    if (!src) return '';
+    const name = String(imgItem?.name || '卡片截图').trim() || '卡片截图';
+    return `
+      <button class="task-pic-btn" type="button" data-lightbox-src="${esc(src)}" data-lightbox-name="${esc(name)}" title="点击查看大图：${esc(name)}">
+        <span class="task-pic-frame">
+          <img src="${esc(src)}" alt="${esc(name)}" loading="lazy" />
+          <i class="task-pic-zoom" aria-hidden="true">${ICON_ZOOM_IN}</i>
+        </span>
+        ${showCaption ? `<span class="task-pic-caption">${esc(name)}</span>` : ''}
+      </button>
+    `;
+  }
+
+  function formatRichTextBlockHtml(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return '';
+    const subheadMatch = text.match(/^(重现步骤|验收标准)\n([\s\S]*)$/);
+    if (subheadMatch) {
+      const rest = subheadMatch[2].trim();
+      return `<div class="task-rich-subhead">${esc(subheadMatch[1])}</div>${rest ? `<div class="task-rich-text">${esc(rest)}</div>` : ''}`;
+    }
+    return `<div class="task-rich-text">${esc(text)}</div>`;
+  }
+
+  function renderSprintTaskRichContent(task) {
+    const { blocks, attachments } = collectTaskImages(task);
+    if (blocks.length === 0 && attachments.length === 0) {
+      return `<p class="section-body-text" style="font-size:14px">${esc(task.summary || '暂无描述')}</p>`;
+    }
+
+    const parts = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const blk = blocks[i];
+      if (!blk) continue;
+      if (blk.type === 'text') {
+        const html = formatRichTextBlockHtml(blk.text);
+        if (html) parts.push(html);
+      } else if (blk.type === 'image' && blk.url) {
+        const group = [blk];
+        while (blocks[i + 1]?.type === 'image' && blocks[i + 1]?.url) {
+          group.push(blocks[i + 1]);
+          i += 1;
+        }
+        if (group.length === 1) {
+          parts.push(`<div class="task-inline-pic-wrap">${renderTaskPicButton(group[0])}</div>`);
+        } else {
+          parts.push(`<div class="task-pic-gallery is-inline-group">${group.map((g) => renderTaskPicButton(g)).join('')}</div>`);
+        }
+      }
+    }
+
+    if (parts.length === 0 && task.summary) {
+      parts.push(`<div class="task-rich-text">${esc(task.summary)}</div>`);
+    }
+
+    if (attachments.length > 0) {
+      parts.push(`
+        <div class="task-attach-section">
+          <div class="task-attach-head">${ICON_PAPERCLIP}<span>附件截图（${attachments.length}）</span></div>
+          <div class="task-pic-gallery">
+            ${attachments.map((att) => renderTaskPicButton(att, { showCaption: true })).join('')}
+          </div>
+        </div>
+      `);
+    }
+
+    return `<div class="task-rich-content">${parts.join('')}</div>`;
+  }
+
+  function renderInboxOriginRichBody(task) {
+    const { allImages } = collectTaskImages(task);
+    const text = String(task.summary || '暂无描述').trim() || '暂无描述';
+    if (allImages.length === 0) {
+      return esc(text);
+    }
+    const primaryImages = allImages.slice(0, 2);
+    const extraImages = allImages.slice(2);
+    return `
+      <div class="drawer-origin-rich">
+        <div class="drawer-origin-text">${esc(text)}</div>
+        <div class="task-pic-gallery is-origin-compact${primaryImages.length === 1 ? ' is-single' : ''}">
+          ${primaryImages.map((img) => renderTaskPicButton(img)).join('')}
+        </div>
+        ${extraImages.length > 0 ? `
+          <details class="origin-more-pics">
+            <summary>查看其余 ${extraImages.length} 张截图</summary>
+            <div class="task-pic-gallery is-origin-compact" style="margin-top:8px">
+              ${extraImages.map((img) => renderTaskPicButton(img)).join('')}
+            </div>
+          </details>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  function openImageLightbox({ src, name = '卡片截图', triggerEl = null } = {}) {
+    if (!src || !els.imgLightboxBackdrop || !els.imgLightboxImg) return;
+    lastLightboxTrigger = triggerEl || null;
+    els.imgLightboxImg.src = src;
+    els.imgLightboxImg.alt = name;
+    if (els.imgLightboxCaption) {
+      els.imgLightboxCaption.textContent = `${name} · 点击图片外任意区域或按 Esc 关闭`;
+    }
+    els.imgLightboxBackdrop.hidden = false;
+    els.imgLightboxClose?.focus();
+  }
+
+  function closeImageLightbox({ restoreFocus = true } = {}) {
+    if (!els.imgLightboxBackdrop || els.imgLightboxBackdrop.hidden) return;
+    els.imgLightboxBackdrop.hidden = true;
+    if (els.imgLightboxImg) {
+      els.imgLightboxImg.removeAttribute('src');
+      els.imgLightboxImg.alt = '';
+    }
+    const prevTrigger = lastLightboxTrigger;
+    lastLightboxTrigger = null;
+    if (restoreFocus && prevTrigger && document.contains(prevTrigger)) {
+      prevTrigger.focus();
+    }
+  }
 
   function esc(str) {
     return String(str ?? '')
@@ -1296,6 +1462,7 @@
 
   // ============ 右侧滑出抽屉（待办任务完整三层抽屉 & 迭代卡片抽屉） ============
   function closeDrawer() {
+    closeImageLightbox({ restoreFocus: false });
     state.drawerTaskId = null;
     state.drawerMode = null;
     state.editingPlanKey = null;
@@ -1336,6 +1503,8 @@
     const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
     const isResultReady = task.status === 'plan_ready' || task.status === 'pending_review';
     const originOpen = !isResultReady;
+    const { allImages: originImages } = collectTaskImages(task);
+    const originImgHint = originImages.length > 0 ? `（含 ${originImages.length} 张截图）` : '';
 
     // 顶部一体化任务卡片：标题 + 元信息条 + 可展开的原始需求（融在卡片内）
     let tier1Html = `
@@ -1350,10 +1519,10 @@
         </div>
         <details class="drawer-origin-inline" ${originOpen ? 'open' : ''}>
           <summary>
-            <span class="drawer-origin-toggle-label"><span class="origin-caret">▸</span>原始需求</span>
+            <span class="drawer-origin-toggle-label"><span class="origin-caret">▸</span>原始需求${esc(originImgHint)}</span>
             <button class="diff-toggle" id="copySummaryBtn" type="button">复制</button>
           </summary>
-          <div class="drawer-origin-body">${esc(task.summary || '暂无描述')}</div>
+          <div class="drawer-origin-body">${renderInboxOriginRichBody(task)}</div>
         </details>
       </div>
     `;
@@ -2080,7 +2249,7 @@
             <span class="section-label">卡片内容</span>
             <button class="diff-toggle" id="drawerCopyBtn" type="button">复制</button>
           </div>
-          <p class="section-body-text" style="font-size:14px">${esc(task.summary || '暂无描述')}</p>
+          ${renderSprintTaskRichContent(task)}
         </div>
 
         ${isPbi && childTasks.length > 0 ? `
@@ -2657,10 +2826,10 @@
     }
   }
 
-  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.3 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
+  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.4 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
   function renderTopUpdaterInner() {
     const u = state.updateInfo;
-    const currentVer = u?.currentVersion || state.appVersion || '1.0.3';
+    const currentVer = u?.currentVersion || state.appVersion || '1.0.4';
     if (u?.hasUpdate) {
       const notesBtn = u.notes
         ? '<button class="mac-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
@@ -2699,7 +2868,7 @@
         toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
       } else if (r.upToDate) {
         if (state.updateInfo) state.updateInfo.hasUpdate = false;
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.3'}`);
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.4'}`);
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
@@ -2731,9 +2900,9 @@
               : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
           );
         } else if (info.noReleaseYet) {
-          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.3'}`);
+          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.4'}`);
         } else {
-          toast(`v${info.currentVersion || state.appVersion || '1.0.3'} 已是最新版本`);
+          toast(`v${info.currentVersion || state.appVersion || '1.0.4'} 已是最新版本`);
         }
       }
     } catch (err) {
@@ -3997,8 +4166,48 @@
   els.drawerBackdrop.addEventListener('click', (e) => {
     if (e.target === els.drawerBackdrop) closeDrawer();
   });
+
+  // 抽屉内任意缩略图点击弹大图 + 图片加载失败优雅降级（不依赖内联事件处理器）
+  els.drawerPanel.addEventListener('click', (e) => {
+    const picBtn = e.target.closest?.('[data-lightbox-src]');
+    if (!picBtn || picBtn.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openImageLightbox({
+      src: picBtn.dataset.lightboxSrc,
+      name: picBtn.dataset.lightboxName || '卡片截图',
+      triggerEl: picBtn,
+    });
+  });
+  els.drawerPanel.addEventListener('error', (e) => {
+    const imgEl = e.target;
+    if (!(imgEl instanceof HTMLImageElement)) return;
+    const btn = imgEl.closest('.task-pic-btn');
+    if (!btn) return;
+    btn.classList.add('is-broken');
+    btn.removeAttribute('data-lightbox-src');
+    btn.disabled = true;
+    const frame = btn.querySelector('.task-pic-frame');
+    if (frame) {
+      frame.innerHTML = `<span class="task-pic-broken-tip">图片暂无法加载（请确认 Azure 已登录后点「同步」刷新）</span>`;
+    }
+  }, true);
+
+  // 大图弹窗：点击图片本体保持打开，点击图片外任意空白区域或右上角 × 即刻关闭大图（不误关底层任务抽屉）
+  if (els.imgLightboxBackdrop) {
+    els.imgLightboxBackdrop.addEventListener('click', (e) => {
+      if (e.target === els.imgLightboxImg) return;
+      closeImageLightbox();
+    });
+  }
+
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (els.imgLightboxBackdrop && !els.imgLightboxBackdrop.hidden) {
+      e.preventDefault();
+      closeImageLightbox();
+      return;
+    }
     if (!els.modalBackdrop.hidden) {
       els.modalCancel?.click();
       return;

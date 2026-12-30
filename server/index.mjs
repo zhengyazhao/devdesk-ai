@@ -22,6 +22,7 @@ import {
 import { createSeedState } from './seed.mjs';
 import {
   configureAzureDefaults,
+  fetchAzureAttachmentImage,
   fetchAzureSprintBoard,
   getAzureStatus,
   triggerAzureLogin,
@@ -875,7 +876,28 @@ const server = http.createServer(async (req, res) => {
       return status;
     };
 
-    // Azure 状态、浏览器登录、配置写回与 Sprint 同步
+    // Azure 状态、浏览器登录、配置写回、安全图片附件代理与 Sprint 同步
+    if (method === 'GET' && pathname === '/api/azure/image') {
+      const rawImgUrl = url.searchParams.get('url') || '';
+      try {
+        const activeOrg = String(config.azure?.organization || state.sprint?.organization || '').trim();
+        const allowedOrgs = activeOrg ? [activeOrg] : [];
+        const img = await fetchAzureAttachmentImage({ rawUrl: rawImgUrl, allowedOrgs });
+        res.writeHead(200, {
+          'Content-Type': img.mime,
+          'Content-Length': String(img.buffer.length),
+          'Cache-Control': 'private, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; img-src 'self'",
+        });
+        return res.end(img.buffer);
+      } catch (err) {
+        return json(res, err.statusCode || 502, {
+          ok: false,
+          error: err.message || '加载 Azure 工作项图片失败',
+        });
+      }
+    }
     if (method === 'GET' && pathname === '/api/azure/status') {
       const status = await syncAzureStatusToConfig();
       return json(res, 200, status);
@@ -1040,6 +1062,8 @@ const server = http.createServer(async (req, res) => {
               existing.inInbox = false;
               existing.repoId = defaultRepo?.id || '';
               existing.summary = item.summary || '';
+              existing.contentBlocks = [];
+              existing.attachments = [];
               const shouldCrossArchive = Boolean(item.isArchived && isCurrentSprint);
               existing.status = shouldCrossArchive ? 'archived' : 'not_started';
               existing.archivedAt = shouldCrossArchive ? now : null;
@@ -1063,6 +1087,8 @@ const server = http.createServer(async (req, res) => {
             existing.parentTitle = item.parentTitle;
             existing.webUrl = item.webUrl;
             existing.organization = syncedOrg || existing.organization || '';
+            existing.contentBlocks = Array.isArray(item.contentBlocks) ? item.contentBlocks : [];
+            existing.attachments = Array.isArray(item.attachments) ? item.attachments : [];
             if (!existing.analysisReady && !existing.pr && item.summary) {
               existing.summary = item.summary;
             }

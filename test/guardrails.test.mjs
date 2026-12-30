@@ -3527,3 +3527,241 @@ test('钉钉扫码登录 OAuth 回调（防 CSRF/防重放）、手机号/UserID
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Azure Bug ReproSteps + Description + 附件图片按 GUID 去重提取，以及 /api/azure/image 跨组织/SVG/重定向拦截与魔数验图', async () => {
+  // 1x1 合法透明 PNG 二进制流
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    'base64'
+  );
+  const inlineGuid = '11111111-2222-3333-4444-555555555555';
+  const extraGuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const svgGuid = '99999999-8888-7777-6666-555555555555';
+  const redirectGuid = '77777777-6666-5555-4444-333333333333';
+  const receivedAuthHeaders = [];
+
+  const mockAzApi = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    receivedAuthHeaders.push({ path: u.pathname, auth: req.headers.authorization || '' });
+    if (u.pathname === '/img-org/ImgProj/_apis/wit/workitems') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(
+        JSON.stringify({
+          value: [
+            {
+              id: 501,
+              fields: {
+                'System.Title': '批量导出超过 5000 条报 502',
+                'System.WorkItemType': 'Bug',
+                'System.State': 'Active',
+                'System.AssignedTo': { displayName: '林舟' },
+                'System.Description': '',
+                'Microsoft.VSTS.TCM.ReproSteps':
+                  `<div>1. 打开订单管理 &amp; 点击导出 &lt;img onerror=alert(1)&gt;<script>alert(9)</script></div>` +
+                  `<div><img src="https://dev.azure.com/img-org/ImgProj/_apis/wit/attachments/${inlineGuid}?fileName=repro-502.png&amp;api-version=7.1" alt="导出502报错" /></div>` +
+                  `<div><img src="https://dev.azure.com/evil-other-org/ImgProj/_apis/wit/attachments/${extraGuid}?fileName=steal.png" /></div>` +
+                  `<div>2. 约 30 秒超时</div>`,
+              },
+              relations: [
+                // 与正文内嵌图同 GUID，必须自动去重不重复出现在 attachments
+                {
+                  rel: 'AttachedFile',
+                  url: `https://dev.azure.com/img-org/ImgProj/_apis/wit/attachments/${inlineGuid}`,
+                  attributes: { name: 'repro-502.png' },
+                },
+                // 独立上传的图片附件，应出现在 attachments
+                {
+                  rel: 'AttachedFile',
+                  url: `https://dev.azure.com/img-org/ImgProj/_apis/wit/attachments/${extraGuid}`,
+                  attributes: { name: 'network-trace.png' },
+                },
+                // 非图片附件（如 .zip），应忽略不混入图片画廊
+                {
+                  rel: 'AttachedFile',
+                  url: `https://dev.azure.com/img-org/ImgProj/_apis/wit/attachments/12345678-1234-1234-1234-1234567890ab`,
+                  attributes: { name: 'logs.zip' },
+                },
+              ],
+            },
+          ],
+        })
+      );
+    }
+    if (u.pathname.endsWith(`/_apis/wit/attachments/${inlineGuid}`) || u.pathname.endsWith(`/_apis/wit/attachments/${extraGuid}`)) {
+      if (req.headers.authorization !== 'Bearer mock-az-img-token') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ message: 'unauthorized' }));
+      }
+      // 模拟真实 Azure 粘贴截图常见返回 application/octet-stream，考验魔数识别
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      return res.end(pngBytes);
+    }
+    if (u.pathname.endsWith(`/_apis/wit/attachments/${svgGuid}`)) {
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
+      return res.end('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>');
+    }
+    if (u.pathname.endsWith(`/_apis/wit/attachments/${redirectGuid}`)) {
+      res.writeHead(302, { Location: 'https://evil.example/collect' });
+      return res.end();
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockAzApi.listen(0, '127.0.0.1', r));
+  const mockAzBase = `http://127.0.0.1:${mockAzApi.address().port}`;
+
+  const root = makeTempDir('dd-az-img-');
+  const homeDir = path.join(root, 'home');
+  const fakeBin = path.join(root, 'bin');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/bin/sh
+if [ "$1" = "devops" ] && [ "$2" = "configure" ]; then
+  echo "organization = https://dev.azure.com/img-org"
+  echo "project = ImgProj"
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "get-access-token" ]; then
+  echo '{"accessToken":"mock-az-img-token","expiresOn":"2099-01-01 00:00:00"}'
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "show" ]; then
+  echo '{"user":{"name":"dev@acme.example"}}'
+  exit 0
+fi
+if [ "$1" = "devops" ] && [ "$2" = "team" ] && [ "$3" = "list" ]; then
+  echo '[{"name":"ImgProj Team"}]'
+  exit 0
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list" ]; then
+  cat <<'JSON'
+[{"id":"sp-img-1","name":"Sprint 26","path":"ImgProj\\\\Sprint 26","attributes":{"timeFrame":"current"}}]
+JSON
+  exit 0
+fi
+if [ "$1" = "devops" ] && [ "$2" = "invoke" ]; then
+  echo '{"columns":[]}'
+  exit 0
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list-work-items" ]; then
+  echo '{"workItemRelations":[{"target":{"id":501}}]}'
+  exit 0
+fi
+exit 0
+`
+  );
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  const port = 3938;
+  let srv = null;
+  try {
+    srv = await startTempServer({
+      port,
+      homeDir,
+      seedState: { tasks: [], logs: [], sprint: null },
+      seedConfig: {
+        port,
+        defaultEngine: 'agy',
+        repos: [],
+        dingtalk: { clientId: '', clientSecret: '', processCodes: [] },
+        azure: { organization: 'https://dev.azure.com/img-org', project: 'ImgProj', team: 'ImgProj Team', prMode: 'sandbox' },
+      },
+      extraEnv: {
+        DEVDESK_AZURE_API_BASE: mockAzBase,
+      },
+    });
+
+    // 0. 校验测试环境变量门禁（非本地回环地址必须忽略）与编码斜杠路径穿越拦截
+    const prevTestBase = process.env.DEVDESK_AZURE_API_BASE;
+    process.env.DEVDESK_AZURE_API_BASE = 'http://evil.example:8080';
+    const azMod = await import(moduleUrl('server/azure.mjs'));
+    assert.equal(azMod.getSafeTestAzureApiBase(), '');
+    assert.equal(
+      azMod.normalizeAzureAttachmentUrl(
+        `https://dev.azure.com/img-org/ImgProj%2f..%2f..%2fevil-org/_apis/wit/attachments/${inlineGuid}`,
+        ['https://dev.azure.com/img-org']
+      ),
+      null
+    );
+    if (prevTestBase === undefined) delete process.env.DEVDESK_AZURE_API_BASE;
+    else process.env.DEVDESK_AZURE_API_BASE = prevTestBase;
+
+    // 1. 同步迭代：验证 Bug ReproSteps 图文块、跨组织邪恶 img 过滤、GUID 附件去重与 XSS 文本保留
+    const syncRes = await httpRequest({ port, reqPath: '/api/azure/sprint' });
+    assert.equal(syncRes.status, 200);
+    assert.equal(JSON.parse(syncRes.body).ok, true);
+    const st = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const bugTask = st.tasks.find((t) => t.id === 'AZ-501');
+    assert.ok(bugTask);
+    assert.match(bugTask.summary, /重现步骤/);
+    assert.match(bugTask.summary, /<img onerror=alert\(1\)>/);
+    assert.equal(bugTask.summary.includes('alert(9)'), false);
+
+    const imgBlocks = bugTask.contentBlocks.filter((b) => b.type === 'image');
+    assert.equal(imgBlocks.length, 1);
+    assert.equal(imgBlocks[0].guid, inlineGuid);
+    assert.equal(imgBlocks[0].name, '导出502报错');
+
+    // attachments 只保留未内嵌的 extraGuid，inlineGuid 与 .zip 均被过滤
+    assert.equal(bugTask.attachments.length, 1);
+    assert.equal(bugTask.attachments[0].guid, extraGuid);
+    assert.equal(bugTask.attachments[0].name, 'network-trace.png');
+
+    // 2. /api/azure/image 安全边界校验
+    // (a) 跨站请求被 403 拦截
+    const crossSite = await httpRequest({
+      port,
+      reqPath: `/api/azure/image?url=${encodeURIComponent(imgBlocks[0].url)}`,
+      headers: { 'Sec-Fetch-Site': 'cross-site' },
+    });
+    assert.equal(crossSite.status, 403);
+
+    // (b) 跨组织附件地址被 403 拦截（绝不携带本机 Bearer 令牌发往其他组织）
+    const crossTenant = await httpRequest({
+      port,
+      reqPath: `/api/azure/image?url=${encodeURIComponent(`https://dev.azure.com/evil-other-org/ImgProj/_apis/wit/attachments/${extraGuid}`)}`,
+    });
+    assert.equal(crossTenant.status, 403);
+
+    // (c) SVG 脚本伪装图片被魔数检测 415 拦截
+    const svgUrl = `${mockAzBase}/img-org/ImgProj/_apis/wit/attachments/${svgGuid}?api-version=7.1`;
+    const svgRes = await httpRequest({
+      port,
+      reqPath: `/api/azure/image?url=${encodeURIComponent(svgUrl)}`,
+    });
+    assert.equal(svgRes.status, 415);
+
+    // (d) 上游 302 重定向被 502 拒绝
+    const redirUrl = `${mockAzBase}/img-org/ImgProj/_apis/wit/attachments/${redirectGuid}?api-version=7.1`;
+    const redirRes = await httpRequest({
+      port,
+      reqPath: `/api/azure/image?url=${encodeURIComponent(redirUrl)}`,
+    });
+    assert.equal(redirRes.status, 502);
+
+    // (e) 合法同组织 octet-stream PNG 截图经魔数识别正常返回 200 image/png 及严格 CSP
+    const okImgRes = await new Promise((resolve, reject) => {
+      http.get(
+        `http://127.0.0.1:${port}/api/azure/image?url=${encodeURIComponent(imgBlocks[0].url)}`,
+        (res) => {
+          const bufs = [];
+          res.on('data', (c) => bufs.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(bufs) }));
+        }
+      ).on('error', reject);
+    });
+    assert.equal(okImgRes.status, 200);
+    assert.equal(okImgRes.headers['content-type'], 'image/png');
+    assert.equal(okImgRes.headers['x-content-type-options'], 'nosniff');
+    assert.match(String(okImgRes.headers['content-security-policy']), /default-src 'none'/);
+    assert.equal(Buffer.compare(okImgRes.buf, pngBytes), 0);
+  } finally {
+    if (srv) await srv.stop();
+    process.env.PATH = prevPath;
+    await new Promise((r) => mockAzApi.close(r));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

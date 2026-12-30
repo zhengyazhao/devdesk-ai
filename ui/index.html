@@ -87,6 +87,15 @@
   <!-- 顶部居中轻量 Toast -->
   <div class="toast-stack" id="toastStack"></div>
 
+  <!-- 卡片图片点击放大居中弹窗（点击图片外任意区域或按 Esc 仅关闭大图，保留底层抽屉） -->
+  <div class="img-lightbox-backdrop" id="imgLightboxBackdrop" hidden>
+    <div class="img-lightbox-viewer" role="dialog" aria-modal="true" aria-label="大图预览">
+      <button class="img-lightbox-close" id="imgLightboxClose" type="button" title="关闭大图（Esc）" aria-label="关闭大图">×</button>
+      <img class="img-lightbox-img" id="imgLightboxImg" alt="" />
+      <div class="img-lightbox-caption" id="imgLightboxCaption"></div>
+    </div>
+  </div>
+
   <script src="/app.js"></script>
 </body>
 </html>
