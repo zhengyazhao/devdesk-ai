@@ -980,70 +980,10 @@ body {
   max-width: 880px;
 }
 
-.page-inner.settings-page-inner {
-  max-width: 1360px;
-  width: 100%;
-}
-
 .page-title {
   font-size: 22px;
   font-weight: 700;
   margin: 0 0 6px;
-}
-
-.about-card-body {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-
-.about-version-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 220px;
-  flex: 1;
-}
-
-.about-version-line {
-  font-size: 13.5px;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-.about-version-sub {
-  font-size: 12.5px;
-  color: var(--text-subtle);
-  line-height: 1.5;
-}
-
-.about-card-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
-}
-
-.version-current {
-  font-size: 12.5px;
-  color: var(--text-subtle);
-  font-variant-numeric: tabular-nums;
-}
-
-.version-pill-new {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--primary-soft);
-  color: var(--primary);
-  font-weight: 600;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
 }
 
 .nav-dot.nav-dot-update {
@@ -1617,124 +1557,472 @@ body {
   padding: 28px 8px;
 }
 
-/* ============ 设置页全宽工作台布局、状态速览条 & 已归档列表 ============ */
-.settings-top-head {
-  display: flex;
+/* ============ macOS 原生 System Settings 风格设置页（方案 C） ============ */
+.mac-settings-page {
+  flex: 1;
+  overflow-y: auto;
+  background: #f5f6f8;
+  position: relative;
+  color: #191c25;
+}
+
+.mac-version-bar {
+  position: absolute;
+  right: 36px;
+  top: 26px;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px 18px;
-  flex-wrap: wrap;
-  margin-bottom: 14px;
+  gap: 11px;
+  font-size: 13px;
+  line-height: 20px;
+  color: #737986;
+  z-index: 5;
 }
 
-.settings-top-head .page-title {
-  margin: 0;
-  letter-spacing: -0.02em;
+.mac-version-bar span {
+  font-variant-numeric: tabular-nums;
 }
 
-.settings-status-strip {
-  display: flex;
+.mac-version-bar i {
+  font-style: normal;
+  color: #969ca6;
+}
+
+.mac-plain-btn {
+  border: 0;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: #525967;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 5px;
+  white-space: nowrap;
+  transition: color 0.14s ease;
 }
 
-.settings-stat-pill {
+.mac-plain-btn:hover:not(:disabled) {
+  color: var(--primary);
+}
+
+.mac-plain-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mac-plain-btn.is-action {
+  color: var(--primary);
+}
+
+.mac-plain-btn.is-danger {
+  color: #c14337;
+}
+
+.mac-plain-btn.is-danger:hover:not(:disabled) {
+  color: #a63026;
+}
+
+.mac-update-primary-btn {
+  border: 1px solid #3744d6;
+  background: var(--primary);
+  color: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 7px;
+  box-shadow: 0 1px 2px rgba(25, 35, 131, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 11px;
-  border-radius: 999px;
-  background: var(--card-bg);
-  border: 1px solid var(--border);
-  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease;
+}
+
+.mac-update-primary-btn:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+.mac-update-primary-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.mac-settings-content {
+  width: min(814px, 82%);
+  margin: 0 auto;
+  padding: 48px 0 56px;
+}
+
+.mac-settings-title {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  line-height: 1.32;
+  margin: 0 0 29px;
+  color: #191c25;
+  width: fit-content;
+  max-width: calc(100% - 220px);
+}
+
+.mac-section + .mac-section {
+  margin-top: 25px;
+}
+
+.mac-section:last-of-type {
+  margin-top: 26px;
+}
+
+.mac-section-head {
+  height: 22px;
+  margin: 0 3px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mac-section-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: #191c25;
+}
+
+.mac-group {
+  background: #fff;
+  border: 1px solid #e0e2e6;
+  box-shadow: 0 1px 2px rgba(21, 27, 40, 0.02);
+  border-radius: 11px;
+  padding: 0 16px;
+}
+
+.mac-row {
+  min-height: 54px;
+  padding: 8px 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.mac-row + .mac-row::before {
+  position: absolute;
+  top: 0;
+  left: 36px;
+  right: 0;
+  content: "";
+  background: #e9eaed;
+  height: 1px;
+}
+
+.mac-row.is-plain-divider + .mac-row.is-plain-divider::before {
+  left: 0;
+}
+
+.mac-row.mac-link-row {
+  cursor: pointer;
+}
+
+.mac-row.mac-link-row:hover .mac-arrow {
+  color: #4b5563;
+}
+
+.mac-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mac-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  flex-shrink: 0;
+}
+
+.mac-pair {
+  min-width: 0;
+}
+
+.mac-pair strong {
+  display: block;
+  line-height: 19px;
+  font-size: 14px;
   font-weight: 500;
-  color: var(--text-body);
-  font-variant-numeric: tabular-nums;
+  color: #191c25;
+}
+
+.mac-pair small {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+  margin-top: 2px;
+  color: #717581;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 520px;
+}
+
+.mac-sep {
+  margin: 0 6px;
+  color: #9da2af;
+}
+
+.mac-tile {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  color: #fff;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(rgba(255, 255, 255, 0.14), rgba(0, 0, 0, 0.05)), var(--tile, #888d98);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.04), 0 0.5px 1px rgba(0, 0, 0, 0.08);
+}
+
+.mac-tile.purple { --tile: #7756e9; }
+.mac-tile.orange { --tile: #ff9228; }
+.mac-tile.sky { --tile: #3995f7; }
+.mac-tile.gray { --tile: #888d98; }
+
+.mac-logo {
+  flex: 0 0 24px;
+  display: block;
+}
+
+.mac-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: #666c77;
   white-space: nowrap;
 }
 
-.settings-tabs {
-  display: flex;
+.mac-status::before {
+  content: "";
+  height: 7px;
+  width: 7px;
+  border-radius: 50%;
+  background: #21b17f;
+}
+
+.mac-status.off::before {
+  background: #adb3be;
+}
+
+.mac-btn {
+  border: 1px solid #dedfe3;
+  background: linear-gradient(#fff, #fbfbfc);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  border-radius: 6px;
+  height: 25px;
+  padding: 0 11px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #303543;
+  display: inline-flex;
   align-items: center;
-  gap: 22px;
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 22px;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
-.settings-workbench-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.32fr) minmax(360px, 0.88fr);
-  gap: 20px;
-  align-items: start;
+.mac-btn:hover:not(:disabled) {
+  background: #f6f7fb;
 }
 
-.settings-col-main,
-.settings-col-side {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  min-width: 0;
+.mac-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
-.settings-workbench-grid .panel-card {
-  margin-bottom: 0;
-  min-width: 0;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
-  transition: border-color 0.14s ease;
+.mac-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 0 0 6px;
+  height: 26px;
+  font-size: 13.5px;
+  font-weight: 400;
+  color: #303543;
+  cursor: pointer;
+  border-radius: 6px;
 }
 
-.settings-workbench-grid .panel-card:hover {
-  border-color: #dce1ea;
+.mac-select:focus-within {
+  outline: 2px solid #657aff;
+  outline-offset: 2px;
 }
 
-.settings-workbench-grid .panel-card-head {
-  flex-wrap: wrap;
-}
-
-.settings-workbench-grid .form-grid {
-  align-items: end;
-}
-
-.settings-workbench-grid .field,
-.settings-workbench-grid .field-inline,
-.settings-workbench-grid .repo-item > div {
-  min-width: 0;
-}
-
-.settings-workbench-grid .field input,
-.settings-workbench-grid .field select {
-  min-width: 0;
-  max-width: 100%;
+.mac-select-text {
+  max-width: 280px;
+  white-space: nowrap;
+  overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.field-span-full {
-  grid-column: 1 / -1;
+.mac-select-chevron {
+  border-radius: 5px;
+  background: #3b49df;
+  color: #fff;
+  width: 16px;
+  height: 17px;
+  padding: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.az-linked-meta {
+.mac-select select {
+  cursor: pointer;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0;
+}
+
+.mac-default-tag {
+  display: inline-block;
+  margin-left: 7px;
+  background: #f1f2f5;
+  color: #686e78;
+  vertical-align: 1px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 5px;
+}
+
+.mac-more-btn {
+  border: 0;
+  background: none;
+  color: #737a87;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.mac-more-btn:hover {
+  background: #f5f6f9;
+  color: #191c25;
+}
+
+.mac-arrow {
+  color: #9da2af;
+  display: inline-flex;
+  align-items: center;
+}
+
+.mac-back-row {
+  margin-bottom: 14px;
+}
+
+/* macOS Sheet 配置弹窗（层级低于 openModal 100 与 toastStack 120，确保手机号查 ID 弹窗正常置顶） */
+.mac-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(22, 34, 56, 0.2);
+  backdrop-filter: blur(2px);
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.mac-sheet-backdrop[hidden] {
+  display: none !important;
+}
+
+.mac-sheet-card {
+  width: min(480px, 94vw);
+  max-height: min(86vh, 720px);
+  overflow-y: auto;
+  background: #fff;
+  border-radius: 16px;
+  padding: 24px 26px;
+  box-shadow: 0 20px 70px rgba(16, 22, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.05);
+  color: #191c25;
+}
+
+.mac-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.mac-sheet-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: #191c25;
+}
+
+.mac-sheet-desc {
+  margin: 0 0 14px;
   font-size: 12.5px;
-  color: var(--text-subtle);
-  line-height: 1.45;
-  word-break: break-word;
-  overflow-wrap: anywhere;
+  line-height: 1.5;
+  color: #696e7d;
 }
 
-@media (max-width: 1080px) {
-  .page-scroll {
-    padding: 24px 28px 40px;
-  }
-
-  .settings-workbench-grid {
-    grid-template-columns: 1fr;
-  }
+.mac-sheet-foot {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid #eef0f4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-@media (max-width: 680px) {
-  .settings-workbench-grid .form-grid {
-    grid-template-columns: 1fr;
+.mac-sheet-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+@media (max-width: 1120px) {
+  .mac-settings-content {
+    width: min(814px, 90%);
+    padding-top: 60px;
+  }
+
+  .mac-version-bar {
+    right: 24px;
+    top: 18px;
+  }
+
+  .mac-pair small {
+    max-width: 280px;
   }
 }
 
