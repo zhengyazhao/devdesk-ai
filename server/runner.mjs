@@ -583,14 +583,19 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
       setTimeout(() => killProcessTree(child, 'SIGKILL'), 3000);
     }, 330_000);
 
+    const MAX_SUBPROCESS_CHARS = 4 * 1024 * 1024;
+    const appendCapped = (prev, addition) => {
+      const next = prev + addition;
+      return next.length > MAX_SUBPROCESS_CHARS ? next.slice(-MAX_SUBPROCESS_CHARS) : next;
+    };
     child.stdout.on('data', (buf) => {
       const s = buf.toString('utf8');
-      stdout += s;
+      stdout = appendCapped(stdout, s);
       onChunk(s);
     });
     child.stderr.on('data', (buf) => {
       const s = buf.toString('utf8');
-      stderr += s;
+      stderr = appendCapped(stderr, s);
       onChunk(s);
     });
     child.on('error', (err) => {
@@ -689,14 +694,19 @@ async function runTestCommand(worktreePath, testCommand, onLog, { onRegister, ti
       clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
     };
+    const MAX_TEST_OUT_CHARS = 4 * 1024 * 1024;
+    const appendTestOut = (s) => {
+      const next = out + s;
+      out = next.length > MAX_TEST_OUT_CHARS ? next.slice(-MAX_TEST_OUT_CHARS) : next;
+    };
     child.stdout.on('data', (b) => {
       const s = b.toString('utf8');
-      out += s;
+      appendTestOut(s);
       onLog(s);
     });
     child.stderr.on('data', (b) => {
       const s = b.toString('utf8');
-      out += s;
+      appendTestOut(s);
       onLog(s);
     });
     child.on('close', (code) => {
@@ -871,6 +881,17 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
     details: isAnalyze ? [] : (Array.isArray(task.plan) ? task.plan : []),
   });
 
+  // 冻结授权时刻的执行内容快照，防止排队期间工单/方案/测试命令/推送模式漂移（TOCTOU）
+  const authSnapshot = {
+    title: String(task.title || ''),
+    summary: String(task.summary || ''),
+    plan: Array.isArray(task.plan) ? [...task.plan] : [],
+    constraintNote: String(task.constraintNote || ''),
+    testCommand: String(repo.testCommand || '').trim(),
+    prPlatform: String(repo.prPlatform || ''),
+    prMode: String(cfg?.azure?.prMode || 'auto'),
+  };
+
   const launchJob = ({ fromQueue = false, latestCfg = null } = {}) => {
     const currentCfg = latestCfg || getConfig();
     let activeRepo = repo;
@@ -881,20 +902,32 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
         activeRepo = (currentCfg?.repos || []).find((r) => r.isDefault) || (currentCfg?.repos || [])[0] || null;
       }
       const latestFp = getRepoFingerprint(activeRepo);
+      const snapshotDrifted =
+        !isAnalyze &&
+        activeRepo &&
+        (String(activeRepo.testCommand || '').trim() !== authSnapshot.testCommand ||
+          String(activeRepo.prPlatform || '') !== authSnapshot.prPlatform ||
+          String(currentCfg?.azure?.prMode || 'auto') !== authSnapshot.prMode ||
+          String(task.title || '') !== authSnapshot.title ||
+          String(task.summary || '') !== authSnapshot.summary ||
+          String(task.constraintNote || '') !== authSnapshot.constraintNote ||
+          JSON.stringify(task.plan || []) !== JSON.stringify(authSnapshot.plan));
       const invalidReason = !activeRepo
         ? '排队期间目标仓库已被移除，已中止出队'
         : (!fs.existsSync(activeRepo.path)
           ? `排队期间目标仓库路径已失效：${activeRepo.path}`
           : (!isAnalyze && (!task.analysisReady || task.analyzedRepoFingerprint !== latestFp)
             ? '排队期间仓库配置或分析指纹已变更，请在当前仓库重新排查后再开发'
-            : ''));
+            : (snapshotDrifted
+              ? '排队期间工单内容、开发方案或推送策略已发生变更，请核对最新内容后重新确认开发'
+              : '')));
       if (invalidReason) {
         task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
         task.activeRunId = null;
         task.runStage = null;
         task.stopReason = invalidReason;
         task.updatedAt = new Date().toISOString();
-        addAuditLog(state, task, '系统', '出队拦截（仓库变更）', invalidReason, 'warn');
+        addAuditLog(state, task, '系统', '出队拦截（授权变更）', invalidReason, 'warn');
         persist();
         emit('state:changed', { reason: 'dequeued-invalid-repo', taskId: task.id });
         return false;
@@ -1055,13 +1088,26 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       const worktreePath = path.join(WORKTREES_DIR, `${slugifyId(task.id)}-${runId}`);
       job.worktreePath = worktreePath;
 
+      let baseRef = baseBranch;
+      const hasLocalBase = await runGit(gitRepoPath, ['rev-parse', '--verify', `refs/heads/${baseBranch}`])
+        .then(() => true)
+        .catch(() => false);
+      if (!hasLocalBase) {
+        const hasRemoteBase = await runGit(gitRepoPath, ['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`])
+          .then(() => true)
+          .catch(() => false);
+        if (hasRemoteBase) {
+          baseRef = `origin/${baseBranch}`;
+        }
+      }
+
       const exists = await branchExists(gitRepoPath, branch);
       setStage('创建隔离分支…');
-      appendLiveLog(task, exists ? `复用已有分支 ${branch} 创建隔离工作区...` : `基于 ${baseBranch} 创建隔离分支 ${branch}...`, emit);
+      appendLiveLog(task, exists ? `复用已有分支 ${branch} 创建隔离工作区...` : `基于 ${baseRef} 创建隔离分支 ${branch}...`, emit);
       if (exists) {
-        await runGit(gitRepoPath, ['worktree', 'add', worktreePath, branch]);
+        await runGit(gitRepoPath, ['worktree', 'add', worktreePath, branch], 30_000, (c) => (job.child = c));
       } else {
-        await runGit(gitRepoPath, ['worktree', 'add', '-b', branch, worktreePath, baseBranch]);
+        await runGit(gitRepoPath, ['worktree', 'add', '-b', branch, worktreePath, baseRef], 30_000, (c) => (job.child = c));
       }
       if (!isStillActive()) return;
 
@@ -1074,10 +1120,10 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
         `你正在一个独立的 git worktree 隔离分支（${branch}）内开发任务。`,
         `严格禁止：派发子代理（invoke_subagent / run_workflow / swarm）、合并主干、执行 git push/git commit/git reset、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
         files.length ? `仓库文件清单：\n${files.join('\n')}` : '',
-        `任务标题：${task.title}`,
-        `需求描述：${task.summary}`,
-        `计划步骤：\n${(task.plan || []).map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
-        task.constraintNote ? `负责人补充约束：${task.constraintNote}` : '',
+        `任务标题：${authSnapshot.title}`,
+        `需求描述：${authSnapshot.summary}`,
+        `计划步骤：\n${authSnapshot.plan.map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
+        authSnapshot.constraintNote ? `负责人补充约束：${authSnapshot.constraintNote}` : '',
         lastFeedback ? `本轮 PR 修改意见：${lastFeedback}` : '',
         `完成后请用简洁中文汇报改了哪些文件。`,
       ]
@@ -1119,7 +1165,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       setStage('运行自动测试…');
       const testRes = await runTestCommand(
         worktreePath,
-        jobRepo.testCommand,
+        authSnapshot.testCommand,
         (line) => {
           if (isStillActive()) appendLiveLog(task, line, emit);
         },
@@ -1145,20 +1191,24 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       await runGit(worktreePath, ['commit', '-m', commitMsg], 20_000, (c) => (job.child = c));
       job.hasLocalCommit = true;
 
-      const diffStat = await runGit(worktreePath, ['diff', '--shortstat', `${baseBranch}...HEAD`]);
-      const fullDiff = await runGit(worktreePath, ['diff', `${baseBranch}...HEAD`]);
+      const diffStat = await runGit(worktreePath, ['diff', '--shortstat', `${baseRef}...HEAD`]);
+      const fullDiff = await runGit(worktreePath, ['diff', `${baseRef}...HEAD`]);
       const filesChanged = Number((diffStat.match(/(\d+)\s+file/) || [])[1] || 1);
       const insertions = Number((diffStat.match(/(\d+)\s+insertion/) || [])[1] || 0);
       const deletions = Number((diffStat.match(/(\d+)\s+deletion/) || [])[1] || 0);
 
-      let originUrl = '';
+      let pushUrlsRaw = '';
       try {
-        originUrl = await runGit(worktreePath, ['remote', 'get-url', 'origin'], 10_000);
+        pushUrlsRaw = await runGit(worktreePath, ['remote', 'get-url', '--push', '--all', 'origin'], 10_000);
       } catch {
-        originUrl = '';
+        try {
+          pushUrlsRaw = await runGit(worktreePath, ['remote', 'get-url', 'origin'], 10_000);
+        } catch {
+          pushUrlsRaw = '';
+        }
       }
-      const isAzureOrigin = (() => {
-        const raw = String(originUrl || '').trim();
+      const isSingleAzureUrl = (rawUrl) => {
+        const raw = String(rawUrl || '').trim();
         if (!raw) return false;
         try {
           const host = new URL(raw).hostname.toLowerCase();
@@ -1166,8 +1216,13 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
         } catch {
           return /^(?:git@)?(?:ssh\.dev\.azure\.com|vs-ssh\.visualstudio\.com|[^/@:\s]+\.visualstudio\.com)(?::|\/)/i.test(raw);
         }
-      })();
-      const shouldPushAndPr = jobRepo.prPlatform === 'azure' && jobCfg.azure?.prMode !== 'sandbox' && isAzureOrigin;
+      };
+      const pushUrlList = String(pushUrlsRaw || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const isAzureOrigin = pushUrlList.length > 0 && pushUrlList.every(isSingleAzureUrl);
+      const shouldPushAndPr = authSnapshot.prPlatform === 'azure' && authSnapshot.prMode !== 'sandbox' && isAzureOrigin;
       if (!isStillActive()) return;
 
       let pr;

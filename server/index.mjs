@@ -17,6 +17,7 @@ import {
   sanitizeRepos,
   saveConfig,
   saveState,
+  validateReposPayload,
 } from './store.mjs';
 import { createSeedState } from './seed.mjs';
 import {
@@ -289,7 +290,9 @@ const dingtalkClient = new DingTalkStreamClient({
   onOaTaskAutoArchived: async (externalId, { reason, externalState, parsed }) => {
     const task = state.tasks.find((t) => t.externalId === externalId);
     if (!task || task.status === 'archived') return;
+    if (task.activeRunId || ['running', 'queued', 'pending_review'].includes(task.status)) return;
     await cleanupTaskWorktree(task);
+    if (task.activeRunId || ['running', 'queued', 'pending_review', 'archived'].includes(task.status)) return;
     if (parsed) {
       task.title = parsed.title || task.title;
       task.summary = parsed.summary;
@@ -399,23 +402,42 @@ function json(res, status, data) {
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 1024 * 1024) {
-        reject(new Error('请求体过大'));
-        req.destroy();
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk || ''), 'utf8');
+      totalBytes += buf.length;
+      if (totalBytes > 1024 * 1024) {
+        settled = true;
+        const err = new Error('请求体过大（上限 1MB）');
+        err.statusCode = 413;
+        reject(err);
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
-      if (!raw) return resolve({});
+      if (settled) return;
+      settled = true;
+      if (totalBytes === 0) return resolve({});
+      const raw = Buffer.concat(chunks, totalBytes).toString('utf8');
+      if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error('JSON 格式错误'));
+        const err = new Error('JSON 格式错误');
+        err.statusCode = 400;
+        reject(err);
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
 }
 
@@ -522,7 +544,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'POST' && pathname === '/api/system/update/download') {
       try {
-        const dl = await downloadLatestUpdateDmg();
+        const body = await readBody(req);
+        const expectedVersion = typeof body.expectedVersion === 'string' ? body.expectedVersion.trim() : '';
+        const dl = await downloadLatestUpdateDmg({ expectedVersion });
         return json(res, 200, dl);
       } catch (err) {
         return json(res, err.statusCode || 502, { ok: false, error: err.message || '下载更新包失败' });
@@ -605,6 +629,7 @@ const server = http.createServer(async (req, res) => {
     // 获取全量工作台状态
     if (method === 'GET' && pathname === '/api/state') {
       return json(res, 200, {
+        version: getCurrentAppVersion(),
         tasks: state.tasks,
         logs: state.logs,
         sprint: state.sprint || null,
@@ -794,12 +819,27 @@ const server = http.createServer(async (req, res) => {
         project: config.azure?.project || '',
       });
       if (result.ok) {
-        state.sprint = result.sprint;
+        const syncedOrg = String(result.sprint?.organization || result.organization || config.azure?.organization || '')
+          .trim()
+          .replace(/\/+$/, '');
+        const syncedProj = String(result.sprint?.project || result.project || config.azure?.project || '').trim();
+        const syncedSprintId = String(result.sprint?.id || '').trim();
+        state.sprint = {
+          ...result.sprint,
+          organization: syncedOrg,
+          project: syncedProj,
+        };
         // 首次同步真实 Azure 迭代卡片时，清掉内置假种子卡片
         if (result.items.length > 0) {
           state.tasks = state.tasks.filter(
             (t) => !(t.source === 'azure' && !t.webUrl && SEED_AZURE_IDS.has(t.id))
           );
+        }
+        const syncedIdSet = new Set(result.items.map((it) => it.id));
+        for (const t of state.tasks) {
+          if (t.source === 'azure' && !syncedIdSet.has(t.id)) {
+            t.inCurrentSprint = false;
+          }
         }
         let added = 0;
         let updated = 0;
@@ -810,6 +850,48 @@ const server = http.createServer(async (req, res) => {
         for (const item of result.items) {
           const existing = state.tasks.find((t) => t.id === item.id);
           if (existing) {
+            const prevOrg = String(existing.organization || '').trim().replace(/\/+$/, '').toLowerCase();
+            const prevProj = String(existing.project || '').trim().toLowerCase();
+            const isCrossTenantCollision =
+              (prevOrg && syncedOrg && prevOrg !== syncedOrg.toLowerCase()) ||
+              (prevProj && syncedProj && prevProj !== syncedProj.toLowerCase());
+
+            if (isCrossTenantCollision) {
+              // 若旧租户同号工单仍在运行或排队中，绝不覆写其租户归属与标题，仅将其移出当前迭代视图
+              if (existing.activeRunId || existing.status === 'running' || existing.status === 'queued') {
+                existing.inCurrentSprint = false;
+                continue;
+              }
+              // 跨组织/跨项目同号工单（如组织 A 与组织 B 都有 AZ-8）：彻底隔离清空旧租户的分析方案、PR 与风险标记
+              await cleanupTaskWorktree(existing);
+              existing.analysisReady = false;
+              existing.analysis = null;
+              existing.analyzedRepoId = null;
+              existing.analyzedRepoFingerprint = null;
+              existing.investigation = null;
+              existing.plan = [];
+              existing.planVersion = 0;
+              existing.pr = null;
+              existing.branch = null;
+              existing.constraintNote = '';
+              existing.correctionHistory = [];
+              existing.revisionHistory = [];
+              existing.authorizations = [];
+              existing.liveLogs = [];
+              existing.highRisk = false;
+              existing.riskReasons = [];
+              existing.stopReason = null;
+              existing.lastError = null;
+              existing.externalNotice = null;
+              existing.externalState = null;
+              existing.inInbox = false;
+              existing.repoId = defaultRepo?.id || '';
+              existing.summary = item.summary || '';
+              existing.status = item.isArchived ? 'archived' : 'not_started';
+              existing.archivedAt = item.isArchived ? now : null;
+              existing.archiveReason = item.isArchived ? `Azure 状态：${item.azureState}` : null;
+            }
+
             existing.title = item.title;
             existing.workItemType = item.workItemType;
             existing.shortType = item.shortType;
@@ -818,11 +900,14 @@ const server = http.createServer(async (req, res) => {
             existing.boardColumn = item.boardColumn;
             existing.assignee = item.assignee;
             existing.submitter = item.submitter;
+            existing.sprintId = syncedSprintId;
             existing.sprintName = item.sprintName;
+            existing.project = syncedProj || existing.project || '';
+            existing.inCurrentSprint = true;
             existing.parentId = item.parentId;
             existing.parentTitle = item.parentTitle;
             existing.webUrl = item.webUrl;
-            existing.organization = result.sprint?.organization || config.azure?.organization || existing.organization || '';
+            existing.organization = syncedOrg || existing.organization || '';
             if (!existing.analysisReady && !existing.pr && item.summary) {
               existing.summary = item.summary;
             }
@@ -846,7 +931,10 @@ const server = http.createServer(async (req, res) => {
           const risks = detectHighRisk(`${item.title}\n${item.summary}`);
           state.tasks.push({
             ...item,
-            organization: result.sprint?.organization || config.azure?.organization || '',
+            organization: syncedOrg,
+            project: syncedProj,
+            sprintId: syncedSprintId,
+            inCurrentSprint: true,
             source: 'azure',
             sourceLabel: item.shortType || 'Azure',
             type: 'develop',
@@ -909,6 +997,12 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
+      if (Array.isArray(body.repos)) {
+        const repoCheck = validateReposPayload(body.repos);
+        if (!repoCheck.ok) {
+          return json(res, 400, { ok: false, error: repoCheck.error });
+        }
+      }
       const prevMaxConcurrent = Number(config.maxConcurrentRuns || 2);
       if (body.defaultEngine === 'agy' || body.defaultEngine === 'codex') {
         config.defaultEngine = body.defaultEngine;
@@ -924,9 +1018,13 @@ const server = http.createServer(async (req, res) => {
         config.repos = sanitizeRepos(body.repos);
       }
       if (body.dingtalk) {
-        config.dingtalk.clientId = String(body.dingtalk.clientId ?? config.dingtalk.clientId).trim();
+        const prevClientId = config.dingtalk.clientId;
+        const nextClientId = String(body.dingtalk.clientId ?? prevClientId).trim();
+        config.dingtalk.clientId = nextClientId;
         if (body.dingtalk.clientSecret && body.dingtalk.clientSecret.trim() !== '') {
           config.dingtalk.clientSecret = body.dingtalk.clientSecret.trim();
+        } else if (nextClientId !== prevClientId) {
+          config.dingtalk.clientSecret = '';
         }
         if (body.dingtalk.syncMode === 'polling' || body.dingtalk.syncMode === 'stream') {
           config.dingtalk.syncMode = body.dingtalk.syncMode;
@@ -1010,12 +1108,17 @@ const server = http.createServer(async (req, res) => {
         task.boardColumn = resAz.boardColumn;
         task.updatedAt = now;
         if (resAz.isArchived) {
+          if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
+            await stopTaskRun(task.id, () => state, persist, emit, () => config);
+          }
           task.status = 'archived';
+          task.activeRunId = null;
+          task.runStage = null;
           task.inInbox = false;
           task.archivedAt = now;
           task.archiveReason = `Azure 状态：${resAz.azureState}`;
         } else if (task.status === 'archived') {
-          task.status = task.analysisReady ? 'plan_ready' : 'not_started';
+          task.status = task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'not_started');
           task.archivedAt = null;
           task.archiveReason = null;
         }
@@ -1059,6 +1162,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
 
       if (action === 'plan') {
+        if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
+          return json(res, 409, { ok: false, error: '任务正在执行或排队中，请先中止或取消排队后再修改方案' });
+        }
         if (!Array.isArray(body.plan)) {
           return json(res, 400, { ok: false, error: 'plan 必须为数组' });
         }
@@ -1069,6 +1175,13 @@ const server = http.createServer(async (req, res) => {
             error: `建议方案最多支持 ${MAX_PLAN_STEPS} 个步骤，请合并部分步骤后再保存`,
           });
         }
+        const planRisks = detectHighRisk(cleaned.join('\n'));
+        if (planRisks.length > 0) {
+          return json(res, 403, {
+            ok: false,
+            error: `方案步骤命中高风险敏感词（${planRisks.join('、')}），禁止保存执行`,
+          });
+        }
         task.plan = cleaned;
         task.updatedAt = new Date().toISOString();
         persist();
@@ -1077,9 +1190,12 @@ const server = http.createServer(async (req, res) => {
 
       if (action === 'inbox') {
         const add = body.inInbox !== false;
+        if (!add && (task.activeRunId || task.status === 'running' || task.status === 'queued')) {
+          return json(res, 409, { ok: false, error: '任务正在执行或排队中，请先中止后再移出待办' });
+        }
         task.inInbox = add;
         if (add && task.status === 'not_started') {
-          task.status = 'pending_analysis';
+          task.status = task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'pending_analysis');
         }
         task.updatedAt = new Date().toISOString();
         state.logs.unshift({
@@ -1132,12 +1248,15 @@ const server = http.createServer(async (req, res) => {
           return json(res, 400, { ok: false, error: '思考强度参数不合法' });
         }
         const rawMode = body.mode;
+        if (!['analyze', 'investigate', 'develop'].includes(rawMode)) {
+          return json(res, 400, { ok: false, error: '授权模式参数无效（仅支持 analyze / develop）' });
+        }
         const mode = (rawMode === 'analyze' || rawMode === 'investigate') ? 'analyze' : 'develop';
         const requestedRepoId = typeof body.repoId === 'string' ? body.repoId.trim() : '';
         if (requestedRepoId && !config.repos.some((r) => r.id === requestedRepoId)) {
           return json(res, 400, { ok: false, error: '目标仓库不存在' });
         }
-        // 在产生任何 task 字段变更前校验 plan 步数上限，避免 400 请求留下半截副作用
+        // 在产生任何 task 字段变更前校验 plan 步数上限与补充高风险词，避免失败请求留下半截副作用
         let cleanedPlan = null;
         if (Array.isArray(body.plan)) {
           cleanedPlan = body.plan.map((s) => String(s || '').trim()).filter(Boolean);
@@ -1147,6 +1266,17 @@ const server = http.createServer(async (req, res) => {
               error: `建议方案最多支持 ${MAX_PLAN_STEPS} 个步骤，请合并部分步骤后再执行`,
             });
           }
+        }
+        const extraRiskText = [
+          typeof body.constraintNote === 'string' ? body.constraintNote : (task.constraintNote || ''),
+          ...(cleanedPlan || task.plan || []),
+        ].join('\n');
+        const dynamicRisks = detectHighRisk(extraRiskText);
+        if (dynamicRisks.length > 0) {
+          return json(res, 403, {
+            ok: false,
+            error: `执行内容命中高风险敏感词（${dynamicRisks.join('、')}）已硬拦截，禁止一键自动执行`,
+          });
         }
         // 强约束：develop 必须在产生任何 task 字段变更前完成授权指纹核验，防止 403 失败请求半截污染内存态
         if (mode === 'develop') {
@@ -1204,6 +1334,13 @@ const server = http.createServer(async (req, res) => {
         }
         const feedback = String(body.feedback || '').trim();
         if (!feedback) return json(res, 400, { ok: false, error: '请填写纠正意见' });
+        const feedbackRisks = detectHighRisk(feedback);
+        if (feedbackRisks.length > 0) {
+          return json(res, 403, {
+            ok: false,
+            error: `纠正意见命中高风险敏感词（${feedbackRisks.join('、')}），禁止 AI 自动执行`,
+          });
+        }
         const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
         if (requestedModel && !isValidModelId(requestedModel)) {
           return json(res, 400, { ok: false, error: '模型 ID 不合法' });
@@ -1241,11 +1378,10 @@ const server = http.createServer(async (req, res) => {
           createdAt: new Date().toISOString(),
         });
 
-        // PR 待验收阶段提纠正：记入修订意见，切回方案待确认开发
+        // PR 待验收阶段提纠正：记入修订意见，切回方案待确认开发（保留原补充约束 constraintNote）
         if (task.status === 'pending_review' && task.pr) {
           task.revisionHistory = task.revisionHistory || [];
           task.revisionHistory.push({ version: task.planVersion || 1, feedback, createdAt: new Date().toISOString() });
-          task.constraintNote = feedback;
           task.plan = [
             task.branch ? `切回已有开发分支 ${task.branch}` : '在隔离工作区准备开发分支',
             `按纠正意见调整：${feedback.slice(0, 80)}`,
@@ -1308,7 +1444,14 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'unarchive') {
-        task.status = task.source === 'azure' ? 'not_started' : (task.analysisReady ? 'plan_ready' : 'pending_analysis');
+        if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
+          return json(res, 409, { ok: false, error: '任务仍在执行或排队中，无法还原' });
+        }
+        task.activeRunId = null;
+        task.runStage = null;
+        task.status = task.source === 'azure' && !task.inInbox
+          ? 'not_started'
+          : (task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'pending_analysis'));
         task.archivedAt = null;
         task.archiveReason = null;
         task.externalNotice = null;
@@ -1328,6 +1471,9 @@ const server = http.createServer(async (req, res) => {
         if (task.highRisk) {
           return json(res, 403, { ok: false, error: '高风险工单禁止转入自动执行队列' });
         }
+        if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
+          return json(res, 409, { ok: false, error: '该任务已在执行或排队中' });
+        }
         task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
         task.updatedAt = new Date().toISOString();
         persist();
@@ -1342,7 +1488,9 @@ const server = http.createServer(async (req, res) => {
 
     serveStatic(req, res, pathname);
   } catch (err) {
-    json(res, 500, { ok: false, error: err.message || '服务器内部错误' });
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      json(res, err.statusCode || 500, { ok: false, error: err.message || '服务器内部错误' });
+    }
   }
 });
 
