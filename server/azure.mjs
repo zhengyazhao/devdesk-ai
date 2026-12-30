@@ -534,7 +534,7 @@ export async function getAzureStatus({ fallbackOrg = '', fallbackProject = '' } 
   } else if (tokenExpired && !error) {
     error = authError;
   } else if (loggedIn && accessToken && !organization && organizations.length === 0 && !error) {
-    error = '当前登录账号下未发现 Azure DevOps 组织；若浏览器自动登录了个人微软账号，请点「重新登录」切换公司工作账号';
+    error = '当前登录账号下未发现 Azure DevOps 组织；若浏览器自动登录了个人微软账号，请先点「退出」，再用公司工作账号登录';
   }
 
   return {

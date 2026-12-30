@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { detectHighRisk } from './store.mjs';
 import { notifyMacOS } from './runner.mjs';
 
@@ -185,6 +187,7 @@ export class DingTalkStreamClient {
     emit,
     apiBase = 'https://api.dingtalk.com',
     oapiBase = 'https://oapi.dingtalk.com',
+    loginBase = 'https://login.dingtalk.com',
   }) {
     this.getConfig = getConfig;
     this.saveConfig = saveConfig;
@@ -198,6 +201,7 @@ export class DingTalkStreamClient {
     this.emit = emit || (() => {});
     this.apiBase = apiBase.replace(/\/$/, '');
     this.oapiBase = oapiBase.replace(/\/$/, '');
+    this.loginBase = loginBase.replace(/\/$/, '');
 
     this.ws = null;
     this.pollTimer = null;
@@ -207,22 +211,58 @@ export class DingTalkStreamClient {
     this.status = '未连接';
     this.lastError = '';
     this.syncing = false;
+    this.oauthPending = null;
+    this.authEpoch = 0;
 
     this.tokenCache = { token: '', expiresAt: 0, key: '' };
     this.userNameCache = new Map();
   }
 
+  // 作废任何在途扫码或握手校验请求，并按需断开现有轮询/长连接
+  invalidateAuthSession({ disconnect = true } = {}) {
+    this.authEpoch += 1;
+    this.oauthPending = null;
+    const hasActiveConn = Boolean(
+      this.pollTimer ||
+      this.reconnectTimer ||
+      this.ws ||
+      ['只读轮询中', '已连接', '连接中', '重连中'].includes(this.status)
+    );
+    if (disconnect && hasActiveConn) {
+      this.disconnect();
+    } else {
+      this.emit('dingtalk:status', this.getStatus());
+    }
+  }
+
   getStatus() {
     const cfg = this.getConfig();
-    const mode = cfg.dingtalk?.syncMode === 'stream' ? 'stream' : 'polling';
+    const dt = cfg.dingtalk || {};
+    const mode = dt.syncMode === 'stream' ? 'stream' : 'polling';
+    const hasTeamCredentials = Boolean(
+      dt.clientId &&
+      dt.clientSecret &&
+      Array.isArray(dt.processCodes) &&
+      dt.processCodes.some((s) => String(s || '').trim())
+    );
+    const connected = this.status === '已连接' || this.status === '只读轮询中';
+    const loggedIn = Boolean(hasTeamCredentials && dt.approverUserId && dt.verifiedAt);
+    const oauthInProgress = Boolean(this.oauthPending && Date.now() < this.oauthPending.expiresAt);
     return {
       status: this.status,
       mode,
-      connected: this.status === '已连接' || this.status === '只读轮询中',
+      connected,
+      loggedIn,
+      hasTeamCredentials,
+      approverUserId: dt.approverUserId || '',
+      approverUserName: dt.approverUserName || '',
+      verifiedAt: dt.verifiedAt || null,
+      verifyError: dt.verifyError || '',
+      oauthInProgress,
       pollingActive: Boolean(this.pollTimer),
       syncing: this.syncing,
       lastError: this.lastError,
-      lastSyncAt: cfg.dingtalk?.lastSyncAt || null,
+      lastSyncAt: dt.lastSyncAt || null,
     };
   }
 
@@ -298,6 +338,425 @@ export class DingTalkStreamClient {
     return { userId: String(data.result.userid) };
   }
 
+  // 探测指定 UserID 是否存在并尽量取回员工姓名（仅在明确缺少通讯录详情权限 60011 时做最小权限放行，其余网关/协议/业务故障一律阻断）
+  async probeUserProfile(userId) {
+    const id = String(userId || '').trim();
+    if (!id) throw new Error('请先填写你的钉钉 UserID');
+    const token = await this.getAccessToken();
+    const res = await fetch(
+      `${this.oapiBase}/topapi/v2/user/get?access_token=${encodeURIComponent(token)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userid: id, language: 'zh_CN' }),
+      }
+    );
+    const text = await res.text();
+    if (!res.ok) {
+      const err = new Error(`校验个人钉钉账号失败（HTTP ${res.status}）：${text.slice(0, 140)}`);
+      err.statusCode = 400;
+      throw err;
+    }
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      const err = new Error('钉钉人员详情接口返回非合法 JSON，请稍后重试');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (data?.errcode === 0 && data.result) {
+      const name = String(data.result.name || '').trim();
+      if (name) this.userNameCache.set(id, name);
+      return { userId: id, name };
+    }
+    const errmsg = String(data?.errmsg || '');
+    if (data?.errcode === 60121 || /user not found|找不到该用户/i.test(errmsg)) {
+      const err = new Error(`企业通讯录中不存在该 UserID（${id}），请核对是否填错`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (data?.errcode === 60011 || /subcode=60011/i.test(errmsg)) {
+      return { userId: id, name: '' };
+    }
+    const err = new Error(`个人钉钉账号校验失败（errcode=${String(data?.errcode ?? 'unknown')}）：${errmsg || '钉钉服务返回异常'}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // 三步真实握手自检：① 企业应用凭证 → ② 个人账号绑定（支持手机号或 UserID）→ ③ 逐项探测全部指定工单模板只读权限；通过后原子落盘并开启同步
+  async verifyAndActivate({
+    identityInput = '',
+    candidateUserId = '',
+    candidateUserName = '',
+    expectedEpoch = null,
+  } = {}) {
+    let myEpoch;
+    if (expectedEpoch !== null) {
+      if (this.authEpoch !== expectedEpoch) {
+        const err = new Error('登录会话已变更或已退出，本次旧验证结果已忽略');
+        err.statusCode = 409;
+        throw err;
+      }
+      myEpoch = expectedEpoch;
+    } else {
+      this.authEpoch += 1;
+      this.oauthPending = null;
+      myEpoch = this.authEpoch;
+    }
+
+    const ensureCurrentEpoch = () => {
+      if (this.authEpoch !== myEpoch) {
+        const err = new Error('登录会话已变更或已退出，本次旧验证结果已忽略');
+        err.statusCode = 409;
+        throw err;
+      }
+    };
+
+    const cfg = this.getConfig();
+    const dt = cfg.dingtalk || {};
+    const snapSyncMode = dt.syncMode === 'stream' ? 'stream' : 'polling';
+    const snapCodes = (Array.isArray(dt.processCodes) ? dt.processCodes : []).map((s) => String(s).trim()).filter(Boolean);
+
+    const recordFail = (message, statusCode = 400) => {
+      if (this.authEpoch === myEpoch) {
+        if (this.pollTimer || this.reconnectTimer || this.ws || ['只读轮询中', '已连接', '连接中', '重连中'].includes(this.status)) {
+          this.disconnect();
+        }
+        const latestCfg = this.getConfig();
+        if (latestCfg.dingtalk) {
+          latestCfg.dingtalk.verifiedAt = null;
+          latestCfg.dingtalk.verifyError = message;
+          latestCfg.dingtalk.autoConnect = false;
+          this.saveConfig(latestCfg);
+        }
+        this.emit('dingtalk:status', this.getStatus());
+      }
+      const err = new Error(message);
+      err.statusCode = statusCode;
+      throw err;
+    };
+
+    if (!dt.clientId || !dt.clientSecret) {
+      recordFail('尚未配置企业应用凭证，请先粘贴团队接入码（或由管理员填写 ClientId / ClientSecret）', 400);
+    }
+    if (snapCodes.length === 0) {
+      recordFail('尚未配置售后工单模板 ProcessCode，请联系管理员确认团队接入码或手动填入 PROC-XXXX', 400);
+    }
+
+    // 第一步：强制刷新校验企业应用 ClientId + ClientSecret 是否真实有效
+    try {
+      await this.getAccessToken(true);
+    } catch (err) {
+      ensureCurrentEpoch();
+      recordFail(`企业应用凭证验证失败：${err.message || '请核对 ClientId 与 ClientSecret'}`, 400);
+    }
+    ensureCurrentEpoch();
+
+    // 第二步：在独立候选变量上解析并验证个人账号，避免在握手完成前提前污染持久配置
+    let resolvedUid = String(candidateUserId || '').trim();
+    let resolvedName = resolvedUid
+      ? (String(candidateUserName || '').trim() || (dt.approverUserId === resolvedUid ? String(dt.approverUserName || '').trim() : ''))
+      : '';
+
+    if (!resolvedUid) {
+      const rawIdentity = String(identityInput || '').trim();
+      if (rawIdentity) {
+        if (/^1[3-9]\d{9}$/.test(rawIdentity)) {
+          try {
+            const looked = await this.lookupUserIdByMobile(rawIdentity);
+            ensureCurrentEpoch();
+            resolvedUid = looked.userId;
+          } catch (err) {
+            if (err.statusCode === 409) throw err;
+            ensureCurrentEpoch();
+            recordFail(err.message || '手机号查询钉钉 UserID 失败', err.statusCode || 400);
+          }
+        } else {
+          resolvedUid = rawIdentity;
+        }
+        resolvedName = dt.approverUserId === resolvedUid ? String(dt.approverUserName || '').trim() : '';
+      } else {
+        resolvedUid = String(dt.approverUserId || '').trim();
+        resolvedName = String(dt.approverUserName || '').trim();
+      }
+    }
+
+    if (!resolvedUid) {
+      recordFail('请先点击「钉钉扫码登录」或输入你的手机号 / 钉钉 UserID', 400);
+    }
+
+    try {
+      const profile = await this.probeUserProfile(resolvedUid);
+      ensureCurrentEpoch();
+      if (profile.name) {
+        resolvedName = profile.name;
+      }
+    } catch (err) {
+      if (err.statusCode === 409) throw err;
+      ensureCurrentEpoch();
+      recordFail(err.message || '个人钉钉账号校验失败', err.statusCode || 400);
+    }
+
+    // 第三步：逐项实测全部已配置售后工单模板 ProcessCode 的只读查询权限，杜绝部分模板无权静默放行
+    for (const code of snapCodes) {
+      try {
+        await this.queryInstanceIds(code, 1);
+      } catch (err) {
+        ensureCurrentEpoch();
+        const rawMsg = String(err.message || '');
+        if (/AccessDenied|60011|permission|权限/i.test(rawMsg)) {
+          recordFail(`钉钉应用缺少审批实例只读权限（Workflow.Instance.Read，模板 ${code}），请管理员在钉钉后台开通后重试`, 403);
+        }
+        recordFail(`工单模板（${code}）读取校验失败：${rawMsg}`, 400);
+      }
+      ensureCurrentEpoch();
+    }
+
+    // 第四步：仅在握手与连接注册全部成功且会话版本未变时才原子落盘已登录状态与 autoConnect
+    if (snapSyncMode === 'stream') {
+      const connRes = await this.connect();
+      if (this.authEpoch !== myEpoch) {
+        this.disconnect();
+        ensureCurrentEpoch();
+      }
+      if (!connRes?.ok) {
+        recordFail(connRes?.error || '启动钉钉同步失败', 400);
+      }
+      const latestCfg = this.getConfig();
+      latestCfg.dingtalk.approverUserId = resolvedUid;
+      latestCfg.dingtalk.approverUserName = resolvedName;
+      latestCfg.dingtalk.verifiedAt = new Date().toISOString();
+      latestCfg.dingtalk.verifyError = '';
+      latestCfg.dingtalk.autoConnect = true;
+      this.saveConfig(latestCfg);
+    } else {
+      ensureCurrentEpoch();
+      const latestCfg = this.getConfig();
+      latestCfg.dingtalk.approverUserId = resolvedUid;
+      latestCfg.dingtalk.approverUserName = resolvedName;
+      latestCfg.dingtalk.verifiedAt = new Date().toISOString();
+      latestCfg.dingtalk.verifyError = '';
+      latestCfg.dingtalk.autoConnect = true;
+      this.saveConfig(latestCfg);
+      const connRes = await this.connect();
+      if (!connRes?.ok) {
+        recordFail(connRes?.error || '启动钉钉同步失败', 400);
+      }
+    }
+
+    if (resolvedName) {
+      this.userNameCache.set(resolvedUid, resolvedName);
+    }
+    this.emit('dingtalk:status', this.getStatus());
+    return {
+      ok: true,
+      userId: resolvedUid,
+      userName: resolvedName || '',
+      status: this.getStatus(),
+    };
+  }
+
+  // 启动钉钉官方 OAuth2 浏览器扫码登录（单次 state 防重放，回调至本机 127.0.0.1）
+  startOAuthLogin({ redirectUri, openBrowser = true } = {}) {
+    const cfg = this.getConfig();
+    const dt = cfg.dingtalk || {};
+    if (!dt.clientId || !dt.clientSecret) {
+      const err = new Error('请先粘贴团队接入码（或由管理员配置应用凭证）后再扫码登录');
+      err.statusCode = 400;
+      throw err;
+    }
+    const cleanRedirect = String(redirectUri || '').trim();
+    if (!cleanRedirect) {
+      const err = new Error('缺少本地扫码回调地址');
+      err.statusCode = 400;
+      throw err;
+    }
+    this.authEpoch += 1;
+    const state = crypto.randomBytes(18).toString('hex');
+    this.oauthPending = {
+      state,
+      redirectUri: cleanRedirect,
+      expiresAt: Date.now() + 5 * 60_000,
+      epoch: this.authEpoch,
+    };
+    const params = new URLSearchParams({
+      redirect_uri: cleanRedirect,
+      response_type: 'code',
+      client_id: dt.clientId,
+      scope: 'openid',
+      state,
+      prompt: 'consent',
+    });
+    const authUrl = `${this.loginBase}/oauth2/auth?${params.toString()}`;
+    if (openBrowser) {
+      execFile('open', [authUrl], () => {});
+    }
+    this.emit('dingtalk:status', this.getStatus());
+    return {
+      ok: true,
+      authUrl,
+      redirectUri: cleanRedirect,
+    };
+  }
+
+  // 处理钉钉浏览器扫码回调：先比对再原子消费匹配 state（防旧二维码/伪造请求误杀最新有效会话），再结合 epoch 版本门卫防退出后写回
+  async completeOAuthCallback({ code = '', state = '' } = {}) {
+    const cleanState = String(state || '').trim();
+    const cleanCode = String(code || '').trim();
+    const pending = this.oauthPending;
+
+    if (!pending || Date.now() >= pending.expiresAt) {
+      this.oauthPending = null;
+      this.emit('dingtalk:status', this.getStatus());
+      const err = new Error('扫码登录会话已过期或无效，请返回 DevDesk AI 重新点击「钉钉扫码登录」');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!cleanState) {
+      const err = new Error('扫码登录缺少 state 参数，请返回 DevDesk AI 重新点击「钉钉扫码登录」');
+      err.statusCode = 400;
+      throw err;
+    }
+    const expectedBuf = Buffer.from(pending.state, 'utf8');
+    const actualBuf = Buffer.from(cleanState, 'utf8');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      const err = new Error('扫码登录 state 校验失败，已拒绝本次回调');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    // state 匹配成功后在首个异步点前同步置空，确保同 state 并发/重放最多兑换一次
+    this.oauthPending = null;
+    const myEpoch = pending.epoch;
+    if (!cleanCode) {
+      this.emit('dingtalk:status', this.getStatus());
+      const err = new Error('未收到钉钉授权码（authCode），可能已取消扫码授权');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const ensureCallbackEpoch = () => {
+      if (this.authEpoch !== myEpoch) {
+        const err = new Error('登录状态已变更或已退出，本次旧扫码回调已忽略');
+        err.statusCode = 409;
+        throw err;
+      }
+    };
+
+    try {
+      ensureCallbackEpoch();
+      const cfg = this.getConfig();
+      const dt = cfg.dingtalk || {};
+      const snapClientId = dt.clientId;
+      const snapSecret = dt.clientSecret;
+
+      const tokenRes = await fetch(`${this.apiBase}/v1.0/oauth2/userAccessToken`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: snapClientId,
+          clientSecret: snapSecret,
+          code: cleanCode,
+          grantType: 'authorization_code',
+        }),
+      });
+      const tokenText = await tokenRes.text();
+      ensureCallbackEpoch();
+      if (!tokenRes.ok) {
+        const err = new Error(`换取钉钉用户登录令牌失败（${tokenRes.status}）：${tokenText.slice(0, 140)}`);
+        err.statusCode = 400;
+        throw err;
+      }
+      const tokenData = JSON.parse(tokenText || '{}');
+      const userAccessToken = String(tokenData.accessToken || '').trim();
+      if (!userAccessToken) {
+        const err = new Error('钉钉未返回有效的 userAccessToken');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const meRes = await fetch(`${this.apiBase}/v1.0/contact/users/me`, {
+        headers: {
+          'Content-Type': 'application/json',
+          'x-acs-dingtalk-access-token': userAccessToken,
+        },
+      });
+      const meText = await meRes.text();
+      ensureCallbackEpoch();
+      if (!meRes.ok) {
+        const err = new Error(`读取扫码用户基本信息失败（${meRes.status}）：${meText.slice(0, 140)}`);
+        err.statusCode = 400;
+        throw err;
+      }
+      const meData = JSON.parse(meText || '{}');
+      const unionId = String(meData.unionId || '').trim();
+      const nick = String(meData.nick || '').trim();
+      if (!unionId) {
+        const err = new Error('扫码返回缺少 unionId，请确认所扫账号属于当前企业');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const appToken = await this.getAccessToken();
+      ensureCallbackEpoch();
+      const uidRes = await fetch(
+        `${this.oapiBase}/topapi/user/getbyunionid?access_token=${encodeURIComponent(appToken)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ unionid: unionId }),
+        }
+      );
+      const uidData = await uidRes.json().catch(() => ({}));
+      ensureCallbackEpoch();
+      const userid = String(uidData?.result?.userid || '').trim();
+      if (uidData?.errcode !== 0 || !userid) {
+        const errmsg = String(uidData?.errmsg || '');
+        if (uidData?.errcode === 60011 || /subcode=60011/i.test(errmsg)) {
+          const err = new Error('钉钉应用尚未开通「根据 unionid 获取 userid」权限，请管理员在钉钉后台开通，或返回使用 UserID 直接验证登录');
+          err.statusCode = 403;
+          throw err;
+        }
+        if (uidData?.errcode === 60121) {
+          const err = new Error('你扫码的钉钉账号不属于当前企业组织，请切换公司钉钉账号后重试');
+          err.statusCode = 403;
+          throw err;
+        }
+        const err = new Error(errmsg || `未能通过扫码换取企业员工 UserID（errcode=${uidData?.errcode}）`);
+        err.statusCode = 400;
+        throw err;
+      }
+
+      return await this.verifyAndActivate({
+        candidateUserId: userid,
+        candidateUserName: nick,
+        expectedEpoch: myEpoch,
+      });
+    } finally {
+      this.emit('dingtalk:status', this.getStatus());
+    }
+  }
+
+  // 退出个人钉钉登录（停止轮询并解绑个人 UserID/姓名，同时递增会话版本作废一切在途回调，保留团队应用凭证方便下次一键重登）
+  logoutPersonal() {
+    this.invalidateAuthSession({ disconnect: true });
+    const cfg = this.getConfig();
+    if (cfg.dingtalk) {
+      cfg.dingtalk.approverUserId = '';
+      cfg.dingtalk.approverUserName = '';
+      cfg.dingtalk.verifiedAt = null;
+      cfg.dingtalk.verifyError = '';
+      cfg.dingtalk.autoConnect = false;
+      cfg.dingtalk.lastStatus = '未登录';
+      this.saveConfig(cfg);
+    }
+    this.status = '未连接';
+    this.lastError = '';
+    this.emit('dingtalk:status', this.getStatus());
+    return { ok: true, status: this.getStatus() };
+  }
+
   async getUserName(userId) {
     const id = String(userId || '').trim();
     if (!id) return '钉钉成员';
@@ -347,8 +806,17 @@ export class DingTalkStreamClient {
       if (!res.ok) {
         throw new Error(`查询模板 ${processCode} 实例失败（${res.status}）：${text.slice(0, 160)}`);
       }
-      const data = JSON.parse(text || '{}');
-      const ids = data.result?.list || [];
+      let data;
+      try {
+        data = JSON.parse(text || '{}');
+      } catch {
+        throw new Error(`查询模板 ${processCode} 实例返回非合法 JSON：${text.slice(0, 160)}`);
+      }
+      if (!data || typeof data !== 'object' || !Array.isArray(data.result?.list)) {
+        const errHint = data?.code || data?.message ? `${data.code || ''} ${data.message || ''}`.trim() : text.slice(0, 160);
+        throw new Error(`查询模板 ${processCode} 实例返回异常响应：${errHint || '缺少 result.list'}`);
+      }
+      const ids = data.result.list;
       for (const id of ids) {
         if (id) allIds.add(String(id));
       }

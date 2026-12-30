@@ -386,7 +386,50 @@ const dingtalkClient = new DingTalkStreamClient({
     notifyMacOS('DevDesk AI · 工单已撤销', task.title);
   },
   emit,
+  ...(process.env.DEVDESK_DINGTALK_API_BASE ? { apiBase: process.env.DEVDESK_DINGTALK_API_BASE } : {}),
+  ...(process.env.DEVDESK_DINGTALK_OAPI_BASE ? { oapiBase: process.env.DEVDESK_DINGTALK_OAPI_BASE } : {}),
+  ...(process.env.DEVDESK_DINGTALK_LOGIN_BASE ? { loginBase: process.env.DEVDESK_DINGTALK_LOGIN_BASE } : {}),
 });
+
+function escCallbackHtml(s) {
+  return String(s ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function sendOAuthHtml(res, statusCode, { ok, title, detail }) {
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DevDesk AI · 钉钉登录</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #f5f6f8; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; color: #191c25; }
+    .card { width: min(420px, 90vw); background: #fff; border: 1px solid #e2e5ec; border-radius: 16px; padding: 28px 26px; box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08); text-align: center; }
+    .badge { width: 44px; height: 44px; border-radius: 50%; margin: 0 auto 14px; display: flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 700; background: ${ok ? '#ecfdf5' : '#fef2f2'}; color: ${ok ? '#059669' : '#dc2626'}; }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+    p { margin: 0; font-size: 13.5px; line-height: 1.55; color: #5b6270; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${ok ? '✓' : '!'}</div>
+    <h1>${escCallbackHtml(title)}</h1>
+    <p>${escCallbackHtml(detail)}</p>
+  </div>
+</body>
+</html>`;
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+  });
+  res.end(html);
+}
 
 if (config.dingtalk?.autoConnect && config.dingtalk?.clientId && config.dingtalk?.clientSecret) {
   dingtalkClient.connect().catch(() => {});
@@ -518,6 +561,29 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && pathname === '/api/health') {
       return json(res, 200, { ok: true, pid: process.pid, port: PORT, version: getCurrentAppVersion() });
+    }
+
+    // 钉钉 OAuth2 浏览器扫码回调（由浏览器跨站顶层导航触发，强制通过单次加密 state 令牌防重放与防登录 CSRF）
+    if (method === 'GET' && pathname === '/api/dingtalk/oauth/callback') {
+      const code = url.searchParams.get('authCode') || url.searchParams.get('code') || '';
+      const oauthState = url.searchParams.get('state') || '';
+      try {
+        const r = await dingtalkClient.completeOAuthCallback({ code, state: oauthState });
+        emit('state:changed', { reason: 'dingtalk-oauth' });
+        const displayWho = r.userName ? `${r.userName}（${r.userId}）` : r.userId;
+        return sendOAuthHtml(res, 200, {
+          ok: true,
+          title: '钉钉登录成功',
+          detail: `已绑定账号：${displayWho}，售后工单自动同步已开启。你可以直接关闭此浏览器标签页返回 DevDesk AI。`,
+        });
+      } catch (err) {
+        emit('state:changed', { reason: 'dingtalk-oauth-error' });
+        return sendOAuthHtml(res, err.statusCode || 400, {
+          ok: false,
+          title: '钉钉扫码登录未完成',
+          detail: err.message || '扫码校验失败，请返回 DevDesk AI 重试或改用手机号 / UserID 验证登录。',
+        });
+      }
     }
 
     // 所有非健康检查 /api/* 接口校验 Origin / Sec-Fetch-Site；写接口额外校验 CSRF token 与 JSON Content-Type
@@ -654,6 +720,38 @@ const server = http.createServer(async (req, res) => {
       dingtalkClient.disconnect();
       return json(res, 200, { ok: true, status: dingtalkClient.getStatus() });
     }
+    if (method === 'POST' && pathname === '/api/dingtalk/logout') {
+      const r = dingtalkClient.logoutPersonal();
+      emit('state:changed', { reason: 'dingtalk-logout' });
+      return json(res, 200, { ...r, config: getSafeConfig(config) });
+    }
+    if (method === 'POST' && pathname === '/api/dingtalk/verify') {
+      const body = await readBody(req);
+      try {
+        const identityInput = typeof body.identity === 'string' ? body.identity.trim() : '';
+        const r = await dingtalkClient.verifyAndActivate({ identityInput });
+        emit('state:changed', { reason: 'dingtalk-verified' });
+        return json(res, 200, { ...r, config: getSafeConfig(config) });
+      } catch (err) {
+        emit('state:changed', { reason: 'dingtalk-verify-failed' });
+        return json(res, err.statusCode || 400, {
+          ok: false,
+          error: err.message || '钉钉连接与身份验证失败',
+          config: getSafeConfig(config),
+        });
+      }
+    }
+    if (method === 'POST' && pathname === '/api/dingtalk/oauth/start') {
+      const body = await readBody(req);
+      try {
+        const redirectUri = `http://127.0.0.1:${PORT}/api/dingtalk/oauth/callback`;
+        const openBrowser = body.openBrowser !== false;
+        const r = dingtalkClient.startOAuthLogin({ redirectUri, openBrowser });
+        return json(res, 200, r);
+      } catch (err) {
+        return json(res, err.statusCode || 400, { ok: false, error: err.message || '拉起钉钉扫码登录失败' });
+      }
+    }
     if (method === 'POST' && pathname === '/api/dingtalk/sync') {
       try {
         const r = await dingtalkClient.syncAllTemplates();
@@ -685,8 +783,12 @@ const server = http.createServer(async (req, res) => {
         const imported = decodeTeamBundle(body.bundle);
         const prev = config.dingtalk;
         const clientChanged = prev.clientId !== imported.clientId;
+        const nextSecret = imported.clientSecret || (clientChanged ? '' : prev.clientSecret);
+        const secretChanged = nextSecret !== (prev.clientSecret || '');
+        const codesChanged = (imported.processCodes || []).join(',') !== (prev.processCodes || []).join(',');
+        const credsOrCodesChanged = clientChanged || secretChanged || codesChanged;
         const connChanged =
-          clientChanged ||
+          credsOrCodesChanged ||
           prev.syncMode !== imported.syncMode ||
           prev.pollIntervalSec !== imported.pollIntervalSec;
         const wasConnected = Boolean(dingtalkClient.getStatus().connected);
@@ -694,17 +796,23 @@ const server = http.createServer(async (req, res) => {
           ...prev,
           clientId: imported.clientId,
           // 切换成新应用且导入串未携带 Secret 时，严禁沿用旧应用 Secret
-          clientSecret: imported.clientSecret || (clientChanged ? '' : prev.clientSecret),
+          clientSecret: nextSecret,
           syncMode: imported.syncMode,
           processCodes: imported.processCodes,
           onlyMyPendingTask: imported.onlyMyPendingTask,
           pollIntervalSec: imported.pollIntervalSec,
           lookbackDays: imported.lookbackDays,
-          // 保留接收方本机已有的 approverUserId / lastSyncAt / lastStatus
+          // 保留接收方本机已有的 approverUserId / lastSyncAt / lastStatus；一旦应用凭证或模板白名单变更，立即清空旧验证标记并停止旧同步
           approverUserId: prev.approverUserId || '',
+          approverUserName: clientChanged ? '' : (prev.approverUserName || ''),
+          verifiedAt: credsOrCodesChanged ? null : (prev.verifiedAt || null),
+          verifyError: '',
+          autoConnect: credsOrCodesChanged ? false : Boolean(prev.autoConnect),
         };
         saveConfig(config);
-        if (wasConnected && connChanged) {
+        if (credsOrCodesChanged) {
+          dingtalkClient.invalidateAuthSession({ disconnect: true });
+        } else if (wasConnected && connChanged) {
           dingtalkClient.disconnect();
           if (config.dingtalk.clientId && config.dingtalk.clientSecret && config.dingtalk.processCodes.length > 0) {
             dingtalkClient.connect().catch(() => {});
@@ -1067,8 +1175,12 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(body.repos)) {
         config.repos = sanitizeRepos(body.repos);
       }
+      let dingtalkCredsOrTargetChanged = false;
       if (body.dingtalk) {
         const prevClientId = config.dingtalk.clientId;
+        const prevSecret = config.dingtalk.clientSecret;
+        const prevCodesKey = (config.dingtalk.processCodes || []).join(',');
+        const prevUid = config.dingtalk.approverUserId || '';
         const nextClientId = String(body.dingtalk.clientId ?? prevClientId).trim();
         config.dingtalk.clientId = nextClientId;
         if (body.dingtalk.clientSecret && body.dingtalk.clientSecret.trim() !== '') {
@@ -1085,8 +1197,17 @@ const server = http.createServer(async (req, res) => {
           ];
         }
         if (typeof body.dingtalk.approverUserId === 'string') {
-          config.dingtalk.approverUserId = body.dingtalk.approverUserId.trim();
+          const nextUid = body.dingtalk.approverUserId.trim();
+          if (nextUid !== prevUid) {
+            config.dingtalk.approverUserName = '';
+          }
+          config.dingtalk.approverUserId = nextUid;
         }
+        dingtalkCredsOrTargetChanged =
+          config.dingtalk.clientId !== prevClientId ||
+          config.dingtalk.clientSecret !== prevSecret ||
+          (config.dingtalk.processCodes || []).join(',') !== prevCodesKey ||
+          (config.dingtalk.approverUserId || '') !== prevUid;
         if (typeof body.dingtalk.onlyMyPendingTask === 'boolean') {
           config.dingtalk.onlyMyPendingTask = body.dingtalk.onlyMyPendingTask;
         }
@@ -1098,6 +1219,13 @@ const server = http.createServer(async (req, res) => {
         }
         if (typeof body.dingtalk.autoConnect === 'boolean') {
           config.dingtalk.autoConnect = body.dingtalk.autoConnect;
+        }
+        if (dingtalkCredsOrTargetChanged) {
+          config.dingtalk.verifiedAt = null;
+          config.dingtalk.verifyError = '';
+          if (typeof body.dingtalk.autoConnect !== 'boolean') {
+            config.dingtalk.autoConnect = false;
+          }
         }
       }
       if (body.azure?.prMode) {
@@ -1113,7 +1241,9 @@ const server = http.createServer(async (req, res) => {
         config.azure.team = body.azure.team.trim();
       }
       saveConfig(config);
-      if (body.dingtalk && dingtalkClient.getStatus().connected && (config.dingtalk.processCodes || []).length === 0) {
+      if (dingtalkCredsOrTargetChanged) {
+        dingtalkClient.invalidateAuthSession({ disconnect: true });
+      } else if (body.dingtalk && dingtalkClient.getStatus().connected && (config.dingtalk.processCodes || []).length === 0) {
         dingtalkClient.disconnect();
       }
       if (body.azure) {

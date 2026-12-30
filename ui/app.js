@@ -20,6 +20,8 @@
     settingsTab: 'general', // general | archived
     settingsSheet: null, // null | 'azure' | 'dingtalk' | 'team' | 'add-repo' | `repo:${id}`
     settingsDirty: false,
+    dtShowReplaceBundle: false,
+    dtAdminOpen: false,
     _azEventSeq: 0,
     archiveSearch: '',
     archiveSource: 'all', // all | dingtalk | azure
@@ -1640,6 +1642,67 @@
       `;
     }).join('');
 
+    const dtCfg = state.config?.dingtalk || {};
+    const dtSt = state.dingtalkStatus || {};
+    const hasTeamCreds = Boolean(
+      dtSt.hasTeamCredentials ||
+      (dtCfg.clientId && dtCfg.hasSecret && Array.isArray(dtCfg.processCodes) && dtCfg.processCodes.length > 0)
+    );
+    const isDtLoggedIn = Boolean(
+      dtSt.loggedIn ||
+      (hasTeamCreds && dtCfg.approverUserId && dtCfg.verifiedAt)
+    );
+    const dtUserDisplay = dtCfg.approverUserName
+      ? `${dtCfg.approverUserName}（${dtCfg.approverUserId}）`
+      : (dtCfg.approverUserId || '');
+
+    const onboardingCardHtml = `
+      <div class="dt-onboard-card">
+        <div class="dt-onboard-head">
+          ${macLogo('ding', 28)}
+          <div>
+            <h2 class="dt-onboard-title">两步登录钉钉，同步流转到你的售后工单</h2>
+            <p class="dt-onboard-sub">只读拉取本部门指定售后工单，绝不自动回写或误抢其他部门审批。</p>
+          </div>
+        </div>
+        <div class="dt-onboard-steps">
+          <div class="dt-step-box ${hasTeamCreds ? 'is-done' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">${hasTeamCreds ? '✓' : '1'}</span>
+              <span>第一步：载入团队接入码</span>
+              ${hasTeamCreds ? `<span class="dt-step-tag">已就绪（${esc((dtCfg.processCodes || []).join(', '))}）</span>` : ''}
+            </div>
+            ${!hasTeamCreds ? `
+              <div class="field-inline" style="margin-top:8px">
+                <input class="dt-inline-input" id="dtPageBundleInput" placeholder="粘贴管理员发在群里的 DEVDESK-DT1:... 接入码" />
+                <button class="btn btn-primary btn-sm" id="dtPageImportBtn" type="button">导入接入码</button>
+              </div>
+            ` : ''}
+          </div>
+          <div class="dt-step-box ${!hasTeamCreds ? 'is-locked' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">2</span>
+              <span>第二步：登录绑定你本人的钉钉账号</span>
+            </div>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <button class="btn btn-primary btn-sm" id="dtPageQrBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>${dtSt.oauthInProgress ? '等待浏览器扫码…' : '钉钉扫码登录'}</button>
+                <span style="font-size:12px;color:var(--text-subtle)">或直接用手机号 / UserID 验证登录：</span>
+              </div>
+              <div class="field-inline">
+                <input class="dt-inline-input" id="dtPageIdentityInput" value="${esc(dtCfg.approverUserId || '')}" placeholder="输入你的 11 位手机号或钉钉 UserID" ${!hasTeamCreds ? 'disabled' : ''} />
+                <button class="btn btn-secondary btn-sm" id="dtPageVerifyBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>验证并登录</button>
+              </div>
+              ${dtCfg.verifyError ? `<div class="dt-verify-error">${esc(dtCfg.verifyError)}</div>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="dt-onboard-foot">
+          <button class="mac-plain-btn is-action" id="dtPageAdminBtn" type="button">我是管理员：手动配置企业应用凭证 / 生成团队接入码 →</button>
+        </div>
+      </div>
+    `;
+
     els.detailPane.innerHTML = `
       <div class="dt-page">
         <header class="dt-header">
@@ -1648,8 +1711,12 @@
             <span class="inbox-header-sep">|</span>
             <span class="inbox-header-sub">${allDt.length} 条未归档工单（只读浏览，需处理的点「加入待办」）</span>
           </div>
-          <div class="inbox-header-right">
-            <button class="mini-action" id="syncDtPageBtn" type="button">同步 OA</button>
+          <div class="inbox-header-right" style="display:inline-flex;align-items:center;gap:10px">
+            <button class="dt-login-status-chip ${isDtLoggedIn ? 'is-ok' : 'is-off'}" id="dtHeaderAccountBtn" type="button" title="点击打开钉钉账号与接入设置">
+              <span class="status-dot ${isDtLoggedIn ? 'dot-green' : 'dot-gray'}"></span>
+              <span>${isDtLoggedIn ? `已登录：${esc(dtCfg.approverUserName || dtCfg.approverUserId)}` : (hasTeamCreds ? '待登录个人账号' : '未登录钉钉')}</span>
+            </button>
+            <button class="mini-action" id="syncDtPageBtn" type="button" ${!isDtLoggedIn ? 'disabled title="请先完成钉钉登录验证"' : ''}>同步 OA</button>
           </div>
         </header>
         <div class="dt-toolbar">
@@ -1667,10 +1734,83 @@
           </div>
         </div>
         <div class="dt-list-wrap">
-          ${rowsHtml ? `<div class="dt-list-card">${rowsHtml}</div>` : `<div class="kanban-empty" style="padding:64px">当前筛选下没有钉钉工单</div>`}
+          ${rowsHtml
+            ? `<div class="dt-list-card">${rowsHtml}</div>`
+            : (!isDtLoggedIn && allDt.length === 0
+              ? onboardingCardHtml
+              : `<div class="kanban-empty" style="padding:64px">${isDtLoggedIn ? `当前暂无流转到你（${esc(dtUserDisplay)}）名下的售后工单` : '当前筛选下没有钉钉工单'}</div>`)}
         </div>
       </div>
     `;
+
+    const dtHeaderAccountBtn = document.getElementById('dtHeaderAccountBtn');
+    if (dtHeaderAccountBtn) {
+      dtHeaderAccountBtn.onclick = () => {
+        state.nav = 'settings';
+        state.settingsTab = 'general';
+        state.settingsSheet = 'dingtalk';
+        render();
+      };
+    }
+    const dtPageAdminBtn = document.getElementById('dtPageAdminBtn');
+    if (dtPageAdminBtn) {
+      dtPageAdminBtn.onclick = () => {
+        state.nav = 'settings';
+        state.settingsTab = 'general';
+        state.dtAdminOpen = true;
+        state.settingsSheet = 'dingtalk';
+        render();
+      };
+    }
+    const dtPageImportBtn = document.getElementById('dtPageImportBtn');
+    if (dtPageImportBtn) {
+      dtPageImportBtn.onclick = async () => {
+        const bundle = document.getElementById('dtPageBundleInput')?.value.trim() || '';
+        if (!bundle) return toast('请先粘贴管理员发给你的 DEVDESK-DT1:... 团队接入码', 'error');
+        dtPageImportBtn.disabled = true;
+        try {
+          await api('/api/dingtalk/import-bundle', { method: 'POST', body: JSON.stringify({ bundle }) });
+          toast('团队接入码已载入！继续完成第二步登录你的钉钉账号即可');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+          dtPageImportBtn.disabled = false;
+        }
+      };
+    }
+    const dtPageQrBtn = document.getElementById('dtPageQrBtn');
+    if (dtPageQrBtn) {
+      dtPageQrBtn.onclick = async () => {
+        dtPageQrBtn.disabled = true;
+        dtPageQrBtn.textContent = '拉起扫码页…';
+        try {
+          await api('/api/dingtalk/oauth/start', { method: 'POST', body: '{}' });
+          toast('已在浏览器打开钉钉扫码登录页，手机扫码确认后将自动完成绑定');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+          dtPageQrBtn.disabled = false;
+          dtPageQrBtn.textContent = '钉钉扫码登录';
+        }
+      };
+    }
+    const dtPageVerifyBtn = document.getElementById('dtPageVerifyBtn');
+    if (dtPageVerifyBtn) {
+      dtPageVerifyBtn.onclick = async () => {
+        const identity = document.getElementById('dtPageIdentityInput')?.value.trim() || '';
+        if (!identity) return toast('请输入你的 11 位手机号或钉钉 UserID', 'error');
+        dtPageVerifyBtn.disabled = true;
+        dtPageVerifyBtn.textContent = '验证中…';
+        try {
+          const r = await api('/api/dingtalk/verify', { method: 'POST', body: JSON.stringify({ identity }) });
+          toast(`钉钉登录成功：${r.userName ? `${r.userName}（${r.userId}）` : r.userId} · 已开启售后工单同步`);
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+          await loadState(true);
+        }
+      };
+    }
 
     const syncBtn = document.getElementById('syncDtPageBtn');
     syncBtn.onclick = async () => {
@@ -2460,13 +2600,34 @@
 
   function getDtRowSummary() {
     const cfg = state.config || { dingtalk: {} };
-    const connected = Boolean(state.dingtalkStatus?.connected);
-    const isPolling = (cfg.dingtalk?.syncMode || 'polling') === 'polling';
-    const statusText = connected ? (isPolling ? '轮询中' : '已连接') : '未连接';
-    const sub = cfg.dingtalk?.lastSyncAt
-      ? `上次同步 ${esc(relTime(cfg.dingtalk.lastSyncAt))}`
-      : (cfg.dingtalk?.clientId ? '已保存应用凭证，暂未同步' : '尚未配置企业应用凭证');
-    return { sub, statusText, statusOff: !connected };
+    const dt = cfg.dingtalk || {};
+    const st = state.dingtalkStatus || {};
+    const connected = Boolean(st.connected);
+    const isPolling = (dt.syncMode || 'polling') === 'polling';
+    const hasTeamCreds = Boolean(
+      st.hasTeamCredentials ||
+      (dt.clientId && dt.hasSecret && Array.isArray(dt.processCodes) && dt.processCodes.length > 0)
+    );
+    const loggedIn = Boolean(st.loggedIn || (hasTeamCreds && dt.approverUserId && dt.verifiedAt));
+    if (loggedIn) {
+      const who = dt.approverUserName ? `${dt.approverUserName}（${dt.approverUserId}）` : dt.approverUserId;
+      const syncPart = dt.lastSyncAt ? `<span class="mac-sep">·</span>上次同步 ${esc(relTime(dt.lastSyncAt))}` : '';
+      return {
+        sub: `${esc(who)}${syncPart}`,
+        statusText: connected ? (isPolling ? '已登录 · 轮询中' : '已登录') : '已登录',
+        statusOff: false,
+      };
+    }
+    if (st.oauthInProgress) {
+      return { sub: '正在等待浏览器扫码确认…', statusText: '扫码中', statusOff: true };
+    }
+    if (dt.verifyError) {
+      return { sub: esc(dt.verifyError), statusText: '验证未通过', statusOff: true };
+    }
+    if (hasTeamCreds && !dt.approverUserId) {
+      return { sub: '团队接入码已就绪，请扫码或验证绑定个人账号', statusText: '待登录', statusOff: true };
+    }
+    return { sub: '粘贴团队接入码后扫码即可登录', statusText: '未登录', statusOff: true };
   }
 
   // 局部刷新设置页主列表行状态与归档计数（不关闭当前打开的 Sheet、不冲刷未保存草稿）
@@ -2496,10 +2657,10 @@
     }
   }
 
-  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.2 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
+  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.3 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
   function renderTopUpdaterInner() {
     const u = state.updateInfo;
-    const currentVer = u?.currentVersion || state.appVersion || '1.0.2';
+    const currentVer = u?.currentVersion || state.appVersion || '1.0.3';
     if (u?.hasUpdate) {
       const notesBtn = u.notes
         ? '<button class="mac-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
@@ -2538,7 +2699,7 @@
         toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
       } else if (r.upToDate) {
         if (state.updateInfo) state.updateInfo.hasUpdate = false;
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.2'}`);
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.3'}`);
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
@@ -2570,9 +2731,9 @@
               : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
           );
         } else if (info.noReleaseYet) {
-          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.2'}`);
+          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.3'}`);
         } else {
-          toast(`v${info.currentVersion || state.appVersion || '1.0.2'} 已是最新版本`);
+          toast(`v${info.currentVersion || state.appVersion || '1.0.3'} 已是最新版本`);
         }
       }
     } catch (err) {
@@ -2634,27 +2795,25 @@
   function renderAzureSettingsCardInner() {
     const az = state.azureStatus;
     const cfg = state.config || { azure: {} };
+    const statusLabel = az?.loggedIn
+      ? `已连接${az?.user ? `（${az.user}）` : ''}`
+      : (az?.loginInProgress
+        ? '等待浏览器完成授权…'
+        : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled === false ? '未检测到 az CLI' : '尚未登录')));
     return `
       <div class="mac-sheet-head">
         <h2>Azure DevOps</h2>
         <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
       </div>
       <p class="mac-sheet-desc">通过系统浏览器登录企业微软账号，自动探测并关联迭代看板项目。</p>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;background:#f8f9fb;border-radius:10px;border:1px solid #eaedf1">
-        <span class="status-pill-plain">
+      <div class="mac-auth-bar">
+        <span class="status-pill-plain is-truncatable" title="${esc(statusLabel)}">
           <span class="status-dot ${az?.loggedIn ? 'dot-green' : (az?.loginInProgress ? 'dot-indigo' : 'dot-gray')}"></span>
-          ${az?.loggedIn
-            ? `已连接${az?.user ? `（${esc(az.user)}）` : ''}`
-            : (az?.loginInProgress
-              ? '等待浏览器完成授权…'
-              : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled === false ? '未检测到 az CLI' : '尚未登录')))}
+          <span class="status-pill-text">${esc(statusLabel)}</span>
         </span>
-        <div style="display:inline-flex;gap:8px;flex-shrink:0">
+        <div class="mac-auth-actions">
           ${az?.loggedIn
-            ? `
-              <button class="btn btn-secondary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待授权…' : '重新登录'}</button>
-              <button class="btn btn-danger btn-sm" id="azLogoutBtn" type="button">退出登录</button>
-            `
+            ? `<button class="btn btn-danger btn-sm" id="azLogoutBtn" type="button">退出</button>`
             : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待授权…' : '浏览器登录 Azure'}</button>`}
         </div>
       </div>
@@ -2707,7 +2866,7 @@
         } finally {
           if (azLogoutBtn) {
             azLogoutBtn.disabled = false;
-            azLogoutBtn.textContent = '退出登录';
+            azLogoutBtn.textContent = '退出';
           }
         }
       };
@@ -2769,7 +2928,7 @@
           }
         } catch (err) {
           azLoginBtn.disabled = false;
-          azLoginBtn.textContent = az?.loggedIn ? '重新登录' : '浏览器登录 Azure';
+          azLoginBtn.textContent = '浏览器登录 Azure';
           toast(err.message, 'error');
         }
       };
@@ -2779,6 +2938,8 @@
   function closeMacSettingsSheet() {
     state.settingsSheet = null;
     state.settingsDirty = false;
+    state.dtShowReplaceBundle = false;
+    state.dtAdminOpen = false;
     const backdrop = document.getElementById('macSheetBackdrop');
     if (backdrop) backdrop.hidden = true;
   }
@@ -2786,7 +2947,363 @@
   function openMacSettingsSheet(sheetKey) {
     state.settingsSheet = sheetKey;
     state.settingsDirty = false;
+    state.dtShowReplaceBundle = false;
     renderMacSettingsSheet();
+  }
+
+  function renderDingTalkSettingsCardInner() {
+    const cfg = state.config || { dingtalk: {} };
+    const dt = cfg.dingtalk || {};
+    const st = state.dingtalkStatus || {};
+    const isPolling = (dt.syncMode || 'polling') === 'polling';
+    const hasTeamCreds = Boolean(
+      st.hasTeamCredentials ||
+      (dt.clientId && dt.hasSecret && Array.isArray(dt.processCodes) && dt.processCodes.length > 0)
+    );
+    const isLoggedIn = Boolean(st.loggedIn || (hasTeamCreds && dt.approverUserId && dt.verifiedAt));
+    const whoLabel = dt.approverUserName
+      ? `${dt.approverUserName}（${dt.approverUserId}）`
+      : (dt.approverUserId || '');
+    const statusLabel = isLoggedIn
+      ? `已登录：${whoLabel}${st.connected ? (isPolling ? ' · 轮询中' : ' · 已连接') : ' · 已暂停轮询'}`
+      : (st.oauthInProgress
+        ? '等待浏览器完成钉钉扫码授权…'
+        : (hasTeamCreds ? '团队凭证已就绪，请绑定你的钉钉账号' : '尚未登录（请先粘贴团队接入码）'));
+    const callbackUrl = `http://127.0.0.1:${cfg.port || 3847}/api/dingtalk/oauth/callback`;
+
+    return `
+      <div class="mac-sheet-head">
+        <h2>钉钉 OA 账号与接入</h2>
+        <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
+      </div>
+
+      ${isLoggedIn ? `
+        <div class="mac-auth-bar" style="margin-bottom:14px">
+          <span class="status-pill-plain is-truncatable" id="dtSettingsStatusPill" title="${esc(statusLabel)}">
+            <span class="status-dot dot-green"></span>
+            <span class="status-pill-text">${esc(statusLabel)}</span>
+          </span>
+          <div class="mac-auth-actions">
+            ${!st.connected ? `<button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">恢复轮询</button>` : ''}
+            <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步</button>
+            <button class="btn btn-danger btn-sm" id="dtLogoutBtn" type="button">退出</button>
+          </div>
+        </div>
+        <div class="dt-logged-summary">
+          <div>当前监听工单模板：<code>${esc((dt.processCodes || []).join(', '))}</code></div>
+          ${dt.lastSyncAt ? `<div>上次同步：${esc(relTime(dt.lastSyncAt))}</div>` : ''}
+        </div>
+      ` : `
+        <p class="mac-sheet-desc">普通成员无需填写企业 ClientId，只需粘贴管理员分享的团队接入码，再扫码或验证本人账号即可。</p>
+        <div class="dt-onboard-steps" style="margin-bottom:14px">
+          <div class="dt-step-box ${hasTeamCreds ? 'is-done' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">${hasTeamCreds ? '✓' : '1'}</span>
+              <span>第一步：团队接入码</span>
+              ${hasTeamCreds ? `<span class="dt-step-tag">已载入（${esc((dt.processCodes || []).join(', '))}）</span>` : ''}
+              ${hasTeamCreds ? `<button class="mac-plain-btn is-action" id="dtToggleReplaceBundleBtn" type="button" style="margin-left:auto;font-size:12px">${state.dtShowReplaceBundle ? '收起' : '更换接入码'}</button>` : ''}
+            </div>
+            ${(!hasTeamCreds || state.dtShowReplaceBundle) ? `
+              <div class="field-inline" style="margin-top:8px">
+                <input class="dt-inline-input" id="dtSheetBundleInput" placeholder="粘贴 DEVDESK-DT1:... 团队接入码" />
+                <button class="btn btn-primary btn-sm" id="dtSheetImportBtn" type="button">导入</button>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="dt-step-box ${!hasTeamCreds ? 'is-locked' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">2</span>
+              <span>第二步：登录你本人的钉钉账号</span>
+            </div>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <button class="btn btn-primary btn-sm" id="dtQrLoginBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>${st.oauthInProgress ? '等待浏览器扫码…' : '钉钉扫码登录'}</button>
+                <span style="font-size:12px;color:var(--text-subtle)">或输手机号 / UserID 直接验证：</span>
+              </div>
+              <div class="field-inline">
+                <input class="dt-inline-input" id="dtIdentityInput" value="${esc(dt.approverUserId || '')}" placeholder="输入你的 11 位手机号或钉钉 UserID" ${!hasTeamCreds ? 'disabled' : ''} />
+                <button class="btn btn-secondary btn-sm" id="dtVerifyLoginBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>验证并登录</button>
+              </div>
+              ${dt.verifyError ? `<div class="dt-verify-error">${esc(dt.verifyError)}</div>` : ''}
+            </div>
+          </div>
+        </div>
+      `}
+
+      <details class="dt-admin-details" id="dtAdminDetails" ${state.dtAdminOpen ? 'open' : ''}>
+        <summary>管理员：手动配置企业应用凭证 / 导出团队接入码</summary>
+        <div class="dt-admin-body">
+          <div class="form-grid">
+            <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(dt.clientId || '')}" placeholder="企业应用 ClientId" /></div>
+            <div class="field"><label>Client Secret ${dt.hasSecret ? `（已保存 ${esc(dt.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空保持原密钥不变" /></div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>指定工单模板 ProcessCode（必填白名单，多个用逗号分隔）</label>
+              <input id="dtProcessCodes" value="${esc((dt.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX-XXXX" />
+              <div style="margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--text-subtle)">在钉钉管理后台打开目标售后工单表单页，复制地址栏中的 <code style="font-family:var(--mono)">PROC-XXXX</code> 填入；仅同步此处配置的模板。</div>
+            </div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>同步方式</label>
+              <select id="dtSyncMode">
+                <option value="polling" ${isPolling ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
+                <option value="stream" ${dt.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
+              </select>
+            </div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>你的个人钉钉 UserID（管理员自用可选）</label>
+              <div class="field-inline">
+                <input id="dtApproverUserId" value="${esc(dt.approverUserId || '')}" placeholder="员工 UserID（也可在上方直接扫码或手机号登录）" />
+                <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
+              </div>
+            </div>
+          </div>
+          <div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#f5f7fb;font-size:11.5px;line-height:1.45;color:var(--text-muted)">
+            开启同事「钉钉扫码登录」：请在钉钉开放平台该应用的「登录与分享 → 回调域名」添加 <code style="font-family:var(--mono);user-select:all">${esc(callbackUrl)}</code>
+          </div>
+          <div class="check-row">
+            <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${dt.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单</label>
+            <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${dt.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
+          </div>
+          <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-secondary btn-sm" id="dtInlineExportBtn" type="button">复制团队接入码</button>
+            <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存应用配置</button>
+          </div>
+        </div>
+      </details>
+    `;
+  }
+
+  function bindDingTalkSettingsCardActions() {
+    const card = document.getElementById('dtSettingsCard');
+    if (!card) return;
+    const cfg = state.config || { dingtalk: {} };
+
+    card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
+    const adminDetails = document.getElementById('dtAdminDetails');
+    if (adminDetails) {
+      adminDetails.addEventListener('toggle', () => {
+        state.dtAdminOpen = adminDetails.open;
+      });
+    }
+    card.querySelectorAll('input, textarea, select').forEach((el) => {
+      el.addEventListener('input', () => (state.settingsDirty = true));
+      el.addEventListener('change', () => (state.settingsDirty = true));
+    });
+
+    const toggleRepBtn = document.getElementById('dtToggleReplaceBundleBtn');
+    if (toggleRepBtn) {
+      toggleRepBtn.onclick = () => {
+        state.dtShowReplaceBundle = !state.dtShowReplaceBundle;
+        renderMacSettingsSheet();
+      };
+    }
+
+    const importBtn = document.getElementById('dtSheetImportBtn');
+    if (importBtn) {
+      importBtn.onclick = async () => {
+        const bundle = document.getElementById('dtSheetBundleInput')?.value.trim() || '';
+        if (!bundle) return toast('请先粘贴 DEVDESK-DT1:... 团队接入码', 'error');
+        importBtn.disabled = true;
+        try {
+          await api('/api/dingtalk/import-bundle', { method: 'POST', body: JSON.stringify({ bundle }) });
+          state.dtShowReplaceBundle = false;
+          state.settingsDirty = false;
+          toast('团队接入码已载入，请继续完成第二步登录你的钉钉账号');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+          importBtn.disabled = false;
+        }
+      };
+    }
+
+    const qrBtn = document.getElementById('dtQrLoginBtn');
+    if (qrBtn) {
+      qrBtn.onclick = async () => {
+        qrBtn.disabled = true;
+        qrBtn.textContent = '拉起扫码页…';
+        try {
+          await api('/api/dingtalk/oauth/start', { method: 'POST', body: '{}' });
+          state.settingsDirty = false;
+          toast('已在系统浏览器打开钉钉扫码页，手机扫码确认后此处将自动显示已登录');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+          qrBtn.disabled = false;
+          qrBtn.textContent = '钉钉扫码登录';
+        }
+      };
+    }
+
+    const verifyBtn = document.getElementById('dtVerifyLoginBtn');
+    if (verifyBtn) {
+      verifyBtn.onclick = async () => {
+        const identity = document.getElementById('dtIdentityInput')?.value.trim() || '';
+        if (!identity) return toast('请输入你的 11 位手机号或钉钉 UserID', 'error');
+        verifyBtn.disabled = true;
+        verifyBtn.textContent = '验证中…';
+        try {
+          const r = await api('/api/dingtalk/verify', { method: 'POST', body: JSON.stringify({ identity }) });
+          state.settingsDirty = false;
+          toast(`钉钉已登录：${r.userName ? `${r.userName}（${r.userId}）` : r.userId} · 售后工单同步正常`);
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          state.settingsDirty = false;
+          toast(err.message, 'error');
+          await loadState(true, { forceSettingsRender: true });
+        }
+      };
+    }
+
+    const logoutBtn = document.getElementById('dtLogoutBtn');
+    if (logoutBtn) {
+      logoutBtn.onclick = async () => {
+        logoutBtn.disabled = true;
+        logoutBtn.textContent = '退出中';
+        try {
+          await api('/api/dingtalk/logout', { method: 'POST', body: '{}' });
+          state.settingsDirty = false;
+          toast('已退出个人钉钉账号（团队接入凭证已保留，可随时重新登录）');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+          logoutBtn.disabled = false;
+          logoutBtn.textContent = '退出';
+        }
+      };
+    }
+
+    const collectDtPayload = () => {
+      const codesRaw = document.getElementById('dtProcessCodes')?.value || '';
+      const processCodes = codesRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+      return {
+        clientId: document.getElementById('dtClientId')?.value.trim() || '',
+        clientSecret: document.getElementById('dtClientSecret')?.value.trim() || '',
+        syncMode: document.getElementById('dtSyncMode')?.value || 'polling',
+        approverUserId: document.getElementById('dtApproverUserId')?.value.trim() || '',
+        processCodes,
+        onlyMyPendingTask: document.getElementById('dtOnlyMine') ? document.getElementById('dtOnlyMine').checked : true,
+        autoConnect: document.getElementById('dtAutoConnect') ? document.getElementById('dtAutoConnect').checked : false,
+      };
+    };
+
+    const saveDtBtn = document.getElementById('saveDtBtn');
+    if (saveDtBtn) {
+      saveDtBtn.onclick = async () => {
+        const payload = collectDtPayload();
+        saveDtBtn.disabled = true;
+        saveDtBtn.textContent = '保存中…';
+        try {
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: payload }) });
+          state.settingsDirty = false;
+          // 若管理员同时填齐了个人 UserID 与模板，顺带自动跑一次三步握手自检激活已登录态
+          if (payload.clientId && (payload.clientSecret || cfg.dingtalk?.hasSecret) && payload.processCodes.length > 0 && payload.approverUserId) {
+            try {
+              const vr = await api('/api/dingtalk/verify', { method: 'POST', body: '{}' });
+              toast(`应用配置已保存并登录成功：${vr.userName ? `${vr.userName}（${vr.userId}）` : vr.userId}`);
+            } catch (vErr) {
+              toast(`配置已保存，但连通性自检未通过：${vErr.message}`, 'error');
+            }
+          } else {
+            toast('企业应用凭证已保存（本机权限 0600），可导出团队接入码发给同事');
+          }
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          const latestBtn = document.getElementById('saveDtBtn');
+          if (latestBtn) {
+            latestBtn.disabled = false;
+            latestBtn.textContent = '保存应用配置';
+          }
+        }
+      };
+    }
+
+    const inlineExpBtn = document.getElementById('dtInlineExportBtn');
+    if (inlineExpBtn) {
+      inlineExpBtn.onclick = async () => {
+        try {
+          if (state.settingsDirty) {
+            await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
+            state.settingsDirty = false;
+          }
+          const r = await api('/api/dingtalk/export-bundle', { method: 'POST' });
+          openModal({
+            title: '复制钉钉团队接入码',
+            desc: '发给本部门同事粘贴到第一步即可免填 ClientId / Secret / 模板码（已自动剔除你的个人 UserID，仅限内部私发）。',
+            withInput: true,
+            initialValue: r.bundle,
+            readOnly: true,
+            confirmText: '复制并关闭',
+            onConfirm: async (val) => {
+              const copied = await copyText(val);
+              toast(copied ? '已复制团队接入码' : '复制失败，请手动选中后按 ⌘C', copied ? 'info' : 'error');
+            },
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+
+    const lookupBtn = document.getElementById('lookupUserBtn');
+    if (lookupBtn) {
+      lookupBtn.onclick = () => {
+        openModal({
+          title: '用手机号查询钉钉 UserID',
+          desc: '仅调用钉钉只读通讯录接口换取你的 UserID，不会保存手机号到本地。',
+          withInput: true,
+          placeholder: '输入你绑定钉钉的 11 位手机号',
+          confirmText: '查询并回填',
+          onConfirm: async (mobile) => {
+            try {
+              const r = await api('/api/dingtalk/lookup-user', { method: 'POST', body: JSON.stringify({ mobile }) });
+              const uidEl = document.getElementById('dtApproverUserId');
+              if (uidEl) uidEl.value = r.userId;
+              const idEl = document.getElementById('dtIdentityInput');
+              if (idEl) idEl.value = r.userId;
+              state.settingsDirty = true;
+              toast(`已查到 UserID：${r.userId}`);
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          },
+        });
+      };
+    }
+
+    const syncBtn = document.getElementById('syncOaSettingsBtn');
+    if (syncBtn) {
+      syncBtn.onclick = async () => {
+        syncBtn.disabled = true;
+        syncBtn.textContent = '同步中';
+        try {
+          const r = await api('/api/dingtalk/sync', { method: 'POST' });
+          toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          const latestBtn = document.getElementById('syncOaSettingsBtn') || syncBtn;
+          latestBtn.disabled = false;
+          latestBtn.textContent = '立即同步';
+        }
+      };
+    }
+
+    const connectBtn = document.getElementById('connectDtBtn');
+    if (connectBtn) {
+      connectBtn.onclick = async () => {
+        try {
+          await api('/api/dingtalk/connect', { method: 'POST' });
+          toast('已恢复只读定时轮询');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
   }
 
   function renderMacSettingsSheet() {
@@ -2808,146 +3325,8 @@
     }
 
     if (state.settingsSheet === 'dingtalk') {
-      const isPolling = (cfg.dingtalk?.syncMode || 'polling') === 'polling';
-      card.innerHTML = `
-        <div class="mac-sheet-head">
-          <h2>钉钉 OA 审批接入</h2>
-          <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
-        </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:#f8f9fb;border-radius:10px;border:1px solid #eaedf1;margin-bottom:14px">
-          <span class="status-pill-plain" id="dtSettingsStatusPill">
-            <span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}
-          </span>
-          <div style="display:inline-flex;gap:8px">
-            <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步 OA</button>
-            <button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">${state.dingtalkStatus?.connected ? (isPolling ? '停止自动轮询' : '断开连接') : (isPolling ? '开启自动轮询' : '连接钉钉')}</button>
-          </div>
-        </div>
-        <div class="form-grid">
-          <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(cfg.dingtalk?.clientId || '')}" placeholder="企业应用 ClientId" /></div>
-          <div class="field"><label>Client Secret ${cfg.dingtalk?.hasSecret ? `（已保存 ${esc(cfg.dingtalk.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空保持原密钥不变" /></div>
-          <div class="field" style="grid-column:1 / -1">
-            <label>同步方式</label>
-            <select id="dtSyncMode">
-              <option value="polling" ${isPolling ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
-              <option value="stream" ${cfg.dingtalk?.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
-            </select>
-          </div>
-          <div class="field" style="grid-column:1 / -1">
-            <label>你的钉钉 UserID（仅拉取流转到你的审批单）</label>
-            <div class="field-inline">
-              <input id="dtApproverUserId" value="${esc(cfg.dingtalk?.approverUserId || '')}" placeholder="员工 UserID" />
-              <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
-            </div>
-          </div>
-          <div class="field" style="grid-column:1 / -1">
-            <label>指定工单模板 ProcessCode（必填白名单，多个用逗号分隔）</label>
-            <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX-XXXX" />
-            <div style="margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--text-subtle)">在钉钉管理后台打开目标售后工单表单页，复制浏览器地址栏中的 <code style="font-family:var(--mono)">PROC-XXXX</code> 填入；仅同步此处配置的模板，无需开通全公司模板列表权限。</div>
-          </div>
-        </div>
-        <div class="check-row">
-          <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${cfg.dingtalk?.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单</label>
-          <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${cfg.dingtalk?.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
-        </div>
-        <div class="mac-sheet-foot">
-          ${cfg.dingtalk?.lastSyncAt ? `<span style="font-size:12px;color:var(--text-subtle)">上次同步：${esc(relTime(cfg.dingtalk.lastSyncAt))}</span>` : '<span></span>'}
-          <div class="mac-sheet-foot-right">
-            <button class="btn btn-secondary btn-sm" data-close-mac-sheet="1" type="button">关闭</button>
-            <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存配置</button>
-          </div>
-        </div>
-      `;
-
-      card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
-      card.querySelectorAll('input, textarea, select').forEach((el) => {
-        el.addEventListener('input', () => (state.settingsDirty = true));
-        el.addEventListener('change', () => (state.settingsDirty = true));
-      });
-
-      const collectDtPayload = () => {
-        const codesRaw = document.getElementById('dtProcessCodes').value;
-        const processCodes = codesRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-        return {
-          clientId: document.getElementById('dtClientId').value.trim(),
-          clientSecret: document.getElementById('dtClientSecret').value.trim(),
-          syncMode: document.getElementById('dtSyncMode').value,
-          approverUserId: document.getElementById('dtApproverUserId').value.trim(),
-          processCodes,
-          onlyMyPendingTask: document.getElementById('dtOnlyMine').checked,
-          autoConnect: document.getElementById('dtAutoConnect').checked,
-        };
-      };
-
-      document.getElementById('saveDtBtn').onclick = async () => {
-        try {
-          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-          toast('钉钉 OA 配置已保存（本机权限 0600）');
-          state.settingsSheet = null;
-          state.settingsDirty = false;
-          await loadState(true, { forceSettingsRender: true });
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
-
-      document.getElementById('lookupUserBtn').onclick = () => {
-        openModal({
-          title: '用手机号查询钉钉 UserID',
-          desc: '仅调用钉钉只读通讯录接口换取你的 UserID，不会保存手机号到本地。',
-          withInput: true,
-          placeholder: '输入你绑定钉钉的 11 位手机号',
-          confirmText: '查询并回填',
-          onConfirm: async (mobile) => {
-            try {
-              const r = await api('/api/dingtalk/lookup-user', { method: 'POST', body: JSON.stringify({ mobile }) });
-              const uidEl = document.getElementById('dtApproverUserId');
-              if (uidEl) uidEl.value = r.userId;
-              state.settingsDirty = true;
-              toast(`已查到 UserID：${r.userId}`);
-            } catch (err) {
-              toast(err.message, 'error');
-            }
-          },
-        });
-      };
-
-      document.getElementById('syncOaSettingsBtn').onclick = async () => {
-        const btn = document.getElementById('syncOaSettingsBtn');
-        btn.disabled = true;
-        btn.textContent = '同步中';
-        try {
-          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-          const r = await api('/api/dingtalk/sync', { method: 'POST' });
-          toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
-          state.settingsDirty = false;
-          await loadState(true, { forceSettingsRender: true });
-        } catch (err) {
-          toast(err.message, 'error');
-        } finally {
-          const latestBtn = document.getElementById('syncOaSettingsBtn') || btn;
-          latestBtn.disabled = false;
-          latestBtn.textContent = '立即同步 OA';
-        }
-      };
-
-      document.getElementById('connectDtBtn').onclick = async () => {
-        try {
-          const curPolling = (document.getElementById('dtSyncMode')?.value || cfg.dingtalk?.syncMode || 'polling') === 'polling';
-          if (state.dingtalkStatus?.connected) {
-            await api('/api/dingtalk/disconnect', { method: 'POST' });
-            toast(curPolling ? '已停止自动轮询' : '已断开钉钉长连接');
-          } else {
-            await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-            await api('/api/dingtalk/connect', { method: 'POST' });
-            toast(curPolling ? '已开启只读定时轮询' : '钉钉 OA Stream 网关已连接');
-          }
-          state.settingsDirty = false;
-          await loadState(true, { forceSettingsRender: true });
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
+      card.innerHTML = `<div id="dtSettingsCard">${renderDingTalkSettingsCardInner()}</div>`;
+      bindDingTalkSettingsCardActions();
       return;
     }
 
@@ -3693,7 +4072,20 @@
     });
     es.addEventListener('dingtalk:status', (e) => {
       try {
-        state.dingtalkStatus = JSON.parse(e.data);
+        const nextDt = JSON.parse(e.data);
+        const wasLoggedIn = Boolean(state.dingtalkStatus?.loggedIn);
+        const wasOauthPending = Boolean(state.dingtalkStatus?.oauthInProgress);
+        state.dingtalkStatus = nextDt;
+        if (state.config?.dingtalk) {
+          if (nextDt.approverUserId !== undefined) state.config.dingtalk.approverUserId = nextDt.approverUserId;
+          if (nextDt.approverUserName !== undefined) state.config.dingtalk.approverUserName = nextDt.approverUserName;
+          if (nextDt.verifiedAt !== undefined) state.config.dingtalk.verifiedAt = nextDt.verifiedAt;
+          if (nextDt.verifyError !== undefined) state.config.dingtalk.verifyError = nextDt.verifyError;
+        }
+        if (!wasLoggedIn && nextDt.loggedIn && wasOauthPending) {
+          const who = nextDt.approverUserName ? `${nextDt.approverUserName}（${nextDt.approverUserId}）` : nextDt.approverUserId;
+          toast(`钉钉已扫码登录（${who}），售后工单同步已开启`);
+        }
         if (state.nav === 'settings') {
           const hasSettingsFocus =
             state.settingsTab === 'general' &&
@@ -3702,18 +4094,30 @@
           if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus && !state.settingsSheet) {
             renderDetail();
           } else {
-            const dtPill = document.getElementById('dtSettingsStatusPill');
-            if (dtPill) {
-              dtPill.innerHTML = `<span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}`;
-            }
-            const connectBtn = document.getElementById('connectDtBtn');
-            if (connectBtn) {
-              const modeVal = document.getElementById('dtSyncMode')?.value || state.config?.dingtalk?.syncMode || 'polling';
-              connectBtn.textContent = state.dingtalkStatus?.connected
-                ? (modeVal === 'polling' ? '停止自动轮询' : '断开连接')
-                : (modeVal === 'polling' ? '开启自动轮询' : '连接钉钉');
+            const dtCard = document.getElementById('dtSettingsCard');
+            const hasDtInputFocus = Boolean(
+              dtCard &&
+              dtCard.contains(document.activeElement) &&
+              ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+            );
+            if (dtCard && !state.settingsDirty && !hasDtInputFocus) {
+              dtCard.innerHTML = renderDingTalkSettingsCardInner();
+              bindDingTalkSettingsCardActions();
+            } else if (dtCard) {
+              const qrBtnEl = document.getElementById('dtQrLoginBtn');
+              if (qrBtnEl) {
+                qrBtnEl.disabled = !nextDt.hasTeamCredentials;
+                qrBtnEl.textContent = nextDt.oauthInProgress ? '等待浏览器扫码…' : '钉钉扫码登录';
+              }
             }
             updateMacSettingsRowsInPlace();
+          }
+        } else if (state.nav === 'dingtalk') {
+          const hasDtFocus =
+            els.detailPane.contains(document.activeElement) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+          if (!hasDtFocus) {
+            renderDingTalkPage();
           }
         }
         if (state.nav === 'inbox') {

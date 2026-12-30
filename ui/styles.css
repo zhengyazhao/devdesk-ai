@@ -471,6 +471,41 @@ body {
   font-weight: 500;
 }
 
+.status-pill-plain.is-truncatable {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.status-pill-plain .status-dot {
+  flex: 0 0 auto;
+}
+
+.status-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mac-auth-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: #f8f9fb;
+  border-radius: 10px;
+  border: 1px solid #eaedf1;
+}
+
+.mac-auth-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .detail-scroll {
   flex: 1;
   overflow-y: auto;
@@ -3750,4 +3785,204 @@ body {
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ============ 钉钉新手两步登录向导 & 顶栏已登录状态胶囊 ============ */
+.dt-login-status-chip {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: #fff;
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-body);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.dt-login-status-chip.is-ok {
+  border-color: #a7f3d0;
+  background: #f0fdf4;
+  color: #065f46;
+}
+
+.dt-login-status-chip:hover {
+  border-color: var(--primary);
+}
+
+.dt-onboard-card {
+  max-width: 580px;
+  margin: 36px auto;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 24px 26px;
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
+}
+
+.dt-onboard-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  margin-bottom: 18px;
+}
+
+.dt-onboard-title {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.dt-onboard-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.dt-onboard-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dt-step-box {
+  border: 1px solid #e5e8ef;
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: #fafbfc;
+}
+
+.dt-step-box.is-done {
+  background: #f6fef9;
+  border-color: #bbf7d0;
+}
+
+.dt-step-box.is-locked {
+  opacity: 0.6;
+}
+
+.dt-step-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  flex-wrap: wrap;
+}
+
+.dt-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--primary);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.dt-step-box.is-done .dt-step-num {
+  background: #10b981;
+}
+
+.dt-step-tag {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #047857;
+  background: #d1fae5;
+  padding: 1px 7px;
+  border-radius: 6px;
+}
+
+.dt-inline-input {
+  flex: 1;
+  height: 34px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0 11px;
+  font-family: var(--font);
+  font-size: 12.5px;
+  color: var(--text);
+  background: #fff;
+  outline: none;
+  min-width: 0;
+}
+
+.dt-inline-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.dt-verify-error {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.dt-onboard-foot {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #eef0f4;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.dt-logged-summary {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #fafbfc;
+  border: 1px solid #eceff4;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.dt-logged-summary code {
+  font-family: var(--mono);
+  color: var(--text);
+}
+
+.dt-admin-details {
+  border: 1px solid #e6e9f0;
+  border-radius: 10px;
+  background: #fff;
+  overflow: hidden;
+}
+
+.dt-admin-details > summary {
+  padding: 10px 13px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #4b5563;
+  cursor: pointer;
+  user-select: none;
+  background: #fafbfc;
+}
+
+.dt-admin-details > summary:hover {
+  color: var(--primary);
+}
+
+.dt-admin-body {
+  padding: 14px;
+  border-top: 1px solid #eef0f4;
 }

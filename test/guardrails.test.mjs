@@ -3299,3 +3299,231 @@ test('钉钉 ProcessCode 强制白名单与移除全企业模板目录接口：�
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('钉钉扫码登录 OAuth 回调（防 CSRF/防重放）、手机号/UserID 三步握手自检与保留团队凭证退出', async () => {
+  const mockDt = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    let rawBody = '';
+    for await (const c of req) rawBody += c.toString('utf8');
+    const body = rawBody ? JSON.parse(rawBody) : {};
+    res.setHeader('Content-Type', 'application/json');
+
+    if (req.method === 'POST' && u.pathname === '/v1.0/oauth2/accessToken') {
+      if (body.appKey === 'team-cid' && body.appSecret === 'team-csec-99') {
+        res.end(JSON.stringify({ accessToken: 'app-tok-ok', expireIn: 7200 }));
+      } else {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ code: 'InvalidApp', message: 'bad app credentials' }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/v1.0/oauth2/userAccessToken') {
+      if (body.code === 'valid-qr-code' && body.clientId === 'team-cid' && body.clientSecret === 'team-csec-99') {
+        res.end(JSON.stringify({ accessToken: 'usr-tok-ok', expireIn: 7200 }));
+      } else {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ message: 'invalid auth code' }));
+      }
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/v1.0/contact/users/me') {
+      if (req.headers['x-acs-dingtalk-access-token'] === 'usr-tok-ok') {
+        res.end(JSON.stringify({ nick: '林舟', unionId: 'union-linzhou-1' }));
+      } else {
+        res.statusCode = 401;
+        res.end('{}');
+      }
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/topapi/user/getbyunionid') {
+      if (body.unionid === 'union-linzhou-1') {
+        res.end(JSON.stringify({ errcode: 0, result: { userid: 'uid-linzhou' } }));
+      } else {
+        res.end(JSON.stringify({ errcode: 60121, errmsg: 'user not found' }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/topapi/v2/user/getbymobile') {
+      if (body.mobile === '13800138000') {
+        res.end(JSON.stringify({ errcode: 0, result: { userid: 'uid-chenmo' } }));
+      } else {
+        res.end(JSON.stringify({ errcode: 60121, errmsg: 'mobile not found' }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/topapi/v2/user/get') {
+      if (body.userid === 'uid-linzhou') {
+        res.end(JSON.stringify({ errcode: 0, result: { userid: 'uid-linzhou', name: '林舟' } }));
+      } else if (body.userid === 'uid-chenmo') {
+        res.end(JSON.stringify({ errcode: 0, result: { userid: 'uid-chenmo', name: '陈默' } }));
+      } else if (body.userid === 'uid-not-exist') {
+        res.end(JSON.stringify({ errcode: 60121, errmsg: '找不到该用户' }));
+      } else {
+        // 模拟未开通通讯录详情权限（60011）不阻断登录
+        res.end(JSON.stringify({ errcode: 60011, errmsg: 'subcode=60011 no contact permission' }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/v1.0/workflow/processes/instanceIds/query') {
+      if (body.processCode === 'PROC-AFTER-SALE') {
+        res.end(JSON.stringify({ result: { list: [], nextToken: 0 } }));
+      } else {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ code: 'AccessDenied', message: '无权限读取该模板' }));
+      }
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise((r) => mockDt.listen(0, '127.0.0.1', r));
+  const mockBase = `http://127.0.0.1:${mockDt.address().port}`;
+
+  const root = makeTempDir('dd-dt-oauth-');
+  const homeDir = path.join(root, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
+  const port = 3935;
+  let srv = null;
+
+  try {
+    srv = await startTempServer({
+      port,
+      homeDir,
+      seedState: { tasks: [], logs: [], sprint: null },
+      seedConfig: {
+        port,
+        defaultEngine: 'agy',
+        repos: [],
+        dingtalk: {
+          clientId: 'team-cid',
+          clientSecret: 'team-csec-99',
+          syncMode: 'polling',
+          processCodes: ['PROC-AFTER-SALE'],
+          approverUserId: '',
+          onlyMyPendingTask: true,
+        },
+        azure: { organization: '', project: '', team: '', prMode: 'sandbox' },
+      },
+      extraEnv: {
+        DEVDESK_DINGTALK_API_BASE: mockBase,
+        DEVDESK_DINGTALK_OAPI_BASE: mockBase,
+        DEVDESK_DINGTALK_LOGIN_BASE: mockBase,
+      },
+    });
+    const hdrs = { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token };
+
+    // 1. 伪造 state 的回调必须被 403 拒绝（防登录 CSRF），且不会误杀后续或当前合法待扫会话
+    const start1 = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/oauth/start',
+      headers: hdrs,
+      body: JSON.stringify({ openBrowser: false }),
+    });
+    assert.equal(start1.status, 200);
+    const badCb = await httpRequest({
+      port,
+      reqPath: '/api/dingtalk/oauth/callback?authCode=valid-qr-code&state=forged-evil-state',
+      headers: { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' },
+    });
+    assert.equal(badCb.status, 403);
+
+    // 2. 真实浏览器跨站顶层重定向回调（Sec-Fetch-Site: cross-site）+ 合法一次性 state：自动绑定姓名与 UserID 并开启轮询
+    const start2 = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/oauth/start',
+      headers: hdrs,
+      body: JSON.stringify({ openBrowser: false }),
+    });
+    assert.equal(start2.status, 200);
+    const authUrlObj = new URL(JSON.parse(start2.body).authUrl);
+    const validState = authUrlObj.searchParams.get('state');
+    assert.ok(validState && validState.length >= 24);
+
+    const okCb = await httpRequest({
+      port,
+      reqPath: `/api/dingtalk/oauth/callback?authCode=valid-qr-code&state=${encodeURIComponent(validState)}`,
+      headers: { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate' },
+    });
+    assert.equal(okCb.status, 200);
+    assert.match(okCb.body, /钉钉登录成功/);
+    assert.match(okCb.body, /林舟（uid-linzhou）/);
+
+    // 重放同一 state 必须失败（单次有效）
+    const replayCb = await httpRequest({
+      port,
+      reqPath: `/api/dingtalk/oauth/callback?authCode=valid-qr-code&state=${encodeURIComponent(validState)}`,
+    });
+    assert.equal(replayCb.status, 400);
+
+    const stLogged = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    assert.equal(stLogged.dingtalkStatus.loggedIn, true);
+    assert.equal(stLogged.dingtalkStatus.connected, true);
+    assert.equal(stLogged.config.dingtalk.approverUserId, 'uid-linzhou');
+    assert.equal(stLogged.config.dingtalk.approverUserName, '林舟');
+    assert.ok(stLogged.config.dingtalk.verifiedAt);
+
+    // 3. 点击「退出」仅解绑个人账号与停止轮询，完整保留团队应用凭证供下次一键重登
+    const outRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/logout',
+      headers: hdrs,
+      body: '{}',
+    });
+    assert.equal(outRes.status, 200);
+    const outBody = JSON.parse(outRes.body);
+    assert.equal(outBody.status.loggedIn, false);
+    assert.equal(outBody.status.connected, false);
+    assert.equal(outBody.status.hasTeamCredentials, true);
+    assert.equal(outBody.config.dingtalk.approverUserId, '');
+    assert.equal(outBody.config.dingtalk.approverUserName, '');
+    assert.equal(outBody.config.dingtalk.clientId, 'team-cid');
+    assert.equal(outBody.config.dingtalk.hasSecret, true);
+    assert.deepEqual(outBody.config.dingtalk.processCodes, ['PROC-AFTER-SALE']);
+
+    // 4. 填错不存在的 UserID 自检直接报明确错误；填 11 位手机号一键换取 UserID + 姓名并通过三步自检
+    const badUidVerify = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/verify',
+      headers: hdrs,
+      body: JSON.stringify({ identity: 'uid-not-exist' }),
+    });
+    assert.equal(badUidVerify.status, 400);
+    assert.match(JSON.parse(badUidVerify.body).error, /不存在该 UserID/);
+
+    const mobileVerify = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/verify',
+      headers: hdrs,
+      body: JSON.stringify({ identity: '13800138000' }),
+    });
+    assert.equal(mobileVerify.status, 200);
+    const mvBody = JSON.parse(mobileVerify.body);
+    assert.equal(mvBody.userId, 'uid-chenmo');
+    assert.equal(mvBody.userName, '陈默');
+    assert.equal(mvBody.status.loggedIn, true);
+
+    // 5. 已登录态下管理员修改目标 UserID 或凭证时，必须立即退出旧会话并停止旧轮询，绝不把未验证目标标为已登录
+    const editUidRes = await httpRequest({
+      port,
+      method: 'PUT',
+      reqPath: '/api/config',
+      headers: hdrs,
+      body: JSON.stringify({ dingtalk: { approverUserId: 'uid-not-exist' } }),
+    });
+    assert.equal(editUidRes.status, 200);
+    const stAfterEdit = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    assert.equal(stAfterEdit.dingtalkStatus.loggedIn, false);
+    assert.equal(stAfterEdit.dingtalkStatus.connected, false);
+    assert.equal(stAfterEdit.dingtalkStatus.pollingActive, false);
+    assert.equal(stAfterEdit.config.dingtalk.verifiedAt, null);
+  } finally {
+    if (srv) await srv.stop();
+    await new Promise((r) => mockDt.close(r));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
