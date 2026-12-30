@@ -274,7 +274,7 @@ function stripHtml(html) {
 }
 
 const DEV_AZURE_ATTACHMENT_PATH_RE = /^\/[^/]+(?:\/[^/]+)?\/_apis\/wit\/attachments\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const VSO_ATTACHMENT_PATH_RE = /^(?:\/[^/]+)?\/_apis\/wit\/attachments\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const VSO_ATTACHMENT_PATH_RE = /^(?:\/DefaultCollection)?(?:\/[^/]+)?\/_apis\/wit\/attachments\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const RASTER_DATA_URI_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
 const IMAGE_FILENAME_RE = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
 const MAX_AZURE_IMAGE_BYTES = 15 * 1024 * 1024;
@@ -444,8 +444,8 @@ function parseHtmlToRichBlocks(html, effectiveOrg) {
     }
     const tag = match[0];
     if (/^<img\b/i.test(tag)) {
-      const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/i);
-      const altMatch = tag.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      const srcMatch = tag.match(/(?:^|[\s"'/])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/i);
+      const altMatch = tag.match(/(?:^|[\s"'/])alt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
       const rawSrc = decodeHtmlEntities(srcMatch ? (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '') : '');
       const rawAlt = decodeHtmlEntities(altMatch ? (altMatch[1] ?? altMatch[2] ?? '') : '').trim();
       const norm = normalizeAzureAttachmentUrl(rawSrc, [effectiveOrg]);
@@ -1667,12 +1667,12 @@ export function parseAzureGitRemoteUrl(remoteUrl) {
       : null;
   }
   const sshVsoLegacy = raw.match(
-    /^(?:ssh:\/\/)?([^@/\s]+)@vs-ssh\.visualstudio\.com(?::\d+)?[:/](?:DefaultCollection\/)?(?:([^/]+)\/)?_ssh\/([^/?#]+?)(?:\.git)?\/?$/i
+    /^(?:ssh:\/\/)?([^@/\s]+)@(?:vs-ssh\.visualstudio\.com|([A-Za-z0-9-]+)\.visualstudio\.com)(?::\d+)?[:/](?:DefaultCollection\/)?(?:([^/]+)\/)?_ssh\/([^/?#]+?)(?:\.git)?\/?$/i
   );
   if (sshVsoLegacy) {
-    const orgSeg = safeDecodeUriPart(sshVsoLegacy[1]);
+    const orgSeg = safeDecodeUriPart(sshVsoLegacy[2] || sshVsoLegacy[1]);
     return orgSeg && /^[A-Za-z0-9-]+$/.test(orgSeg)
-      ? buildValidated(`https://${orgSeg}.visualstudio.com`, sshVsoLegacy[2] || sshVsoLegacy[3], sshVsoLegacy[3])
+      ? buildValidated(`https://${orgSeg}.visualstudio.com`, sshVsoLegacy[3] || sshVsoLegacy[4], sshVsoLegacy[4])
       : null;
   }
 
@@ -1787,6 +1787,47 @@ export async function createAzurePullRequest({
   };
 
   await ensureAzureDevopsExtension();
+
+  const tryLookupExistingActivePr = async () => {
+    const listArgs = ['repos', 'pr', 'list'];
+    if (effectiveOrg) listArgs.push('--organization', effectiveOrg);
+    if (effectiveProject) listArgs.push('--project', effectiveProject);
+    if (effectiveRepository) listArgs.push('--repository', effectiveRepository);
+    listArgs.push(
+      '--source-branch',
+      cleanSourceBranch,
+      '--target-branch',
+      cleanTargetBranch,
+      '--status',
+      'active',
+      '-o',
+      'json'
+    );
+    const { stdout: listOut } = await runAz(listArgs, {
+      cwd: repoPath,
+      timeout: 20_000,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    const arr = JSON.parse(listOut || '[]');
+    return Array.isArray(arr) && arr.length > 0 ? arr[0] : null;
+  };
+
+  const formatPrResult = (prObj, reused = false) => {
+    const prId = prObj.pullRequestId;
+    const repoWebUrl = prObj.repository?.webUrl || '';
+    const url = repoWebUrl ? `${repoWebUrl}/pullrequest/${prId}` : prObj.url || '';
+    return {
+      number: prId,
+      title: prObj.title || title,
+      status: 'Open',
+      baseBranch: cleanTargetBranch,
+      branch: cleanSourceBranch,
+      url,
+      isSimulated: false,
+      ...(reused ? { reusedExisting: true } : {}),
+    };
+  };
+
   let stdout = '';
   try {
     ({ stdout } = await runAz(buildPrArgs({ includeWorkItems: true }), {
@@ -1796,6 +1837,13 @@ export async function createAzurePullRequest({
     }));
   } catch (err) {
     const rawReason = stripAzWarnings(err?.stderr || err?.stdout || err?.message || '');
+    // 同源分支已存在打开态 PR（二次修订推送后常见 TF401179）：自动查询并复用既有活跃 PR，避免把已推送的新提交误判为失败
+    if (/TF401179|already exists/i.test(rawReason)) {
+      const existingPr = await tryLookupExistingActivePr().catch(() => null);
+      if (existingPr?.pullRequestId) {
+        return formatPrResult(existingPr, true);
+      }
+    }
     // 当代码仓库所在 Azure Project 与看板工作项所在 Project 不同导致 --work-items 关联被拒时，自动降级为写入描述重试，避免卡死已推送分支的 PR 创建
     const isWorkItemLinkErr = Boolean(
       cleanWiId && /work[- ]?item|TF401232|TF401289|--work-items/i.test(rawReason)
@@ -1816,6 +1864,12 @@ export async function createAzurePullRequest({
         ));
       } catch (retryErr) {
         const retryReason = stripAzWarnings(retryErr?.stderr || retryErr?.stdout || retryErr?.message || '创建 Azure PR 失败');
+        if (/TF401179|already exists/i.test(retryReason)) {
+          const existingPr = await tryLookupExistingActivePr().catch(() => null);
+          if (existingPr?.pullRequestId) {
+            return formatPrResult(existingPr, true);
+          }
+        }
         throw new Error(`创建 Azure PR 失败：${retryReason.slice(0, 320)}`);
       }
     } else {
@@ -1823,17 +1877,5 @@ export async function createAzurePullRequest({
     }
   }
 
-  const pr = JSON.parse(stdout);
-  const prId = pr.pullRequestId;
-  const repoWebUrl = pr.repository?.webUrl || '';
-  const url = repoWebUrl ? `${repoWebUrl}/pullrequest/${prId}` : pr.url || '';
-  return {
-    number: prId,
-    title: pr.title || title,
-    status: 'Open',
-    baseBranch: targetBranch,
-    branch: sourceBranch,
-    url,
-    isSimulated: false,
-  };
+  return formatPrResult(JSON.parse(stdout), false);
 }

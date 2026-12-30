@@ -41,11 +41,15 @@
     convCacheByTask: {}, // `${taskId}` -> { syncKey, loading, items }
     convInputDrafts: {}, // `${taskId}` -> string
     expandedRawTurnIds: new Set(),
+    expandedHistoryTasks: new Set(),
     constraintDrafts: {},
     planDrafts: {},
+    planDraftVersions: {},
+    engineDrafts: {},
     modelDrafts: {},
     modelFamilyDrafts: {},
     modelLevelDrafts: {},
+    imeComposing: false,
     appVersion: '',
     updateInfo: null,
     updateChecking: false,
@@ -244,6 +248,30 @@
         else state.expandedRawTurnIds.delete(tid);
       });
     });
+    container.querySelectorAll('[data-history-fold]').forEach((det) => {
+      det.addEventListener('toggle', () => {
+        const tid = det.dataset.historyFold;
+        if (!tid) return;
+        if (det.open) state.expandedHistoryTasks.add(tid);
+        else state.expandedHistoryTasks.delete(tid);
+      });
+    });
+    container.querySelectorAll('[data-quick-prompt]').forEach((btn) => {
+      btn.onclick = () => {
+        const text = btn.dataset.quickPrompt || '';
+        const inp = els.drawerPanel?.querySelector('#convInlineInput');
+        if (!inp || inp.disabled) return;
+        const cur = inp.value.trim();
+        inp.value = cur ? (cur.includes(text) ? cur : `${cur}\n${text}`) : text;
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.focus();
+        try {
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        } catch {
+          // ignore
+        }
+      };
+    });
   }
 
   function snapshotDrawerScroll(nextKey) {
@@ -286,19 +314,24 @@
         items: cached?.items || [],
       };
     }
-    // 就地轻量刷新角标与时间线，绝不整抽屉重绘冲掉用户的输入焦点或滚动位置
+    // 就地轻量刷新一体化对话流，仅在未处于步骤内联编辑时更新消息区，绝不冲掉输入草稿与滚动位置
     if (state.drawerTaskId === task.id && state.drawerMode === 'inbox') {
       const latestTask = state.tasks.find((t) => t.id === task.id) || task;
-      const chatTabLabel = els.drawerPanel.querySelector('[data-drawer-tab="chat"] span');
-      if (chatTabLabel) {
-        chatTabLabel.textContent = `对话记录 (${getTaskDisplayTurnCount(latestTask)})`;
-      }
       const wrap = els.drawerPanel.querySelector('#convTimelineList');
-      if (wrap) {
+      const editingInsideStream = Boolean(
+        wrap &&
+        wrap.contains(document.activeElement) &&
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+      );
+      if (wrap && !editingInsideStream && !state.editingPlanKey) {
         const bodyEl = els.drawerPanel.querySelector('.drawer-body');
         const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
-        wrap.innerHTML = renderConversationEventsHtml(latestTask);
+        wrap.innerHTML = renderConversationStreamHtml(latestTask);
         bindRawTurnToggles(wrap);
+        bindRichTaskActions(els.drawerPanel, latestTask, {
+          inDrawer: true,
+          onReRender: () => renderDrawer(),
+        });
         if (bodyEl && prevScrollTop > 0) {
           bodyEl.scrollTop = prevScrollTop;
         }
@@ -318,90 +351,297 @@
     return normalizeConversationTimeline(task, []).length;
   }
 
-  function renderConversationEventsHtml(task) {
+  function renderPlanStepsCardHtml(task, analysis) {
+    const ver = task.planVersion || 1;
+    if (state.planDraftVersions[task.id] !== undefined && state.planDraftVersions[task.id] !== ver) {
+      delete state.planDrafts[task.id];
+      delete state.planDraftVersions[task.id];
+    }
+    const currentPlan = Array.isArray(state.planDrafts[task.id])
+      ? state.planDrafts[task.id]
+      : (Array.isArray(task.plan) ? [...task.plan] : []);
+    const planAtLimit = currentPlan.length >= MAX_PLAN_STEPS;
+    const facts = Array.isArray(analysis?.facts) ? analysis.facts.filter(Boolean) : [];
+    const factsOpen = state.expandedRawTurnIds.has(`facts:${task.id}:${ver}`);
+    return `
+      <section class="chat-plan-current ai-proposal-card" id="planEditor">
+        <header class="chat-plan-head">
+          <span class="chat-plan-title-group">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M3 5l1.5 1.5L7 4M3 11l1.5 1.5L7 10M3 17l1.5 1.5L7 16"/></svg>
+            <strong class="ai-proposal-badge">执行方案 v${ver}</strong>
+            <span class="chat-current-pill">当前</span>
+          </span>
+          <span class="chat-plan-head-right">
+            <span class="plan-card-tip"><span id="planSaveHint"></span></span>
+            <button class="chat-ghost-btn" id="editFirstStepBtn" type="button">✎ 编辑步骤</button>
+          </span>
+        </header>
+        <div class="ai-proposal-steps">
+          <div class="plan-step-list">
+            ${currentPlan.map((step, idx) => {
+              const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
+              return `
+                <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
+                  <span class="plan-step-badge">${idx + 1}</span>
+                  ${isEditing
+                    ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
+                    : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
+                  <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          <button class="plan-add-btn" id="addPlanStepBtn" type="button" ${planAtLimit ? 'disabled' : ''}>${planAtLimit ? `已达 ${MAX_PLAN_STEPS} 步上限` : '+ 添加步骤'}</button>
+        </div>
+        ${facts.length > 0 ? `
+          <details class="chat-facts-fold" data-raw-turn="${esc(`facts:${task.id}:${ver}`)}" ${factsOpen ? 'open' : ''}>
+            <summary><span class="origin-caret">▸</span>查看排查依据与代码定位（${facts.length}）</summary>
+            <ul class="chat-facts-list">
+              ${facts.map((f) => `<li>${formatRichInline(f)}</li>`).join('')}
+            </ul>
+          </details>
+        ` : ''}
+      </section>
+    `;
+  }
+
+  function renderPrDeliveryCardHtml(task) {
+    const pr = task.pr;
+    if (!pr) return '';
+    const expanded = state.expandedDiffIds.has(task.id);
+    const unverifiedHint = pr.isSimulated
+      ? '本地隔离分支演练提交，未推送远端仓库'
+      : '尚未联调线上/测试服真实环境，合并前请在 PR 页核对改动明细';
+    return `
+      <section class="chat-pr-card pr-card">
+        <div class="chat-pr-top">
+          <div class="chat-pr-title-row">
+            <span class="chat-pr-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5V9a3 3 0 0 0-3-3h-4m2.5-2.5L11 6l2.5 2.5"/></svg>
+            </span>
+            <strong class="chat-pr-num">PR #${esc(pr.number)}</strong>
+            <span class="chat-pr-status-pill">${pr.isSimulated ? '本地预览' : '待评审'}</span>
+            ${pr.url ? `<a class="btn btn-primary btn-sm chat-pr-open-btn" href="${esc(pr.url)}" target="_blank" rel="noreferrer">打开 PR ↗</a>` : ''}
+          </div>
+          <div class="chat-pr-branch-row">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><path d="M6 15.5V4"/><circle cx="18" cy="6" r="2.5"/><path d="M18 8.5c0 5.5-4.5 8-9.5 8"/></svg>
+            <span class="branch-code">${esc(pr.branch || task.branch || 'feat/task')} → ${esc(pr.baseBranch || 'main')}</span>
+            <button class="chat-icon-mini" id="copyBranchBtn" type="button" title="复制开发分支名">${ICON_COPY_MINI}</button>
+          </div>
+        </div>
+        <div class="chat-pr-files-bar">
+          <span>改动 <strong>${esc(pr.filesChanged ?? 0)}</strong> 个文件　<b class="diff-plus">+${esc(pr.insertions ?? 0)}</b> <b class="diff-minus">−${esc(pr.deletions ?? 0)}</b></span>
+          <button class="diff-toggle" id="toggleDiffBtn" type="button">${expanded ? '收起 Diff ▾' : '查看 Diff ▸'}</button>
+        </div>
+        ${expanded ? `<div class="diff-view chat-pr-diff">${esc(pr.diff || '暂无 Diff 内容')}</div>` : ''}
+        ${(() => {
+          const customHighlights = (Array.isArray(pr.highlights) ? pr.highlights : []).filter(
+            (h) => !/^(?:已完成隔离分支开发|自动验证：|未验证：|仅本地隔离分支提交)/.test(String(h || '').trim())
+          );
+          return customHighlights.length > 0
+            ? `<ul class="chat-pr-highlights">${customHighlights.slice(0, 3).map((h) => `<li>${esc(h)}</li>`).join('')}</ul>`
+            : '';
+        })()}
+        <div class="chat-pr-checks">
+          <div class="chat-check-ok">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m8 12.2 2.7 2.8 5.5-5.6"/></svg>
+            <span>${esc(pr.testSummary || '测试已完成')}</span>
+          </div>
+          <div class="chat-check-warn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v4.8l3 1.8"/></svg>
+            <span>${esc(unverifiedHint)}</span>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderSingleTurnHtml(task, item, idx, { latestPlanIdx = -1, latestDevIdx = -1 } = {}) {
+    const turnId = item.id || `turn-${idx}`;
+    const isFailed = item.kind === 'run_failed';
+    const isStopped = item.kind === 'run_stopped';
+    const engLabel = (item.engine || task.engine || 'AGY').toLowerCase() === 'codex' ? 'Codex' : 'AGY';
+    const clock = formatShortClock(item.ts);
+    const analysis = task.analysis || task.investigation;
+
+    if (item.role === 'user') {
+      let userText = String(item.summary || '').trim();
+      if (item.kind === 'analyze_request') {
+        const cleanNote = userText.replace(/^(?:只读排查：|发起 AI 只读查代码)/, '').trim();
+        userText = cleanNote || '只读定位根因，给出最小改动方案';
+      } else if (item.kind === 'develop_request') {
+        const vLabel = item.planVersion > 0 ? ` v${item.planVersion}` : '';
+        userText = `✓ 确认按方案${vLabel} 开发`;
+      } else if (isStopped) {
+        userText = '已手动中止本次执行';
+      }
+      return `<div class="chat-user-row"><div class="chat-user-msg conv-bubble">${esc(userText)}</div></div>`;
+    }
+
+    if (isFailed) {
+      return `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+          <div class="chat-ai-body">
+            <div class="conv-bubble is-error">${esc(item.summary || '执行失败')}</div>
+          </div>
+        </article>
+      `;
+    }
+
+    if (item.kind === 'develop_result') {
+      const isLatestPr = idx === latestDevIdx && task.pr;
+      const leadText = analysis?.headline
+        ? `已按方案${item.planVersion > 0 ? ` v${item.planVersion}` : ''} 完成隔离分支修改：${analysis.headline}`
+        : (item.summary || '已完成隔离分支开发并生成 PR。');
+      return `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+          <div class="chat-ai-body">
+            <p class="chat-ai-lead">${formatRichInline(leadText)}</p>
+            ${isLatestPr ? renderPrDeliveryCardHtml(task) : ''}
+          </div>
+        </article>
+      `;
+    }
+
+    if (item.kind === 'analysis_result') {
+      const ver = item.planVersion || 1;
+      const isCurrentActivePlan = idx === latestPlanIdx && task.status === 'plan_ready' && Boolean(analysis);
+      const detailsList = Array.isArray(item.details) ? item.details.filter(Boolean) : [];
+      if (isCurrentActivePlan) {
+        return `
+          <article class="chat-ai-turn">
+            <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+            <div class="chat-ai-body">
+              <p class="chat-ai-lead ai-proposal-conclusion-text">${formatRichInline(analysis.headline || item.summary || '')}</p>
+              ${renderPlanStepsCardHtml(task, analysis)}
+            </div>
+          </article>
+        `;
+      }
+      const oldOpen = state.expandedRawTurnIds.has(turnId);
+      const replacedHint = (task.planVersion || 1) > ver
+        ? `已被 v${task.planVersion} 替代`
+        : (task.status === 'pending_review' ? '已执行' : '');
+      return `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+          <div class="chat-ai-body">
+            <details class="chat-plan-old" data-raw-turn="${esc(turnId)}" ${oldOpen ? 'open' : ''}>
+              <summary>
+                <div class="chat-plan-old-head">
+                  <strong class="conv-bubble-title">${ver > 1 ? `方案 v${ver}` : `初版方案 v${ver}`}</strong>
+                  ${replacedHint ? `<small>${esc(replacedHint)}</small>` : ''}
+                  <span class="origin-caret chat-old-caret">▸</span>
+                </div>
+                <p>${formatRichInline(item.summary || '')}</p>
+              </summary>
+              ${detailsList.length > 0 ? `
+                <ol class="chat-plan-old-steps">
+                  ${detailsList.map((d) => `<li>${formatRichInline(d)}</li>`).join('')}
+                </ol>
+              ` : ''}
+            </details>
+          </div>
+        </article>
+      `;
+    }
+
+    return `
+      <article class="chat-ai-turn">
+        <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+        <div class="chat-ai-body"><p class="chat-ai-lead">${formatRichInline(item.summary || '')}</p></div>
+      </article>
+    `;
+  }
+
+  function renderConversationStreamHtml(task) {
     const cached = state.convCacheByTask[task.id];
     const items = normalizeConversationTimeline(task, cached?.items || []);
-    if (cached?.loading && items.length === 0) {
-      return `<div class="conv-empty-box">正在读取对话记录…</div>`;
-    }
-    if (items.length === 0) {
-      return `<div class="conv-empty-box">当前任务尚未产生 AI 对话记录。可在下方输入排查方向直接发送，或点击底部「让 AI 查代码给方案」。</div>`;
+    const analysis = task.analysis || task.investigation;
+    const isBusy = task.status === 'running' || task.status === 'queued';
+
+    if (items.length === 0 && !task.analysisReady && !task.pr && !isBusy && !task.highRisk) {
+      const isBugLike = task.shortType === 'Bug' || /报错|超时|异常|失败|不生效|白屏|崩溃/.test(`${task.title} ${task.summary || ''}`);
+      const quickPrompts = isBugLike
+        ? [
+            '只读定位根因，给出最小改动方案',
+            '重点排查接口超时与前端错误兜底',
+            '梳理相关调用链路，找出可能的失败点',
+          ]
+        : [
+            '只读梳理涉及的模块与接口，给出最小实施步骤',
+            '重点核对现有数据结构与边界兼容要求',
+            '列出需要改动的文件清单与回归测试点',
+          ];
+      return `
+        <section class="chat-starter">
+          <h3 class="chat-starter-title">${ICON_AI_SPARKLE}<span>想先从哪里查起？</span></h3>
+          <p class="chat-starter-desc">我会先只读查清代码原因并拟定方案，等你确认方案后再在独立分支改代码。</p>
+          <div class="chat-quick-list">
+            ${quickPrompts.map((p, idx) => `
+              <button class="chat-quick-prompt" type="button" data-quick-prompt="${esc(p)}">
+                <span class="chat-quick-ico">${idx === 0 ? '⌕' : idx === 1 ? '⚡' : '☰'}</span>
+                <span>${esc(p)}</span>
+                <span class="chat-quick-fill" aria-hidden="true">↙</span>
+              </button>
+            `).join('')}
+          </div>
+        </section>
+      `;
     }
 
     let latestPlanIdx = -1;
+    let latestDevIdx = -1;
     for (let i = items.length - 1; i >= 0; i -= 1) {
-      if (items[i].kind === 'analysis_result') {
-        latestPlanIdx = i;
-        break;
+      if (latestPlanIdx === -1 && items[i].kind === 'analysis_result') latestPlanIdx = i;
+      if (latestDevIdx === -1 && items[i].kind === 'develop_result') latestDevIdx = i;
+    }
+
+    if (task.status === 'pending_review' && task.pr && latestDevIdx > 0) {
+      let splitIdx = latestDevIdx;
+      if (items[latestDevIdx - 1]?.kind === 'develop_request') {
+        splitIdx = latestDevIdx - 1;
+      }
+      if (splitIdx >= 2) {
+        const priorItems = items.slice(0, splitIdx);
+        const tailItems = items.slice(splitIdx);
+        const priorRounds = Math.max(1, priorItems.filter((x) => x.role === 'assistant').length);
+        const histOpen = state.expandedHistoryTasks.has(task.id);
+        return `
+          <details class="chat-history-fold" data-history-fold="${esc(task.id)}" ${histOpen ? 'open' : ''}>
+            <summary>
+              <span class="chat-history-line"></span>
+              <span class="chat-history-label"><span class="origin-caret">▸</span>查看之前的 ${priorRounds} 轮对话</span>
+              <span class="chat-history-line"></span>
+            </summary>
+            <div class="chat-history-body">
+              ${priorItems.map((it, i) => renderSingleTurnHtml(task, it, i, { latestPlanIdx, latestDevIdx })).join('')}
+            </div>
+          </details>
+          <div class="chat-talk-list">
+            ${tailItems.map((it, i) => renderSingleTurnHtml(task, it, splitIdx + i, { latestPlanIdx, latestDevIdx })).join('')}
+          </div>
+        `;
       }
     }
 
-    return items.map((item, idx) => {
-      const turnId = item.id || `turn-${idx}`;
-      const isAssistant = item.role === 'assistant';
-      const isCorrection = item.kind === 'correction';
-      const isFailed = item.kind === 'run_failed';
-      const isStopped = item.kind === 'run_stopped';
-      const isCurrentPlan = idx === latestPlanIdx && (task.status === 'plan_ready' || task.analysisReady);
-      const engName = (item.engine || task.engine || 'AGY').toUpperCase();
-      const modelTag = formatModelShortBadge(
-        isAssistant ? '' : item.engine,
-        item.model,
-        item.reasoningEffort
-      );
-
-      let titleText = '系统事件';
-      if (isCorrection) {
-        titleText = '你 · 纠正 AI';
-      } else if (item.kind === 'analyze_request') {
-        titleText = '你 · 发起只读排查';
-      } else if (item.kind === 'develop_request') {
-        titleText = '你 · 确认隔离开发';
-      } else if (isStopped) {
-        titleText = '你 · 中止任务';
-      } else if (item.kind === 'analysis_result') {
-        const ver = item.planVersion || 1;
-        titleText = `${engName} · ${ver > 1 ? `更新为方案 v${ver}` : `生成初版方案 v${ver}`}`;
-      } else if (item.kind === 'develop_result') {
-        titleText = `${engName} · 隔离开发完成`;
-      } else if (isFailed) {
-        titleText = `${engName} · 执行异常`;
-      }
-
-      const bubbleCls = isCorrection
-        ? 'is-correction'
-        : (isFailed ? 'is-error' : (isAssistant ? 'is-assistant' : 'is-user'));
-      const railCls = isAssistant ? 'is-ai' : (isFailed ? 'is-err' : 'is-human');
-      const detailsList = Array.isArray(item.details) ? item.details.filter(Boolean) : [];
-      const rawText = String(item.rawOutput || '').trim();
-      const rawOpen = state.expandedRawTurnIds.has(turnId);
-
-      return `
-        <div class="conv-event">
-          <i class="conv-rail-icon ${railCls}" aria-hidden="true">${isAssistant ? ICON_AI_SPARKLE : ICON_PERSON_MINI}</i>
-          <div class="conv-bubble ${bubbleCls}">
-            <div class="conv-bubble-head">
-              <strong class="conv-bubble-title">${esc(titleText)}</strong>
-              ${isCurrentPlan ? `<span class="conv-current-tag"><i></i>当前方案</span>` : ''}
-              ${modelTag ? `<small class="conv-model-meta">${esc(modelTag)}</small>` : ''}
-              <time class="conv-time">${esc(formatShortClock(item.ts))}</time>
-            </div>
-            <div class="conv-bubble-body">${formatRichInline(item.summary || '')}</div>
-            ${detailsList.length > 0 && item.kind === 'analysis_result' ? `
-              <ol class="conv-step-mini-list">
-                ${detailsList.slice(0, 4).map((d) => `<li>${formatRichInline(d)}</li>`).join('')}
-              </ol>
-            ` : ''}
-            ${rawText ? `
-              <details class="conv-raw-details" data-raw-turn="${esc(turnId)}" ${rawOpen ? 'open' : ''}>
-                <summary>展开 AI 原始输出 ▸</summary>
-                <pre class="conv-raw-pre">${esc(rawText)}</pre>
-              </details>
-            ` : ''}
+    let html = `<div class="chat-talk-list">${items.map((it, i) => renderSingleTurnHtml(task, it, i, { latestPlanIdx, latestDevIdx })).join('')}</div>`;
+    if (task.status === 'plan_ready' && analysis && latestPlanIdx === -1) {
+      html += `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc((task.engine || 'AGY').toLowerCase() === 'codex' ? 'Codex' : 'AGY')}</strong></div>
+          <div class="chat-ai-body">
+            <p class="chat-ai-lead ai-proposal-conclusion-text">${formatRichInline(analysis.headline || '')}</p>
+            ${renderPlanStepsCardHtml(task, analysis)}
           </div>
-        </div>
+        </article>
       `;
-    }).join('');
+    } else if (task.status === 'pending_review' && task.pr && latestDevIdx === -1) {
+      html += renderPrDeliveryCardHtml(task);
+    }
+    return html;
   }
 
   function resolveTaskImageSrc(rawUrl) {
@@ -880,6 +1120,68 @@
     return data;
   }
 
+  const SEARCH_INPUT_IDS = new Set(['inboxSearchInput', 'dtSearchInput', 'boardSearch', 'archSearch']);
+
+  function isActiveSearchComposing() {
+    const el = state.imeComposingEl;
+    if (!el || !el.isConnected || document.activeElement !== el) {
+      state.imeComposing = false;
+      state.imeComposingEl = null;
+      return false;
+    }
+    return Boolean(state.imeComposing);
+  }
+
+  function bindComposingSearchInput(inputId, stateKey, rerenderFn) {
+    const el = document.getElementById(inputId);
+    if (!el) return;
+    let localComposing = false;
+    const applySearch = () => {
+      state[stateKey] = el.value;
+      state._pendingDetailRender = false;
+      const startPos = el.selectionStart;
+      const endPos = el.selectionEnd;
+      rerenderFn();
+      const next = document.getElementById(inputId);
+      if (next) {
+        next.focus();
+        try {
+          next.setSelectionRange(startPos, endPos);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    el.addEventListener('compositionstart', () => {
+      localComposing = true;
+      state.imeComposing = true;
+      state.imeComposingEl = el;
+    });
+    el.addEventListener('compositionend', () => {
+      localComposing = false;
+      if (state.imeComposingEl === el) {
+        state.imeComposing = false;
+        state.imeComposingEl = null;
+      }
+      applySearch();
+    });
+    el.addEventListener('blur', () => {
+      localComposing = false;
+      if (state.imeComposingEl === el) {
+        state.imeComposing = false;
+        state.imeComposingEl = null;
+      }
+      if (state._pendingDetailRender) {
+        state._pendingDetailRender = false;
+        renderDetail();
+      }
+    });
+    el.addEventListener('input', (e) => {
+      if (e.isComposing || localComposing) return;
+      applySearch();
+    });
+  }
+
   async function loadState(preserveSelection = true, { fromEvent = false, forceSettingsRender = false } = {}) {
     const data = await api('/api/state');
     if (data.version) {
@@ -918,9 +1220,11 @@
     if (protectSettingsDraft) {
       updateMacSettingsRowsInPlace();
     } else if (!inDrawerEdit || state.nav !== 'inbox') {
-      renderDetail();
+      renderDetail({ fromBackground: fromEvent });
+    } else if (isActiveSearchComposing()) {
+      state._pendingDetailRender = true;
     } else {
-      renderInboxBoard();
+      renderDetail({ fromBackground: fromEvent });
     }
     if (state.drawerTaskId && !inDrawerEdit) {
       renderDrawer();
@@ -939,7 +1243,12 @@
           renderDetail();
         } else {
           const azCard = document.getElementById('azSettingsCard');
-          if (azCard && !azCard.contains(document.activeElement)) {
+          const hasAzInputFocus = Boolean(
+            azCard &&
+            azCard.contains(document.activeElement) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+          );
+          if (azCard && !hasAzInputFocus) {
             azCard.innerHTML = renderAzureSettingsCardInner();
             bindAzureSettingsCardActions();
           }
@@ -1010,6 +1319,74 @@
     return levels
       .map((l) => `<option value="${esc(l.level)}" ${l.level === activeLevel ? 'selected' : ''}>${esc(l.label)}</option>`)
       .join('');
+  }
+
+  function isModelIdForEngine(engine, modelId) {
+    const id = String(modelId || '').trim();
+    if (!id) return false;
+    if (engine === 'codex') return !/^(?:gemini|claude)-/i.test(id);
+    if (engine === 'agy') return !/^(?:gpt-|o[134](?:-|$)|codex-)/i.test(id);
+    return true;
+  }
+
+  function inferFamilyAndLevelFromTask(engine, modelId, reasoningEffort) {
+    const cleanModel = String(modelId || '').trim();
+    if (!cleanModel || !isModelIdForEngine(engine, cleanModel)) {
+      return { familyId: '', level: '' };
+    }
+    const families = getEngineFamilies(engine);
+    for (const fam of families) {
+      const levels = Array.isArray(fam.levels) ? fam.levels : [];
+      if (engine === 'codex' && fam.id === cleanModel) {
+        const cleanEff = String(reasoningEffort || '').trim().toLowerCase();
+        const matchedLv = levels.find((l) => l.level === cleanEff);
+        return {
+          familyId: fam.id,
+          level: matchedLv ? matchedLv.level : (fam.defaultLevel || levels[0]?.level || ''),
+        };
+      }
+      const byModel = levels.find((l) => l.modelId === cleanModel);
+      if (byModel) {
+        return { familyId: fam.id, level: byModel.level };
+      }
+    }
+    return { familyId: '', level: '' };
+  }
+
+  function getTaskEffectiveSelection(task) {
+    const engine = state.engineDrafts[task.id] || task.engine || state.config?.defaultEngine || 'agy';
+    const cleanEng = engine === 'codex' ? 'codex' : 'agy';
+    let familyId = state.modelFamilyDrafts[task.id];
+    let level = state.modelLevelDrafts[task.id];
+    if (familyId === undefined) {
+      if (!state.engineDrafts[task.id] || state.engineDrafts[task.id] === task.engine) {
+        const inferred = inferFamilyAndLevelFromTask(cleanEng, task.model, task.reasoningEffort);
+        familyId = inferred.familyId;
+        if (level === undefined) level = inferred.level;
+      } else {
+        familyId = '';
+        level = '';
+      }
+    }
+    const resolved = resolveSelectedModelPayload(cleanEng, familyId || '', level || '');
+    let effectiveModel = resolved.model;
+    let effectiveEffort = resolved.reasoningEffort;
+    if (
+      !effectiveModel &&
+      state.modelFamilyDrafts[task.id] === undefined &&
+      (!state.engineDrafts[task.id] || state.engineDrafts[task.id] === task.engine) &&
+      isModelIdForEngine(cleanEng, task.model)
+    ) {
+      effectiveModel = task.model || '';
+      effectiveEffort = task.reasoningEffort || '';
+    }
+    return {
+      engine: cleanEng,
+      familyId: familyId || '',
+      level: level || '',
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort,
+    };
   }
 
   function resolveSelectedModelPayload(engine, familyId = '', level = '') {
@@ -1137,9 +1514,9 @@
     if (engineSelect) {
       engineSelect.onchange = () => {
         const nextEng = engineSelect.value === 'codex' ? 'codex' : 'agy';
-        task.engine = nextEng;
-        delete state.modelFamilyDrafts[task.id];
-        delete state.modelLevelDrafts[task.id];
+        state.engineDrafts[task.id] = nextEng;
+        state.modelFamilyDrafts[task.id] = '';
+        state.modelLevelDrafts[task.id] = '';
         delete state.modelDrafts[task.id];
         if (familySelect) {
           familySelect.innerHTML = renderModelFamilyOptions(nextEng, '');
@@ -1149,10 +1526,13 @@
     }
     if (familySelect) {
       familySelect.onchange = () => {
-        const curEng = engineSelect?.value === 'codex' ? 'codex' : (task.engine === 'codex' ? 'codex' : 'agy');
+        const curEng = engineSelect?.value === 'codex'
+          ? 'codex'
+          : ((state.engineDrafts[task.id] || task.engine || state.config?.defaultEngine) === 'codex' ? 'codex' : 'agy');
         const famId = familySelect.value;
+        state.engineDrafts[task.id] = curEng;
         state.modelFamilyDrafts[task.id] = famId;
-        delete state.modelLevelDrafts[task.id];
+        state.modelLevelDrafts[task.id] = '';
         syncLevelControl(curEng, famId, '');
         if (levelSelect) {
           state.modelLevelDrafts[task.id] = levelSelect.value;
@@ -1168,14 +1548,20 @@
     const repoSelect = q('#repoSelect');
     if (repoSelect) {
       repoSelect.onchange = async () => {
-        task.repoId = repoSelect.value;
+        const prevRepoId = task.repoId;
+        const nextRepoId = repoSelect.value;
+        task.repoId = nextRepoId;
         try {
           await api(`/api/tasks/${encodeURIComponent(task.id)}/repo`, {
             method: 'POST',
-            body: JSON.stringify({ repoId: repoSelect.value }),
+            body: JSON.stringify({ repoId: nextRepoId }),
           });
-          if (state.nav === 'inbox') renderInboxBoard();
+          delete state.planDrafts[task.id];
+          delete state.planDraftVersions[task.id];
+          await loadState(true);
         } catch (err) {
+          task.repoId = prevRepoId;
+          repoSelect.value = prevRepoId;
           toast(err.message, 'error');
         }
       };
@@ -1214,6 +1600,24 @@
         ? [...state.planDrafts[task.id]]
         : (Array.isArray(task.plan) ? [...task.plan] : []);
 
+      const editFirstBtn = q('#editFirstStepBtn');
+      if (editFirstBtn) {
+        editFirstBtn.onclick = () => {
+          state.editingPlanKey = `${task.id}:0`;
+          if (!Array.isArray(state.planDrafts[task.id])) {
+            state.planDrafts[task.id] = getCurrentPlan();
+            state.planDraftVersions[task.id] = task.planVersion || 1;
+          }
+          onReRender?.();
+          const input = root.querySelector('.plan-edit-input[data-plan-idx="0"]');
+          if (input) {
+            autoSizeTextarea(input);
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+          }
+        };
+      }
+
       // 阅读态点击某一步切入编辑态
       planEditor.querySelectorAll('[data-plan-edit]').forEach((viewEl) => {
         viewEl.onclick = () => {
@@ -1221,6 +1625,7 @@
           state.editingPlanKey = `${task.id}:${idx}`;
           if (!Array.isArray(state.planDrafts[task.id])) {
             state.planDrafts[task.id] = getCurrentPlan();
+            state.planDraftVersions[task.id] = task.planVersion || 1;
           }
           onReRender?.();
           const input = root.querySelector(`.plan-edit-input[data-plan-idx="${idx}"]`);
@@ -1232,7 +1637,7 @@
         };
       });
 
-      // 编辑态输入、失焦自动保存并切回阅读态
+      // 编辑态输入、失焦自动保存并切回阅读态（不打断抽屉内其他按钮点击或新聚焦输入框）
       planEditor.querySelectorAll('.plan-edit-input').forEach((ta) => {
         autoSizeTextarea(ta);
         const idx = Number(ta.dataset.planIdx);
@@ -1241,6 +1646,7 @@
           const steps = getCurrentPlan();
           steps[idx] = ta.value;
           state.planDrafts[task.id] = steps;
+          state.planDraftVersions[task.id] = task.planVersion || 1;
         });
         ta.addEventListener('keydown', (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -1253,11 +1659,29 @@
           const steps = getCurrentPlan();
           steps[idx] = ta.value;
           state.planDrafts[task.id] = steps;
+          state.planDraftVersions[task.id] = task.planVersion || 1;
           if (state.editingPlanKey === `${task.id}:${idx}`) {
             state.editingPlanKey = null;
           }
+          if (
+            nextEl &&
+            (nextEl.closest('#developBtn') || nextEl.closest('#analyzeBtn') || nextEl.closest('[data-plan-del]'))
+          ) {
+            return;
+          }
+          const movedToInteractiveInDrawer = Boolean(
+            nextEl &&
+            els.drawerPanel?.contains(nextEl) &&
+            nextEl.closest('button, summary, a, input, textarea, select, [data-plan-edit]')
+          );
           await persistPlanDraft(steps);
-          if (!nextEl || !nextEl.closest('[data-plan-del]')) {
+          const activeNow = document.activeElement;
+          const hasActiveDrawerField = Boolean(
+            activeNow &&
+            els.drawerPanel?.contains(activeNow) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeNow.tagName)
+          );
+          if (!movedToInteractiveInDrawer && !hasActiveDrawerField && !state.editingPlanKey) {
             onReRender?.();
           }
         });
@@ -1300,12 +1724,18 @@
       if (state.pendingAction) return;
       state.pendingAction = true;
       try {
-        const chosenEngine = q('#engineSelect')?.value || task.engine || 'agy';
-        const chosenFam = q('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
-        const chosenLv = q('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
-        const { model: chosenModel, reasoningEffort } = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+        const effSel = getTaskEffectiveSelection(task);
+        const chosenEngine = q('#engineSelect')?.value || effSel.engine;
+        const chosenFam = q('#modelFamilySelect')?.value ?? effSel.familyId;
+        const chosenLv = q('#modelLevelSelect')?.value ?? effSel.level;
+        const resolved = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+        const chosenModel = resolved.model || (chosenEngine === effSel.engine ? effSel.model : '');
+        const reasoningEffort = resolved.reasoningEffort || (chosenEngine === effSel.engine && !chosenFam ? effSel.reasoningEffort : '');
         const chosenRepo = q('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId;
-        const note = state.constraintDrafts[task.id] ?? task.constraintNote ?? '';
+        const composerText = q('#convInlineInput')?.value?.trim() || state.convInputDrafts[task.id]?.trim() || '';
+        const note = mode === 'analyze' && composerText
+          ? composerText
+          : (state.constraintDrafts[task.id] ?? task.constraintNote ?? '');
         const latestPlan = Array.isArray(state.planDrafts[task.id])
           ? state.planDrafts[task.id].map((s) => String(s || '').trim()).filter(Boolean)
           : (task.plan || []);
@@ -1329,6 +1759,12 @@
           body: JSON.stringify(payload),
         });
         delete state.planDrafts[task.id];
+        delete state.planDraftVersions[task.id];
+        delete state.engineDrafts[task.id];
+        if (mode === 'analyze') {
+          delete state.convInputDrafts[task.id];
+          delete state.convCacheByTask[task.id];
+        }
         if (r.queued) {
           toast(`当前并发已满，已加入排队（第 ${r.queuePosition || 1} 位），前序完成后自动启动`);
         } else {
@@ -1671,21 +2107,7 @@
       renderInboxBoard();
     };
 
-    const searchEl = document.getElementById('inboxSearchInput');
-    searchEl.addEventListener('input', () => {
-      state.inboxSearch = searchEl.value;
-      const pos = searchEl.selectionStart;
-      renderInboxBoard();
-      const next = document.getElementById('inboxSearchInput');
-      if (next) {
-        next.focus();
-        try {
-          next.setSelectionRange(pos, pos);
-        } catch {
-          // ignore
-        }
-      }
-    });
+    bindComposingSearchInput('inboxSearchInput', 'inboxSearch', renderInboxBoard);
 
     // 点击卡片打开右侧抽屉
     els.detailPane.querySelectorAll('[data-inbox-card]').forEach((card) => {
@@ -1718,17 +2140,19 @@
           return;
         }
         const targetRepoId = resolveTaskRepo(tk)?.id || tk.repoId;
+        const effSel = getTaskEffectiveSelection(tk);
         try {
           const r = await api(`/api/tasks/${encodeURIComponent(id)}/authorize`, {
             method: 'POST',
             body: JSON.stringify({
               mode: 'analyze',
-              engine: tk.engine || state.config?.defaultEngine || 'agy',
-              model: tk.model || '',
-              reasoningEffort: tk.reasoningEffort || '',
+              engine: effSel.engine,
+              model: effSel.model || '',
+              reasoningEffort: effSel.reasoningEffort || '',
               repoId: targetRepoId,
             }),
           });
+          delete state.engineDrafts[id];
           toast(r.queued ? `当前并发已满，已加入排队（第 ${r.queuePosition || 1} 位）` : '已启动 AI 只读查代码并拟定方案');
           await loadState(true);
         } catch (err) {
@@ -1795,7 +2219,9 @@
     els.drawerBackdrop.hidden = true;
     els.drawerPanel.classList.remove('drawer-wide');
     els.drawerPanel.innerHTML = '';
-    els.detailPane.querySelectorAll('.kanban-card.is-selected, .dt-row.is-selected').forEach((c) => c.classList.remove('is-selected'));
+    els.detailPane
+      .querySelectorAll('.kanban-card.is-selected, .dt-row.is-selected, .az-card.is-selected, .swim-pbi-cell.is-selected')
+      .forEach((c) => c.classList.remove('is-selected'));
   }
 
   function openDrawer(taskId, mode = 'sprint') {
@@ -1825,75 +2251,44 @@
     const st = statusInfo(task);
     const isAz = task.source === 'azure';
     const person = task.assignee || task.submitter || '未知';
-    const engineVal = task.engine || state.config?.defaultEngine || 'agy';
-    const draftNote = state.constraintDrafts[task.id] ?? task.constraintNote ?? '';
-    const analysis = task.analysis || task.investigation;
-    const isResultReady = task.status === 'plan_ready' || task.status === 'pending_review';
-    const activeTab = state.drawerTabByTask[task.id] === 'chat' ? 'chat' : 'plan';
-    const originStateKey = `${task.id}:${activeTab}`;
-    const defaultOriginOpen = activeTab === 'chat' ? false : !isResultReady;
+    const effSel = getTaskEffectiveSelection(task);
+    const engineVal = effSel.engine;
+    const isBusy = task.status === 'running' || task.status === 'queued';
+    const hasExistingResult = Boolean(task.analysisReady || (task.status === 'pending_review' && task.pr));
+    const isStarterStage = !hasExistingResult && !(task.conversationCount > 0) && !isBusy;
+
+    void ensureTaskConversationLoaded(task);
+
+    const stageBucket = isStarterStage ? 'start' : 'active';
+    const originStateKey = `${task.id}:${stageBucket}`;
     const originOpen = state.originOpenByTask[originStateKey] !== undefined
       ? Boolean(state.originOpenByTask[originStateKey])
-      : defaultOriginOpen;
+      : isStarterStage;
     const { allImages: originImages } = collectTaskImages(task);
-    const originImgHint = originImages.length > 0 ? `（含 ${originImages.length} 张截图）` : '';
-
-    // 异步确保对话记录已加载，使对话数角标与时间线实时准确
-    void ensureTaskConversationLoaded(task);
-    const turnCount = getTaskDisplayTurnCount(task);
+    const originImgBadge = originImages.length > 0
+      ? `<span class="chat-origin-pic-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/></svg>${originImages.length} 张截图</span>`
+      : '';
 
     const azSubType = task.shortType || 'Task';
     const srcChipHtml = isAz
       ? `<span class="src-badge ${azSubType === 'Bug' ? 'azure-bug' : 'azure'}">迭代 · ${esc(azSubType)}</span>`
       : `<span class="src-badge dingtalk">${ICON_DING_PLANE}<span>钉钉</span></span>`;
 
-    // 顶部一体化任务卡片：标题 + 精致分割线元信息行 + 可展开的原始需求
-    let tier1Html = `
-      <div class="drawer-task-card">
-        <div class="drawer-task-card-main">
-          <h2 class="drawer-hero-title">${esc(task.title)}</h2>
-          <div class="inbox-meta-strip">
-            ${renderPersonBadge(person)}
-            <span class="meta-v-sep"></span>
-            ${srcChipHtml}
-            <span class="meta-v-sep"></span>
-            <span class="inbox-repo-pick-wrap">${renderRepoPicker(task) || '<strong>未配置仓库</strong>'}</span>
-            ${task.sprintName ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label">${esc(task.sprintName)}</span>` : (task.parentTitle ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label" title="${esc(task.parentTitle)}">${esc(task.parentTitle)}</span>` : '')}
-          </div>
-        </div>
-        <details class="drawer-origin-inline" id="drawerOriginDetails" ${originOpen ? 'open' : ''}>
-          <summary>
-            <span class="drawer-origin-toggle-label"><span class="origin-caret">▸</span>原始需求${esc(originImgHint)}</span>
-            <button class="diff-toggle copy-inline-btn" id="copySummaryBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
-          </summary>
-          <div class="drawer-origin-body">${renderInboxOriginRichBody(task)}</div>
-        </details>
-      </div>
-    `;
-
-    const planTabLabel = task.planVersion > 0
-      ? `当前方案 v${task.planVersion}`
-      : (task.status === 'pending_review' ? '开发结果与 PR' : '当前方案');
-
-    tier1Html += `
-      <div class="drawer-view-tabs" id="drawerViewTabs" role="tablist">
-        <button type="button" role="tab" data-drawer-tab="plan" class="${activeTab === 'plan' ? 'is-active' : ''}">
-          ${ICON_AI_SPARKLE}
-          <span>${esc(planTabLabel)}</span>
-        </button>
-        <button type="button" role="tab" data-drawer-tab="chat" class="${activeTab === 'chat' ? 'is-active' : ''}">
-          ${ICON_CHAT_BUBBLE}
-          <span>对话记录 (${turnCount})</span>
-        </button>
-      </div>
-    `;
+    const headChipCls = task.status === 'pending_review'
+      ? 'is-done'
+      : (task.status === 'failed' || task.highRisk ? 'is-danger' : (task.status === 'plan_ready' ? 'is-plan' : (isBusy ? 'is-running' : 'is-todo')));
+    const issueIconHtml = isAz && azSubType === 'Bug'
+      ? `<svg class="chat-issue-ico is-bug" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="9" width="10" height="10" rx="5"/><path d="M9 9V7a3 3 0 0 1 6 0v2M4 13h3m10 0h3M5 7l2.5 2.5M19 7l-2.5 2.5M5 19l2.5-2.5M19 19l-2.5-2.5"/></svg>`
+      : (isAz
+        ? `<svg class="chat-issue-ico is-task" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.2 2.5 2.6 4.8-5.2"/></svg>`
+        : ICON_DING_PLANE);
 
     let statusAlertHtml = '';
     if (task.highRisk) {
-      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:14px">安全红线拦截：命中敏感操作（${esc((task.riskReasons || []).join('、'))}）。系统禁止 AI 自动执行或改库，请人工处理后点「结束」归档。</div>`;
+      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:12px">安全红线拦截：命中敏感操作（${esc((task.riskReasons || []).join('、'))}）。系统禁止 AI 自动执行或改库，请人工处理后点「结束」归档。</div>`;
     }
     if (task.externalNotice && task.status !== 'archived') {
-      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:14px">${esc(task.externalNotice)}</div>`;
+      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:12px">${esc(task.externalNotice)}</div>`;
     }
     if (task.status === 'running') {
       const startedIso = getRunningStartIso(task);
@@ -1918,226 +2313,205 @@
         task.failedWorktreePath && !(task.lastError || '').includes(task.failedWorktreePath)
       );
       statusAlertHtml += `
-        <div class="risk-banner" style="margin-bottom:14px">
+        <div class="risk-banner" style="margin-bottom:12px">
           ${mainMsg ? `<div>${esc(mainMsg)}</div>` : ''}
           ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止或归档时自动清理）</div>` : ''}
         </div>
       `;
     }
 
-    let tier2Html = statusAlertHtml;
-    if (activeTab === 'chat') {
-      const convDraft = state.convInputDrafts[task.id] ?? '';
-      const isBusy = task.status === 'running' || task.status === 'queued';
-      const hasExistingResult = Boolean(task.analysisReady || (task.status === 'pending_review' && task.pr));
-      tier2Html += `
-        <div class="conv-timeline-panel">
-          <div class="conv-timeline" id="convTimelineList">
-            ${renderConversationEventsHtml(task)}
-          </div>
-          ${!task.highRisk ? `
-            <div class="conv-inline-composer ${isBusy ? 'is-disabled' : ''}">
-              <input
-                id="convInlineInput"
-                type="text"
-                value="${esc(convDraft)}"
-                placeholder="${isBusy ? 'AI 正在后台处理中，请稍候…' : (hasExistingResult ? '继续补充要求或纠正 AI 方案…' : '输入补充排查方向，直接让 AI 只读查代码…')}"
-                ${isBusy ? 'disabled' : ''}
-                autocomplete="off"
-              />
-              <button class="conv-send-btn" id="convInlineSendBtn" type="button" ${isBusy ? 'disabled' : ''}>${hasExistingResult ? '发送重算' : '发送排查'}</button>
-            </div>
-          ` : ''}
-        </div>
-      `;
-    } else {
-      if (task.status === 'pending_review' && task.pr) {
-        const pr = task.pr;
-        const expanded = state.expandedDiffIds.has(task.id);
-        tier2Html += `
-          <div class="pr-card" style="margin-bottom:16px">
-            <div class="pr-card-top">
-              <div class="pr-card-left">
-                <span class="pr-num"><span class="status-dot dot-green"></span>PR #${esc(pr.number)} · ${esc(pr.status || 'Open')}</span>
-                <span class="branch-code">${esc(pr.branch)} → ${esc(pr.baseBranch || 'main')}</span>
-              </div>
-              <div class="pr-card-actions">
-                <button class="btn btn-secondary btn-sm" id="copyBranchBtn" type="button">复制分支</button>
-                ${pr.url ? `<a class="btn btn-secondary btn-sm" href="${esc(pr.url)}" target="_blank" rel="noreferrer" style="text-decoration:none">打开 PR ↗</a>` : ''}
-              </div>
-            </div>
-            <div class="pr-card-bottom">
-              <span>改动 ${esc(pr.filesChanged)} 个文件 (+${esc(pr.insertions)} / -${esc(pr.deletions)})</span>
-              <span>${esc(pr.testSummary || '测试完成')}</span>
-              <span>${pr.isSimulated ? '本地沙箱演练 PR' : '已推送 Azure PR'}</span>
-            </div>
-          </div>
-          <div class="drawer-tier-section">
-            <div class="section-head">
-              <span class="section-label">改动要点与未验证项</span>
-              <button class="diff-toggle" id="toggleDiffBtn" type="button">${expanded ? '收起 Diff ▾' : '展开 Diff ▸'}</button>
-            </div>
-            <ol class="plan-list">
-              ${(pr.highlights || []).map((h) => `<li>${esc(h)}</li>`).join('')}
-            </ol>
-            ${expanded ? `<div class="diff-view">${esc(pr.diff || '暂无 Diff 内容')}</div>` : ''}
-          </div>
-        `;
-      } else if (task.status === 'plan_ready' && analysis) {
-        const currentPlan = Array.isArray(state.planDrafts[task.id])
-          ? state.planDrafts[task.id]
-          : (Array.isArray(task.plan) ? [...task.plan] : []);
-        const planAtLimit = currentPlan.length >= MAX_PLAN_STEPS;
-        tier2Html += `
-          <div class="ai-proposal-card" id="planEditor">
-            <div class="ai-proposal-conclusion">
-              <div class="ai-proposal-conclusion-head">
-                <div class="plan-card-title-wrap">
-                  <span class="ai-proposal-badge">${ICON_AI_SPARKLE}<span>AI 核心结论</span></span>
-                  ${task.planVersion > 0 ? `<span class="plan-version-pill">v${task.planVersion}</span>` : ''}
-                </div>
-                <span class="plan-card-tip"><span id="planSaveHint"></span>点任意步骤可直接改</span>
-              </div>
-              <div class="ai-proposal-conclusion-text">${formatRichInline(analysis.headline)}</div>
-            </div>
-            <div class="ai-proposal-steps">
-              <div class="ai-proposal-steps-label">建议执行步骤</div>
-              <div class="plan-step-list">
-                ${currentPlan.map((step, idx) => {
-                  const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
-                  return `
-                    <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
-                      <span class="plan-step-badge">${idx + 1}</span>
-                      ${isEditing
-                        ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
-                        : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
-                      <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
-              <button class="plan-add-btn" id="addPlanStepBtn" type="button" ${planAtLimit ? 'disabled' : ''}>${planAtLimit ? `已达 ${MAX_PLAN_STEPS} 步上限` : '+ 添加步骤'}</button>
-            </div>
-          </div>
-          ${(analysis.facts || []).length > 0 ? `
-            <div class="drawer-tier-section">
-              <div class="section-head"><span class="section-label">代码位置与排查依据</span></div>
-              <ol class="plan-list">
-                ${(analysis.facts || []).map((f) => `<li>${formatRichInline(f)}</li>`).join('')}
-              </ol>
-            </div>
-          ` : ''}
-        `;
-      } else if (task.status !== 'running' && task.status !== 'queued' && task.status !== 'archived' && !task.highRisk) {
-        tier2Html += `
-          <div class="drawer-tier-section">
-            <div class="section-head"><span class="section-label">补充排查方向（可选）</span></div>
-            <textarea class="constraint-box" id="constraintInput" style="min-height:74px" placeholder="例如：重点看一下某页面、表名或接口...">${esc(draftNote)}</textarea>
-          </div>
-        `;
-      }
-    }
-
-    // 底部单行胶囊模型选择器 + 操作按钮
-    const iconCode = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>`;
-    const draftFamily = state.modelFamilyDrafts[task.id] ?? '';
-    const draftLevel = state.modelLevelDrafts[task.id] ?? '';
+    const draftFamily = effSel.familyId;
+    const draftLevel = effSel.level;
     const levelOptsHtml = renderModelLevelOptions(engineVal, draftFamily, draftLevel);
     const levelDisabled = !draftFamily || (levelOptsHtml.match(/<option/g) || []).length <= 1;
     const enginePicker = `
-      <div class="engine-picker-pills is-connected-capsule">
+      <div class="engine-picker-pills is-connected-capsule chat-model-capsule">
         <div class="picker-pill">
-          <select class="picker-pill-select" id="engineSelect" aria-label="选择执行引擎">
+          <select class="picker-pill-select" id="engineSelect" aria-label="选择执行引擎" ${isBusy ? 'disabled' : ''}>
             <option value="agy" ${engineVal === 'agy' ? 'selected' : ''}>AGY</option>
             <option value="codex" ${engineVal === 'codex' ? 'selected' : ''}>Codex</option>
           </select>
-          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
         </div>
         <span class="picker-capsule-sep"></span>
         <div class="picker-pill">
-          <select class="picker-pill-select picker-pill-family" id="modelFamilySelect" aria-label="选择模型">
+          <select class="picker-pill-select picker-pill-family" id="modelFamilySelect" aria-label="选择模型" ${isBusy ? 'disabled' : ''}>
             ${renderModelFamilyOptions(engineVal, draftFamily)}
           </select>
-          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
         </div>
         <span class="picker-capsule-sep"></span>
-        <div class="picker-pill ${levelDisabled ? 'is-disabled' : ''}">
-          <select class="picker-pill-select picker-pill-level" id="modelLevelSelect" aria-label="选择思考强度" ${levelDisabled ? 'disabled' : ''}>
+        <div class="picker-pill ${levelDisabled || isBusy ? 'is-disabled' : ''}">
+          <select class="picker-pill-select picker-pill-level" id="modelLevelSelect" aria-label="选择思考强度" ${levelDisabled || isBusy ? 'disabled' : ''}>
             ${levelOptsHtml}
           </select>
-          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
         </div>
       </div>
     `;
 
-    let footerLeft = enginePicker;
-    let footerActions = '';
+    let decisionHtml = '';
     if (task.status === 'queued') {
-      footerLeft = `<span class="footer-hint">排队中，关闭抽屉不影响队列</span>`;
-      footerActions = `<button class="btn btn-secondary" id="stopBtn" type="button">取消排队</button>`;
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip"><span class="status-dot dot-indigo"></span>排队等待中，关闭抽屉不影响队列</span>
+          <div class="chat-decision-actions"><button class="btn btn-secondary btn-sm" id="stopBtn" type="button">取消排队</button></div>
+        </div>
+      `;
     } else if (task.status === 'running') {
-      footerLeft = `<span class="footer-hint">后台执行中，关闭抽屉不影响运行</span>`;
-      footerActions = `<button class="btn btn-danger" id="stopBtn" type="button">中止任务</button>`;
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip"><span class="status-dot dot-indigo"></span>后台执行中，关闭抽屉不影响运行</span>
+          <div class="chat-decision-actions"><button class="btn btn-danger btn-sm" id="stopBtn" type="button">中止任务</button></div>
+        </div>
+      `;
     } else if (task.highRisk) {
-      footerLeft = `<span class="footer-hint">高风险红线拦截</span>`;
-      footerActions = `
-        <button class="btn btn-secondary" id="removeInboxBtn" type="button">移出待办</button>
-        <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip">高风险红线拦截，仅支持人工处理后归档</span>
+          <div class="chat-decision-actions">
+            <button class="btn btn-secondary btn-sm" id="removeInboxBtn" type="button">移出待办</button>
+            <button class="btn btn-secondary btn-sm" id="finishBtn" type="button">结束</button>
+          </div>
+        </div>
       `;
     } else if (task.status === 'plan_ready') {
-      footerActions = `
-        <button class="btn btn-primary" id="developBtn" type="button">确认开发</button>
-        <button class="btn btn-secondary" id="correctBtn" type="button">纠正 AI</button>
-        <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
+      const verSuffix = task.planVersion > 0 ? ` v${task.planVersion}` : '';
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><path d="M6 15.5V4"/><circle cx="18" cy="6" r="2.5"/><path d="M18 8.5c0 5.5-4.5 8-9.5 8"/></svg>
+            <span>将在独立分支开发</span>
+          </span>
+          <div class="chat-decision-actions">
+            <button class="chat-ghost-btn" id="finishBtn" type="button">结束</button>
+            <button class="btn btn-primary btn-sm" id="developBtn" type="button">✓ 确认开发${esc(verSuffix)}</button>
+          </div>
+        </div>
       `;
     } else if (task.status === 'pending_review') {
-      footerActions = `
-        <button class="btn btn-primary" id="finishBtn" type="button">确认完成</button>
-        <button class="btn btn-secondary" id="correctBtn" type="button">纠正 AI</button>
-        <button class="btn btn-secondary" id="endBtn" type="button">结束</button>
-      `;
-    } else {
-      footerActions = `
-        <button class="btn btn-primary" id="analyzeBtn" type="button">${iconCode} ${task.status === 'failed' ? '重新查代码' : '查代码给方案'}</button>
-        <button class="btn btn-secondary" id="removeInboxBtn" type="button">移出待办</button>
-        <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>
+            <span>确认完成后归档，PR 保持开放</span>
+          </span>
+          <div class="chat-decision-actions">
+            <button class="btn btn-secondary btn-sm" id="finishBtn" type="button">✓ 确认完成</button>
+          </div>
+        </div>
       `;
     }
 
-    const headChipCls = task.status === 'pending_review'
-      ? 'is-done'
-      : (task.status === 'failed' || task.highRisk ? 'is-danger' : (task.status === 'plan_ready' ? 'is-plan' : 'is-running'));
+    const convDraft = state.convInputDrafts[task.id] ?? (!hasExistingResult ? (state.constraintDrafts[task.id] ?? task.constraintNote ?? '') : '');
+    const hasDraftText = Boolean(String(convDraft || '').trim());
+    const composerPlaceholder = isBusy
+      ? 'AI 正在后台处理中，请稍候…'
+      : (task.status === 'pending_review'
+        ? `还需要改哪里？给 PR${task.pr?.number ? ` #${task.pr.number}` : ''} 追加修订要求…`
+        : (hasExistingResult
+          ? '继续补充要求，或告诉我哪里需要调整…'
+          : '想重点查什么？留空可直接按卡片需求排查…'));
+    const dockCaption = task.status === 'pending_review'
+      ? '发送后先生成修订方案'
+      : (hasExistingResult ? '发送后将更新方案' : '只读排查');
 
-    const scrollSnap = snapshotDrawerScroll(`inbox:${task.id}:${activeTab}`);
+    const scrollSnap = snapshotDrawerScroll(`inbox:${task.id}`);
     els.drawerPanel.innerHTML = `
-      <div class="drawer-head">
-        <div class="drawer-head-left">
-          <strong class="drawer-head-id">${esc(task.id)}</strong>
+      <header class="chat-identity">
+        <div class="chat-toolbar">
+          <button class="chat-issue-id" id="copyTaskIdBtn" type="button" title="点击复制卡片编号">
+            ${issueIconHtml}
+            <strong>${esc(task.id)}</strong>
+          </button>
           <span class="kanban-state-chip ${headChipCls}">${esc(st.text)}</span>
+          <div class="chat-toolbar-right">
+            ${task.webUrl ? `<a class="chat-icon-btn" href="${esc(task.webUrl)}" target="_blank" rel="noreferrer" title="在原平台打开">↗</a>` : ''}
+            ${!isBusy && !task.highRisk ? `
+              <details class="chat-more-menu" id="chatMoreMenu">
+                <summary class="chat-icon-btn" title="更多操作" aria-label="更多操作">···</summary>
+                <div class="chat-more-popover">
+                  <button type="button" id="removeInboxBtn">移出待办</button>
+                  <button type="button" class="is-danger" id="endBtn">直接结束归档</button>
+                </div>
+              </details>
+            ` : ''}
+            <span class="meta-v-sep"></span>
+            <button class="drawer-close" id="drawerCloseBtn" type="button" title="关闭（Esc）">×</button>
+          </div>
         </div>
-        <button class="drawer-close" id="drawerCloseBtn" type="button" title="关闭（Esc）">×</button>
-      </div>
-      <div class="drawer-body">
-        ${tier1Html}
-        ${tier2Html}
-      </div>
-      <div class="drawer-footer">
-        <div class="drawer-footer-wrap is-single-line">
-          <div class="footer-left">${footerLeft}</div>
-          <div class="footer-actions">${footerActions}</div>
+        <h2 class="drawer-hero-title">${esc(task.title)}</h2>
+        <div class="inbox-meta-strip">
+          ${renderPersonBadge(person)}
+          <span class="meta-v-sep"></span>
+          ${srcChipHtml}
+          <span class="meta-v-sep"></span>
+          <span class="inbox-repo-pick-wrap">${renderRepoPicker(task) || '<strong>未配置仓库</strong>'}</span>
+          ${task.sprintName ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label">${esc(task.sprintName)}</span>` : (task.parentTitle ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label" title="${esc(task.parentTitle)}">${esc(task.parentTitle)}</span>` : '')}
+        </div>
+      </header>
+
+      <div class="drawer-body chat-stream">
+        <details class="chat-origin drawer-origin-inline" id="drawerOriginDetails" ${originOpen ? 'open' : ''}>
+          <summary>
+            <span class="drawer-origin-toggle-label">
+              <span class="origin-caret">▸</span>
+              <strong>原始需求</strong>
+              ${originImgBadge}
+            </span>
+            <button class="diff-toggle copy-inline-btn" id="copySummaryBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
+          </summary>
+          <div class="drawer-origin-body">${renderInboxOriginRichBody(task)}</div>
+        </details>
+
+        ${statusAlertHtml}
+
+        <div class="chat-stream-content" id="convTimelineList">
+          ${renderConversationStreamHtml(task)}
         </div>
       </div>
+
+      <footer class="chat-dock drawer-footer ${!hasExistingResult ? 'is-starter-dock' : ''}">
+        <div class="chat-composer ${isBusy ? 'is-disabled' : ''}">
+          ${decisionHtml}
+          ${!task.highRisk ? `
+            <div class="chat-compose-area">
+              <textarea
+                id="convInlineInput"
+                class="chat-compose-textarea ${!hasExistingResult ? 'is-starter-ta' : ''}"
+                rows="1"
+                placeholder="${esc(composerPlaceholder)}"
+                ${isBusy ? 'disabled' : ''}
+              >${esc(convDraft)}</textarea>
+              <div class="chat-compose-tools">
+                ${enginePicker}
+                ${!hasExistingResult
+                  ? `<button class="btn btn-primary btn-sm chat-send-pill" id="analyzeBtn" type="button" ${isBusy ? 'disabled' : ''}><span>${task.status === 'failed' ? '重新排查' : '开始排查'}</span><span aria-hidden="true">↑</span></button>`
+                  : `<button class="chat-send-round ${hasDraftText ? 'is-ready' : ''}" id="convInlineSendBtn" type="button" ${isBusy || !hasDraftText ? 'disabled' : ''} title="${esc(dockCaption)}" aria-label="发送">↑</button>`}
+              </div>
+            </div>
+          ` : ''}
+        </div>
+        ${!task.highRisk ? `
+          <div class="chat-dock-hints">
+            <span>${esc(dockCaption)}</span>
+            <span class="chat-kbd-hint"><kbd>↵ 发送</kbd><kbd>⇧↵ 换行</kbd></span>
+          </div>
+        ` : ''}
+      </footer>
     `;
 
     els.drawerBackdrop.hidden = false;
     restoreDrawerScroll(scrollSnap);
     els.drawerPanel.querySelector('#drawerCloseBtn').onclick = closeDrawer;
+
+    const copyIdBtn = els.drawerPanel.querySelector('#copyTaskIdBtn');
+    if (copyIdBtn) {
+      copyIdBtn.onclick = async () => {
+        const ok = await copyText(task.id);
+        toast(ok ? `已复制编号 ${task.id}` : '复制失败', ok ? 'info' : 'error');
+      };
+    }
 
     const originDetails = els.drawerPanel.querySelector('#drawerOriginDetails');
     if (originDetails) {
@@ -2146,81 +2520,76 @@
       });
     }
 
-    els.drawerPanel.querySelectorAll('[data-drawer-tab]').forEach((tabBtn) => {
-      tabBtn.onclick = () => {
-        const nextTab = tabBtn.dataset.drawerTab === 'chat' ? 'chat' : 'plan';
-        if (state.drawerTabByTask[task.id] !== nextTab) {
-          state.drawerTabByTask[task.id] = nextTab;
-          renderInboxDrawer(task);
-        }
-      };
-    });
-
     bindRawTurnToggles(els.drawerPanel);
 
     const convInput = els.drawerPanel.querySelector('#convInlineInput');
     const convSendBtn = els.drawerPanel.querySelector('#convInlineSendBtn');
+    const syncComposerAppearance = () => {
+      if (!convInput) return;
+      convInput.style.height = 'auto';
+      convInput.style.height = `${Math.min(132, convInput.scrollHeight)}px`;
+      state.convInputDrafts[task.id] = convInput.value;
+      if (!hasExistingResult) {
+        state.constraintDrafts[task.id] = convInput.value;
+      }
+      if (convSendBtn && !isBusy) {
+        const ready = Boolean(convInput.value.trim());
+        convSendBtn.disabled = !ready;
+        convSendBtn.classList.toggle('is-ready', ready);
+      }
+    };
     if (convInput) {
-      convInput.addEventListener('input', () => {
-        state.convInputDrafts[task.id] = convInput.value;
-      });
+      syncComposerAppearance();
+      convInput.addEventListener('input', syncComposerAppearance);
     }
+
     const submitInlineConversation = async () => {
       if (!convInput || convInput.disabled || state.pendingAction) return;
       const text = convInput.value.trim();
-      if (!text) {
-        toast('请先输入补充要求或纠正意见', 'error');
+      if (hasExistingResult && !text) {
+        toast('请先输入补充要求或调整意见', 'error');
         convInput.focus();
         return;
       }
-      const chosenEngine = els.drawerPanel.querySelector('#engineSelect')?.value || task.engine || 'agy';
-      const chosenFam = els.drawerPanel.querySelector('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
-      const chosenLv = els.drawerPanel.querySelector('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
-      const { model, reasoningEffort } = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
-      const chosenRepo = els.drawerPanel.querySelector('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId;
-      const hasExistingResult = Boolean(task.analysisReady || (task.status === 'pending_review' && task.pr));
-      if (!hasExistingResult && (state.config?.repos || []).length === 0) {
-        toast('请先在「设置 → 本地仓库映射」添加至少一个项目仓库', 'error');
-        return;
+      if (!hasExistingResult) {
+        const analyzeTrigger = els.drawerPanel.querySelector('#analyzeBtn');
+        if (analyzeTrigger) {
+          analyzeTrigger.click();
+          return;
+        }
       }
+      const curSel = getTaskEffectiveSelection(task);
+      const chosenEngine = els.drawerPanel.querySelector('#engineSelect')?.value || curSel.engine;
+      const chosenFam = els.drawerPanel.querySelector('#modelFamilySelect')?.value ?? curSel.familyId;
+      const chosenLv = els.drawerPanel.querySelector('#modelLevelSelect')?.value ?? curSel.level;
+      const resolved = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+      const model = resolved.model || (chosenEngine === curSel.engine ? curSel.model : '');
+      const reasoningEffort = resolved.reasoningEffort || (chosenEngine === curSel.engine && !chosenFam ? curSel.reasoningEffort : '');
+      const chosenRepo = els.drawerPanel.querySelector('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId;
 
       state.pendingAction = true;
       if (convSendBtn) convSendBtn.disabled = true;
       try {
-        if (hasExistingResult) {
-          const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/correct`, {
-            method: 'POST',
-            body: JSON.stringify({
-              feedback: text,
-              engine: chosenEngine,
-              model,
-              reasoningEffort,
-              repoId: chosenRepo,
-            }),
-          });
-          delete state.convInputDrafts[task.id];
-          delete state.convCacheByTask[task.id];
-          toast(
-            r.mode === 'revise_pr'
-              ? '已记录修改要求并生成修订方案'
-              : (r.queued ? `已加入队列（第 ${r.queuePosition || 1} 位）等待重算` : '已发送纠正意见，AI 正在重新查代码给方案')
-          );
-        } else {
-          const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/authorize`, {
-            method: 'POST',
-            body: JSON.stringify({
-              mode: 'analyze',
-              constraintNote: text,
-              engine: chosenEngine,
-              model,
-              reasoningEffort,
-              repoId: chosenRepo,
-            }),
-          });
-          delete state.convInputDrafts[task.id];
-          delete state.convCacheByTask[task.id];
-          toast(r.queued ? `已加入队列（第 ${r.queuePosition || 1} 位）` : '已发起 AI 只读查代码');
-        }
+        const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/correct`, {
+          method: 'POST',
+          body: JSON.stringify({
+            feedback: text,
+            engine: chosenEngine,
+            model,
+            reasoningEffort,
+            repoId: chosenRepo,
+          }),
+        });
+        delete state.convInputDrafts[task.id];
+        delete state.convCacheByTask[task.id];
+        delete state.planDrafts[task.id];
+        delete state.planDraftVersions[task.id];
+        delete state.engineDrafts[task.id];
+        toast(
+          r.mode === 'revise_pr'
+            ? '已生成 PR 修订方案，核对步骤后点「确认开发」即可更新 PR'
+            : (r.queued ? `已加入队列（第 ${r.queuePosition || 1} 位）等待重算` : '已发送调整要求，AI 正在重新查代码更新方案')
+        );
         await loadState(true);
       } catch (err) {
         toast(err.message, 'error');
@@ -2232,7 +2601,7 @@
     if (convSendBtn) convSendBtn.onclick = submitInlineConversation;
     if (convInput) {
       convInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.isComposing) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !state.imeComposing) {
           e.preventDefault();
           submitInlineConversation();
         }
@@ -2490,21 +2859,7 @@
       };
     });
 
-    const searchEl = document.getElementById('dtSearchInput');
-    searchEl.addEventListener('input', () => {
-      state.dtSearch = searchEl.value;
-      const pos = searchEl.selectionStart;
-      renderDingTalkPage();
-      const next = document.getElementById('dtSearchInput');
-      if (next) {
-        next.focus();
-        try {
-          next.setSelectionRange(pos, pos);
-        } catch {
-          // ignore
-        }
-      }
-    });
+    bindComposingSearchInput('dtSearchInput', 'dtSearch', renderDingTalkPage);
 
     els.detailPane.querySelectorAll('[data-dt-row]').forEach((row) => {
       const id = row.dataset.dtRow;
@@ -2964,10 +3319,9 @@
       // 当前/未来迭代保持「已完成即归档隐藏」；历史迭代（上一迭代）保留已完成卡片在「完成」列供复盘查看
       if (!isPastSprint && (t.status === 'archived' || t.azureCompleted)) return false;
       if (!activeSprint && t.sprintId) return false;
+      if (t.inCurrentSprint === false) return false;
       if (curSprintId && t.sprintId) {
         if (String(t.sprintId).trim() !== curSprintId) return false;
-      } else if (t.inCurrentSprint === false) {
-        return false;
       }
       const tOrg = String(t.organization || '').trim().replace(/\/+$/, '').toLowerCase();
       if (curSprintOrg && tOrg && tOrg !== curSprintOrg) return false;
@@ -3158,16 +3512,7 @@
       state.sprintAssignee = e.target.value;
       renderSprintBoard();
     };
-    const boardSearch = document.getElementById('boardSearch');
-    boardSearch.addEventListener('input', () => {
-      state.sprintSearch = boardSearch.value;
-      renderSprintBoard();
-      const input = document.getElementById('boardSearch');
-      if (input) {
-        input.focus();
-        input.setSelectionRange(input.value.length, input.value.length);
-      }
-    });
+    bindComposingSearchInput('boardSearch', 'sprintSearch', renderSprintBoard);
 
     // 点击卡片打开右侧抽屉
     els.detailPane.querySelectorAll('[data-drawer-id]').forEach((el) => {
@@ -3646,7 +3991,7 @@
       ? `${dt.approverUserName}（${dt.approverUserId}）`
       : (dt.approverUserId || '');
     const statusLabel = isLoggedIn
-      ? `已登录：${whoLabel}${st.connected ? (isPolling ? ' · 轮询中' : ' · 已连接') : ' · 已暂停轮询'}`
+      ? `已登录：${whoLabel}${st.connected ? (isPolling ? ' · 轮询中' : ' · Stream 纯推送已连接（0 轮询）') : ' · 已暂停同步'}`
       : (st.oauthInProgress
         ? '等待浏览器完成钉钉扫码授权…'
         : (hasTeamCreds ? '团队凭证已就绪，请绑定你的钉钉账号' : '尚未登录（请先粘贴团队接入码）'));
@@ -3727,7 +4072,7 @@
               <label>同步方式</label>
               <select id="dtSyncMode">
                 <option value="polling" ${isPolling ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
-                <option value="stream" ${dt.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
+                <option value="stream" ${dt.syncMode === 'stream' ? 'selected' : ''}>Stream 纯实时推送（0 定时轮询 · 省 99% API 额度，仅限新建专用应用）</option>
               </select>
             </div>
             <div class="field" style="grid-column:1 / -1">
@@ -4324,16 +4669,7 @@
           renderSettingsPage();
         };
       });
-      const archSearch = document.getElementById('archSearch');
-      archSearch.addEventListener('input', () => {
-        state.archiveSearch = archSearch.value;
-        renderSettingsPage();
-        const el = document.getElementById('archSearch');
-        if (el) {
-          el.focus();
-          el.setSelectionRange(el.value.length, el.value.length);
-        }
-      });
+      bindComposingSearchInput('archSearch', 'archiveSearch', renderSettingsPage);
       els.detailPane.querySelectorAll('[data-unarchive-id]').forEach((b) => {
         b.onclick = async () => {
           await api(`/api/tasks/${encodeURIComponent(b.dataset.unarchiveId)}/unarchive`, { method: 'POST' });
@@ -4641,12 +4977,42 @@
     }
   }
 
-  function renderDetail() {
-    if (state.nav === 'inbox') return renderInboxBoard();
-    if (state.nav === 'dingtalk') return renderDingTalkPage();
-    if (state.nav === 'settings') return renderSettingsPage();
-    if (state.nav === 'sprint') return renderSprintBoard();
-    return renderInboxBoard();
+  function renderDetail({ fromBackground = false } = {}) {
+    if (fromBackground && isActiveSearchComposing()) {
+      state._pendingDetailRender = true;
+      return;
+    }
+    const activeEl = document.activeElement;
+    const preserveSearchFocus =
+      fromBackground && activeEl && SEARCH_INPUT_IDS.has(activeEl.id)
+        ? {
+            id: activeEl.id,
+            value: activeEl.value,
+            start: activeEl.selectionStart,
+            end: activeEl.selectionEnd,
+          }
+        : null;
+    state._pendingDetailRender = false;
+    if (state.nav === 'inbox') renderInboxBoard();
+    else if (state.nav === 'dingtalk') renderDingTalkPage();
+    else if (state.nav === 'settings') renderSettingsPage();
+    else if (state.nav === 'sprint') renderSprintBoard();
+    else renderInboxBoard();
+
+    if (preserveSearchFocus) {
+      const next = document.getElementById(preserveSearchFocus.id);
+      if (next) {
+        if (next.value !== preserveSearchFocus.value) {
+          next.value = preserveSearchFocus.value;
+        }
+        next.focus();
+        try {
+          next.setSelectionRange(preserveSearchFocus.start, preserveSearchFocus.end);
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   function render() {
@@ -4681,6 +5047,10 @@
 
   // 抽屉内任意缩略图点击弹大图 + 图片加载失败优雅降级（不依赖内联事件处理器）
   els.drawerPanel.addEventListener('click', (e) => {
+    const moreMenu = els.drawerPanel.querySelector('#chatMoreMenu[open]');
+    if (moreMenu && !moreMenu.contains(e.target)) {
+      moreMenu.removeAttribute('open');
+    }
     const picBtn = e.target.closest?.('[data-lightbox-src]');
     if (!picBtn || picBtn.disabled) return;
     e.preventDefault();
@@ -4782,7 +5152,12 @@
             renderDetail();
           } else {
             const azCard = document.getElementById('azSettingsCard');
-            if (azCard && !azCard.contains(document.activeElement)) {
+            const hasAzInputFocus = Boolean(
+              azCard &&
+              azCard.contains(document.activeElement) &&
+              ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+            );
+            if (azCard && (!hasAzInputFocus || (!wasLoggedIn && nextAz.loggedIn))) {
               azCard.innerHTML = renderAzureSettingsCardInner();
               bindAzureSettingsCardActions();
             }

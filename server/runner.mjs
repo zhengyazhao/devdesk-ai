@@ -3,7 +3,8 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WORKTREES_DIR, appendTaskConversation } from './store.mjs';
-import { createAzurePullRequest } from './azure.mjs';
+import { createAzurePullRequest, parseAzureGitRemoteUrl } from './azure.mjs';
+import { isModelCompatibleWithEngine } from './models.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,9 +30,9 @@ function sanitizeReasoningEffort(raw) {
 
 function resolveEffectiveModel(engine, mode, explicitModel, cfg) {
   const fromParam = sanitizeModel(explicitModel);
-  if (fromParam) return fromParam;
+  if (fromParam && isModelCompatibleWithEngine(engine, fromParam)) return fromParam;
   const fromCfg = sanitizeModel(cfg?.defaultModels?.[engine]);
-  if (fromCfg) return fromCfg;
+  if (fromCfg && isModelCompatibleWithEngine(engine, fromCfg)) return fromCfg;
   if (engine === 'agy') {
     return mode === 'develop' ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium';
   }
@@ -222,7 +223,7 @@ async function preSearchRepoFiles(gitRoots, task, maxFiles = 25) {
       try {
         const { stdout } = await execFileAsync(
           'git',
-          ['grep', '-l', '-i', '-F', '--', kw],
+          ['-c', 'core.quotepath=false', 'grep', '-l', '-i', '-F', '--', kw],
           { cwd: root, timeout: 5000, maxBuffer: 2 * 1024 * 1024 }
         );
         const hits = stdout.split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 60);
@@ -246,7 +247,7 @@ async function preSearchRepoFiles(gitRoots, task, maxFiles = 25) {
 
 async function listRepoFiles(repoPath, maxFiles = 40) {
   try {
-    const out = await runGit(repoPath, ['ls-files']);
+    const out = await runGit(repoPath, ['-c', 'core.quotepath=false', 'ls-files']);
     return out
       .split('\n')
       .map((s) => s.trim())
@@ -615,8 +616,75 @@ function extractSection(text, sectionName) {
   return m ? m[1].trim() : '';
 }
 
-function parseAnalysisOutput(raw, task) {
+function tryParseStructuredAnalysisJson(text) {
+  const src = String(text || '').trim();
+  if (!src) return null;
+  const candidates = [];
+  const fenceMatch = src.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/i);
+  if (fenceMatch) candidates.push(fenceMatch[1]);
+  if (src.startsWith('{') && src.endsWith('}')) candidates.push(src);
+  const firstBrace = src.indexOf('{');
+  const lastBrace = src.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(src.slice(firstBrace, lastBrace + 1));
+  }
+  for (const cand of candidates) {
+    try {
+      const obj = JSON.parse(cand);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+      const hasKnownField = ['conclusion', 'headline', 'summary', 'facts', 'locations', 'evidence', 'steps', 'plan', 'planSteps']
+        .some((k) => Object.prototype.hasOwnProperty.call(obj, k));
+      if (hasKnownField) return obj;
+    } catch {
+      // ignore non-JSON candidate
+    }
+  }
+  return null;
+}
+
+export function parseAnalysisOutput(raw, task = { title: '' }) {
   const clean = String(raw || '').trim();
+  const structured = tryParseStructuredAnalysisJson(clean);
+  if (structured) {
+    const rawHeadline = String(
+      structured.conclusion || structured.headline || structured.summary || ''
+    ).trim();
+    const rawFacts = Array.isArray(structured.facts)
+      ? structured.facts
+      : (Array.isArray(structured.locations)
+        ? structured.locations
+        : (Array.isArray(structured.evidence) ? structured.evidence : []));
+    const rawSteps = Array.isArray(structured.steps)
+      ? structured.steps
+      : (Array.isArray(structured.plan)
+        ? structured.plan
+        : (Array.isArray(structured.planSteps) ? structured.planSteps : []));
+    const headline = rawHeadline || '已完成只读代码排查，详见执行方案。';
+    const facts = rawFacts
+      .map((item) => String(item || '').replace(/^[-*•\d.]+\s*/, '').trim())
+      .filter(Boolean)
+      .slice(0, 8);
+    const planSteps = rawSteps
+      .map((item) => String(item || '').replace(/^[-*•]\s*/, '').replace(/^\d+[.、)]\s*/, '').trim())
+      .filter((item) => item.length > 1)
+      .slice(0, 15);
+    const replyDraft = String(structured.replyDraft || structured.reply || '').trim()
+      || `针对「${task?.title || '当前任务'}」的只读代码排查结论：${headline.slice(0, 120)}。`;
+    return {
+      analysis: {
+        headline: headline.replace(/^[-*#]+\s*/, '').slice(0, 160),
+        facts,
+        inferences: [
+          '本次分析基于本地代码库只读扫描，未修改任何文件',
+          '未验证：尚未连接生产业务库核对真实线上记录',
+        ],
+        replyDraft,
+        rawOutput: clean.slice(0, 4000),
+        isSimulated: false,
+      },
+      planSteps,
+    };
+  }
 
   const secHeadline = extractSection(clean, '核心结论');
   const secLocations = extractSection(clean, '代码位置');
@@ -642,7 +710,7 @@ function parseAnalysisOutput(raw, task) {
         .split('\n')
         .map((l) => l.replace(/^[-*•]\s*/, '').replace(/^\d+[.、)]\s*/, '').trim())
         .filter((l) => l.length > 2)
-        .slice(0, 8)
+        .slice(0, 15)
     : [];
 
   const replyDraft =
@@ -795,6 +863,20 @@ export async function stopTaskRun(taskId, getState, persist, emit, getConfig = n
   return { ok: true, task };
 }
 
+// 进程退出或升级重启时统一终止所有 detached 子进程组，防止 agy/codex/单测成为后台孤儿进程
+export function shutdownAllActiveRuns() {
+  pendingQueue.length = 0;
+  for (const [, job] of activeJobs.entries()) {
+    job.canceled = true;
+    if (job.child) {
+      killProcessTree(job.child, 'SIGTERM');
+      const childRef = job.child;
+      setTimeout(() => killProcessTree(childRef, 'SIGKILL'), 600).unref?.();
+    }
+  }
+  activeJobs.clear();
+}
+
 export function startTaskRun({ task, mode, engine, model = '', reasoningEffort = '', getState, getConfig, persist, emit }) {
   lastGetConfig = getConfig;
   const state = getState();
@@ -816,9 +898,10 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
   const enginePath = cfg.engines?.[chosenEngine] || chosenEngine;
   const effectiveModel = resolveEffectiveModel(chosenEngine, mode, model, cfg);
   const rawEffort = sanitizeReasoningEffort(reasoningEffort);
-  // AGY 模型 ID 已自带强度后缀时不记录被忽略的 effort
+  // AGY 模型 ID 已自带强度后缀时不记录被忽略的 effort；Codex CLI 最高档位为 xhigh
   const agyHasSuffix = chosenEngine === 'agy' && /-(low|medium|high|xhigh|max)$/i.test(effectiveModel);
-  const effectiveEffort = agyHasSuffix ? '' : rawEffort;
+  const normalizedEffort = chosenEngine === 'codex' && rawEffort === 'max' ? 'xhigh' : rawEffort;
+  const effectiveEffort = agyHasSuffix ? '' : normalizedEffort;
   const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
   const isAnalyze = mode === 'analyze' || mode === 'investigate';
@@ -830,6 +913,9 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
     task.repoId = repo.id;
   }
   const setStage = (stage) => {
+    if (task.activeRunId !== runId || task.status !== 'running') return;
+    const liveJob = activeJobs.get(task.id);
+    if (liveJob && (liveJob.runId !== runId || liveJob.canceled)) return;
     task.runStage = stage;
     task.updatedAt = new Date().toISOString();
     emit('task:stage', { taskId: task.id, runId, runStage: stage });
@@ -1043,8 +1129,12 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
         task.analyzedRepoFingerprint = jobRepoFp;
         if (parsed.planSteps.length > 0) {
           task.plan = parsed.planSteps;
-        } else if (!Array.isArray(task.plan) || task.plan.length === 0) {
-          task.plan = ['按上述分析结论实施代码改动并补充测试'];
+        } else {
+          task.plan = [
+            parsed.analysis.headline
+              ? `按最新诊断结论修改代码并补充验证：${parsed.analysis.headline.slice(0, 96)}`
+              : '按上述最新分析结论实施代码改动并补充测试',
+          ];
         }
         task.planVersion = (task.planVersion || 0) + 1;
         task.status = 'plan_ready';
@@ -1103,6 +1193,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       }
 
       const exists = await branchExists(gitRepoPath, branch);
+      if (!isStillActive()) return;
       setStage('创建隔离分支…');
       appendLiveLog(task, exists ? `复用已有分支 ${branch} 创建隔离工作区...` : `基于 ${baseRef} 创建隔离分支 ${branch}...`, emit);
       if (exists) {
@@ -1208,16 +1299,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           pushUrlsRaw = '';
         }
       }
-      const isSingleAzureUrl = (rawUrl) => {
-        const raw = String(rawUrl || '').trim();
-        if (!raw) return false;
-        try {
-          const host = new URL(raw).hostname.toLowerCase();
-          return host === 'dev.azure.com' || host === 'ssh.dev.azure.com' || host.endsWith('.visualstudio.com');
-        } catch {
-          return /^(?:git@)?(?:ssh\.dev\.azure\.com|vs-ssh\.visualstudio\.com|[^/@:\s]+\.visualstudio\.com)(?::|\/)/i.test(raw);
-        }
-      };
+      const isSingleAzureUrl = (rawUrl) => Boolean(parseAzureGitRemoteUrl(rawUrl));
       const pushUrlList = String(pushUrlsRaw || '')
         .split('\n')
         .map((s) => s.trim())
@@ -1233,17 +1315,38 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
         await runGit(worktreePath, ['push', '-u', 'origin', postTestBranch], 30_000, (c) => (job.child = c));
         if (!isStillActive()) return;
         job.hasPushed = true;
-        appendLiveLog(task, '调用 az repos pr create 自动创建 Azure PR（禁用自动合并）...', emit);
-        pr = await createAzurePullRequest({
-          repoPath: worktreePath,
-          remoteUrl: pushUrlList[0] || '',
-          fallbackOrganization: jobCfg.azure?.organization || '',
-          sourceBranch: postTestBranch,
-          targetBranch: baseBranch,
-          title: commitMsg,
-          description: `${task.summary}\n\n测试结果：${testRes.summary}\n未自动合并主干，请负责人审核。`,
-          workItemId: task.azureWorkItemId,
-        });
+        const canReuseKnownPr = Boolean(
+          task.pr &&
+          !task.pr.isSimulated &&
+          task.pr.number &&
+          task.pr.branch === postTestBranch &&
+          task.pr.baseBranch === baseBranch
+        );
+        if (canReuseKnownPr) {
+          appendLiveLog(task, `已将修订提交推送至既有 Azure PR #${task.pr.number}（${postTestBranch} → ${baseBranch}）。`, emit);
+          pr = {
+            number: task.pr.number,
+            title: task.pr.title || commitMsg,
+            status: 'Open',
+            baseBranch,
+            branch: postTestBranch,
+            url: task.pr.url || '',
+            isSimulated: false,
+            reusedExisting: true,
+          };
+        } else {
+          appendLiveLog(task, '调用 az repos pr create 自动创建 Azure PR（禁用自动合并）...', emit);
+          pr = await createAzurePullRequest({
+            repoPath: worktreePath,
+            remoteUrl: pushUrlList[0] || '',
+            fallbackOrganization: jobCfg.azure?.organization || '',
+            sourceBranch: postTestBranch,
+            targetBranch: baseBranch,
+            title: commitMsg,
+            description: `${task.summary}\n\n测试结果：${testRes.summary}\n未自动合并主干，请负责人审核。`,
+            workItemId: task.azureWorkItemId,
+          });
+        }
         if (!isStillActive()) return;
       } else {
         setStage('生成本地预览 PR…');

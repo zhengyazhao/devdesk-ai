@@ -173,6 +173,30 @@ export function readTaskConversation(taskId, { limit = 100 } = {}) {
   }
 }
 
+export function clearTaskConversation(taskId) {
+  try {
+    const file = resolveConversationFile(taskId);
+    if (fs.existsSync(file)) {
+      fs.rmSync(file, { force: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function renameTaskConversation(oldTaskId, newTaskId) {
+  try {
+    const src = resolveConversationFile(oldTaskId);
+    const dst = resolveConversationFile(newTaskId);
+    if (!fs.existsSync(src) || src === dst) return false;
+    fs.renameSync(src, dst);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function clampMaxConcurrentRuns(value) {
   if (value === undefined || value === null || value === '') return 2;
   const num = Number(value);
