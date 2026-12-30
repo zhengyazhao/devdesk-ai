@@ -52,13 +52,49 @@ export const HIGH_RISK_KEYWORDS = [
 ];
 
 export function detectHighRisk(text = '') {
-  const matched = HIGH_RISK_KEYWORDS.filter((kw) => text.includes(kw));
-  return matched;
+  const upper = String(text || '').toUpperCase();
+  return HIGH_RISK_KEYWORDS.filter((kw) => upper.includes(kw.toUpperCase()));
+}
+
+export function isValidGitBranchName(branch) {
+  const s = String(branch || '').trim();
+  if (!s || s.length > 120) return false;
+  if (s.startsWith('-') || s.startsWith('.') || s.startsWith('/') || s.endsWith('/') || s.endsWith('.') || s.endsWith('.lock')) {
+    return false;
+  }
+  if (s.includes('..') || s.includes('@{') || s.includes('//')) return false;
+  return !/[\x00-\x20\x7f~^:?*\[\\]/.test(s);
+}
+
+export function isValidRepoPath(repoPath) {
+  const s = String(repoPath || '').trim();
+  if (!s || s.length > 1024 || s.startsWith('-')) return false;
+  if (/[\x00-\x1f\x7f]/.test(s)) return false;
+  return path.isAbsolute(s);
+}
+
+export function validateReposPayload(repos) {
+  if (!Array.isArray(repos)) return { ok: false, error: 'repos 必须为数组' };
+  for (let idx = 0; idx < repos.length; idx += 1) {
+    const r = repos[idx];
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.isSandbox || r.id === 'sandbox-demo') {
+      continue;
+    }
+    const repoPath = String(r.path || '').trim();
+    if (!isValidRepoPath(repoPath)) {
+      return { ok: false, error: '本地仓库路径必须为合法绝对路径且不能以 "-" 开头' };
+    }
+    const baseBranch = String(r.baseBranch || '').trim() || 'main';
+    if (!isValidGitBranchName(baseBranch)) {
+      return { ok: false, error: `目标主干分支名称不合法：${baseBranch}` };
+    }
+  }
+  return { ok: true };
 }
 
 export function ensureDataDirs() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(WORKTREES_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(WORKTREES_DIR, { recursive: true, mode: 0o700 });
   fs.mkdirSync(CONVERSATIONS_DIR, { recursive: true, mode: 0o700 });
 }
 
@@ -196,6 +232,11 @@ export function sanitizeRepos(repos) {
       continue;
     }
     let id = String(r.id || '').trim() || `repo-${now}-${idx}`;
+    const cleanPath = String(r.path || '').trim();
+    const cleanBranch = String(r.baseBranch || '').trim() || 'main';
+    if (!isValidRepoPath(cleanPath) || !isValidGitBranchName(cleanBranch)) {
+      continue;
+    }
     if (seenIds.has(id)) {
       let suffix = 1;
       while (seenIds.has(`${id}-${suffix}`)) suffix += 1;
@@ -204,9 +245,9 @@ export function sanitizeRepos(repos) {
     seenIds.add(id);
     out.push({
       id,
-      name: String(r.name || '').trim(),
-      path: String(r.path || '').trim(),
-      baseBranch: String(r.baseBranch || '').trim() || 'main',
+      name: String(r.name || '').trim() || path.basename(cleanPath),
+      path: cleanPath,
+      baseBranch: cleanBranch,
       prPlatform: r.prPlatform === 'azure' ? 'azure' : '',
       testCommand: String(r.testCommand || '').trim(),
       isDefault: Boolean(r.isDefault),
@@ -359,6 +400,11 @@ export function loadState(createSeedState) {
         level: 'warn',
         createdAt: new Date().toISOString(),
       });
+      dirty = true;
+    } else if (task.activeRunId) {
+      // 清理非运行/排队态下历史遗留的孤儿 activeRunId，避免任务永久 409 锁死
+      task.activeRunId = null;
+      task.runStage = null;
       dirty = true;
     } else if (task.status === 'done' || task.status === 'manual') {
       task.archivedAt = task.archivedAt || task.updatedAt || new Date().toISOString();

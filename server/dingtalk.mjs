@@ -788,6 +788,11 @@ export class DingTalkStreamClient {
         const body = await openRes.text();
         throw new Error(`注册 Stream 网关失败（${openRes.status}）：${body.slice(0, 160)}`);
       }
+      if (typeof WebSocket !== 'function') {
+        const msg = '当前 Node.js 版本未提供原生 WebSocket（Stream 长连接需 Node.js 22+），请切换为「仅只读定时轮询」或升级 Node.js';
+        this.setStatus('连接失败', msg);
+        return { ok: false, error: msg };
+      }
       const { endpoint, ticket } = await openRes.json();
       const wsUrl = `${endpoint}?ticket=${encodeURIComponent(ticket)}`;
       const ws = new WebSocket(wsUrl);
@@ -804,7 +809,9 @@ export class DingTalkStreamClient {
       });
 
       ws.addEventListener('message', (event) => {
-        this.handleMessage(ws, String(event.data || ''));
+        this.handleMessage(ws, String(event.data || '')).catch((err) => {
+          console.error('[dingtalk] Stream 消息处理异常：', err?.message || err);
+        });
       });
 
       ws.addEventListener('error', () => {
@@ -861,9 +868,16 @@ export class DingTalkStreamClient {
     }
 
     const eventType = String(headers.eventType || payload.eventType || '');
-    const inner = typeof payload.data === 'string'
-      ? JSON.parse(payload.data || '{}')
-      : payload.data || payload;
+    let inner = payload;
+    if (typeof payload.data === 'string') {
+      try {
+        inner = JSON.parse(payload.data || '{}') || {};
+      } catch {
+        inner = {};
+      }
+    } else if (payload.data && typeof payload.data === 'object') {
+      inner = payload.data;
+    }
 
     // 1) OA 审批事件实时触发
     if (eventType === 'bpms_task_change' || eventType === 'bpms_instance_change') {

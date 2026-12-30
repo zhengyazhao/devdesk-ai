@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -98,7 +99,7 @@ export function isAllowedReleasePageUrl(rawUrl) {
   }
 }
 
-export function isAllowedDmgDownloadUrl(rawUrl, { testLoopbackOrigin = '' } = {}) {
+export function isAllowedDmgDownloadUrl(rawUrl, { testLoopbackOrigin = '', expectedTag = '' } = {}) {
   try {
     const u = new URL(String(rawUrl || '').trim());
     if (u.username || u.password) return false;
@@ -113,7 +114,9 @@ export function isAllowedDmgDownloadUrl(rawUrl, { testLoopbackOrigin = '' } = {}
     if (!u.pathname.startsWith(prefix)) return false;
     const rest = u.pathname.slice(prefix.length);
     const parts = rest.split('/');
-    return parts.length === 2 && Boolean(parts[0]) && SAFE_DMG_NAME_RE.test(parts[1]);
+    if (parts.length !== 2 || !parts[0] || !SAFE_DMG_NAME_RE.test(parts[1])) return false;
+    if (expectedTag && decodeURIComponent(parts[0]) !== expectedTag) return false;
+    return true;
   } catch {
     return false;
   }
@@ -167,14 +170,14 @@ async function fetchReleaseJson(apiUrl) {
     }
     return { notFound: false, data: await res.json() };
   } catch (err) {
-    // macOS 本机配置了终端/系统代理而 Node fetch 直连超时时，仅对官方 HTTPS GitHub API 回退系统 curl
+    // macOS 本机配置了终端/系统代理而 Node fetch 直连超时时，仅对官方 HTTPS GitHub API 回退系统 curl（读取精确 HTTP 状态码）
     if (process.platform === 'darwin' && apiUrl === DEFAULT_RELEASE_API && fs.existsSync('/usr/bin/curl')) {
       const { stdout } = await execFileAsync(
         '/usr/bin/curl',
         [
           '--proto', '=https',
           '--proto-redir', '=https',
-          '-fsSL',
+          '-sSL',
           '--max-time', '8',
           '-H', 'Accept: application/vnd.github+json',
           '-H', 'User-Agent: DevDesk-AI-Updater',
@@ -182,17 +185,18 @@ async function fetchReleaseJson(apiUrl) {
           apiUrl,
         ],
         { timeout: 10_000, maxBuffer: 2 * 1024 * 1024 }
-      ).catch((curlErr) => {
-        const msg = String(curlErr?.stderr || curlErr?.stdout || '').trim();
-        if (/404/.test(msg)) return { stdout: '__HTTP_CODE__:404' };
+      ).catch(() => {
         throw err;
       });
       const idx = stdout.lastIndexOf('__HTTP_CODE__:');
-      const code = idx >= 0 ? Number(stdout.slice(idx + '__HTTP_CODE__:'.length).trim()) : 200;
+      const code = idx >= 0 ? Number(stdout.slice(idx + '__HTTP_CODE__:'.length).trim()) : 0;
       const body = idx >= 0 ? stdout.slice(0, idx).trim() : stdout.trim();
       if (code === 404) return { notFound: true, data: null };
       if (code >= 200 && code < 300 && body) {
         return { notFound: false, data: JSON.parse(body) };
+      }
+      if (code > 0) {
+        throw new Error(`GitHub Release 接口返回 HTTP ${code}`);
       }
     }
     throw err;
@@ -257,14 +261,26 @@ export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
     const rawReleaseUrl = String(data.html_url || '').trim();
     const releaseUrl = isAllowedReleasePageUrl(rawReleaseUrl) ? rawReleaseUrl : FALLBACK_RELEASES_PAGE;
 
+    const rawTagName = String(data.tag_name || '').trim();
     const assets = Array.isArray(data.assets) ? data.assets : [];
     let dmgUrl = '';
     let dmgName = '';
+    let dmgSize = 0;
+    let dmgSha256 = '';
     for (const asset of assets) {
       const candidateUrl = String(asset?.browser_download_url || '').trim();
-      if (isAllowedDmgDownloadUrl(candidateUrl, { testLoopbackOrigin })) {
+      if (isAllowedDmgDownloadUrl(candidateUrl, { testLoopbackOrigin, expectedTag: rawTagName })) {
         dmgUrl = candidateUrl;
         dmgName = path.posix.basename(new URL(candidateUrl).pathname);
+        const rawSize = Number(asset?.size);
+        if (Number.isFinite(rawSize) && rawSize > 0) {
+          dmgSize = rawSize;
+        }
+        const rawDigest = String(asset?.digest || '').trim();
+        const dm = rawDigest.match(/^sha256:([0-9a-f]{64})$/i);
+        if (dm) {
+          dmgSha256 = dm[1].toLowerCase();
+        }
         break;
       }
     }
@@ -278,6 +294,8 @@ export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
       releaseUrl,
       dmgUrl,
       dmgName,
+      dmgSize,
+      dmgSha256,
       notes: String(data.body || '').trim().slice(0, 2000),
       publishedAt: data.published_at ? String(data.published_at) : null,
       checkedAt,
@@ -420,7 +438,12 @@ async function curlDownloadWithValidatedRedirects(initialUrl, partPath) {
           currentUrl,
         ],
         { timeout: 185_000 }
-      );
+      ).catch((curlErr) => {
+        if (curlErr?.code === 63) {
+          throw policyError('安装包体积超出 200MB 安全上限，已中止下载');
+        }
+        throw new Error('下载安装包网络连接失败，请检查本机网络或代理设置');
+      });
 
       const code = Number(String(stdout || '').trim());
       if (code >= 300 && code < 400) {
@@ -473,7 +496,17 @@ function commitPartToUniquePath(partPath, destDir, safeFileName) {
   throw policyError('下载目录存在过多同名安装包，请先清理旧文件');
 }
 
-export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', revealInFinder = true } = {}) {
+function computeFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex').toLowerCase()));
+  });
+}
+
+export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', revealInFinder = true, expectedVersion = '' } = {}) {
   if (downloadInFlight) {
     const err = new Error('安装包正在下载中，请稍候');
     err.statusCode = 409;
@@ -499,6 +532,14 @@ export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', 
         currentVersion: info.currentVersion,
         releaseUrl: info.releaseUrl,
       };
+    }
+    const cleanExpectedVer = String(expectedVersion || '').trim();
+    if (cleanExpectedVer && compareSemver(info.latestVersion, cleanExpectedVer) !== 0) {
+      const err = new Error(
+        `远端最新版本已变更为 v${info.latestVersion}（你确认的是 v${cleanExpectedVer.replace(/^[vV]/, '')}），请核对更新说明后重新下载`
+      );
+      err.statusCode = 409;
+      throw err;
     }
     const isRealMacEnv = revealInFinder && process.platform === 'darwin' && !process.env.DEVDESK_TEST_DOWNLOADS_DIR && !downloadsDir;
     if (!info.dmgUrl || !isAllowedDmgDownloadUrl(info.dmgUrl, { testLoopbackOrigin })) {
@@ -545,6 +586,15 @@ export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', 
     const stat = fs.statSync(partPath);
     if (!stat.size || stat.size > MAX_DMG_BYTES) {
       throw policyError('下载文件大小校验异常');
+    }
+    if (info.dmgSize > 0 && stat.size !== info.dmgSize) {
+      throw policyError(`安装包字节大小与官方清单不一致（预期 ${info.dmgSize}，实际 ${stat.size}），已中止落盘`);
+    }
+    if (info.dmgSha256) {
+      const actualSha256 = await computeFileSha256(partPath);
+      if (actualSha256 !== info.dmgSha256) {
+        throw policyError('安装包 SHA-256 完整性摘要校验未通过，已中止落盘');
+      }
     }
     const { finalName, finalPath } = commitPartToUniquePath(partPath, destDir, safeFileName);
     partPath = '';

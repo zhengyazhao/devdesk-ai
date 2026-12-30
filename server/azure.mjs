@@ -37,9 +37,17 @@ const FALLBACK_COLUMN_TO_STATE = {
   },
 };
 
+function isDoneColumnLabel(low) {
+  if (!low) return false;
+  if (/(?:未|待|不|非)完成|incomplete|unfinished|undone|not\s+done/i.test(low)) {
+    return false;
+  }
+  return low === '完成' || low === '已完成' || low === 'done' || low === 'closed' || low === 'completed' || low.includes('closed') || /(?:^|[\s/·-])(?:已)?完成(?:$|[\s/·-])/.test(low);
+}
+
 function columnKeyFromName(name) {
   const low = String(name || '').trim().toLowerCase();
-  if (low.includes('完成') || low === 'done' || low.includes('closed')) return 'done';
+  if (isDoneColumnLabel(low)) return 'done';
   if (low.includes('测试') || low.includes('test') || low.includes('qa') || low.includes('verify')) return 'to_test';
   if (low.includes('bug')) return 'bug_confirm';
   if (low.includes('进行') || low.includes('progress') || low.includes('doing') || low.includes('active')) return 'in_progress';
@@ -202,7 +210,8 @@ function mapAzureBoardColumn(azureState, realColumnName = '') {
   const s = String(azureState || '').trim().toLowerCase();
   const taskboardColumn = String(realColumnName || '').trim() || defaultColumnByState(azureState);
   const boardColumn = columnKeyFromName(taskboardColumn);
-  const isArchived = boardColumn === 'done' || ['done', 'closed', 'removed'].includes(s);
+  const isTerminalState = ['done', 'closed', 'completed', 'removed', '完成', '已完成'].includes(s);
+  const isArchived = isTerminalState || (!s && boardColumn === 'done');
   return { taskboardColumn, boardColumn, isArchived };
 }
 
@@ -677,10 +686,12 @@ export async function triggerAzureLogout() {
 
 // 只读同步 Azure DevOps 当前迭代完整看板（PBI + Task + 父子关系 + 真实自定义列）
 export async function fetchAzureSprintBoard({ team = '', organization = '', project = '' } = {}) {
-  const status = await getAzureStatus({ fallbackOrg: organization, fallbackProject: project });
-  const effectiveOrg = status.organization || '';
-  const effectiveProject = status.project || '';
-  if (!effectiveOrg || !effectiveProject) {
+  const cleanExplicitOrg = validateAzureOrganization(String(organization || '').trim());
+  const cleanExplicitProj = validateAzureProject(String(project || '').trim());
+  const status = await getAzureStatus({ fallbackOrg: cleanExplicitOrg, fallbackProject: cleanExplicitProj });
+  const effectiveOrg = cleanExplicitOrg || status.organization || '';
+  const effectiveProject = cleanExplicitProj || status.project || '';
+  if (!status.loggedIn || !effectiveOrg || !effectiveProject) {
     return {
       ok: false,
       error: !status.loggedIn
@@ -889,7 +900,9 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
         isArchived,
         assignee,
         submitter: creator,
+        sprintId: sprint.id || '',
         sprintName: sprint.name,
+        project: effectiveProject || '',
         parentId: parentId ? `AZ-${parentId}` : null,
         parentTitle,
         webUrl,
@@ -921,11 +934,17 @@ export async function fetchAzureSprintItems(opts) {
 }
 
 const ALLOWED_STATES_BY_TYPE = {
-  Task: new Set(['To Do', 'In Progress', 'Test', 'Done']),
-  'Product Backlog Item': new Set(['New', 'Approved', 'Committed', 'Done']),
-  PBI: new Set(['New', 'Approved', 'Committed', 'Done']),
-  Bug: new Set(['New', 'Approved', 'Committed', 'Done']),
+  Task: new Set(['To Do', 'New', 'In Progress', 'Doing', 'Active', 'Test', 'Resolved', 'Done', 'Closed']),
+  'Product Backlog Item': new Set(['New', 'To Do', 'Approved', 'Active', 'Committed', 'In Progress', 'Doing', 'Test', 'Resolved', 'Done', 'Closed']),
+  'User Story': new Set(['New', 'To Do', 'Approved', 'Active', 'Committed', 'In Progress', 'Doing', 'Test', 'Resolved', 'Done', 'Closed']),
+  PBI: new Set(['New', 'To Do', 'Approved', 'Active', 'Committed', 'In Progress', 'Doing', 'Test', 'Resolved', 'Done', 'Closed']),
+  Bug: new Set(['New', 'To Do', 'Approved', 'Active', 'Committed', 'In Progress', 'Doing', 'Test', 'Resolved', 'Done', 'Closed']),
 };
+
+function isSafeDynamicWorkItemState(stateName) {
+  const s = String(stateName || '').trim();
+  return Boolean(s && s.length <= 64 && !s.startsWith('-') && !CONTROL_CHAR_RE.test(s));
+}
 
 // 真实写回 Azure DevOps 工作项状态与自定义看板列（拖拽跨列 / 抽屉切换状态时调用）
 export async function updateAzureWorkItemState({ workItemId, workItemType = 'Task', state, column, team, iterationId, columns = [], organization = '', project = '' }) {
@@ -949,15 +968,20 @@ export async function updateAzureWorkItemState({ workItemId, workItemType = 'Tas
 
   const cleanColumn = String(column || '').trim();
   const isBug = /bug/i.test(workItemType);
-  const typeKey = isBug ? 'Bug' : (/product backlog item|pbi/i.test(workItemType) ? 'PBI' : 'Task');
+  const typeKey = isBug ? 'Bug' : (/product backlog item|pbi|user story/i.test(workItemType) ? 'PBI' : 'Task');
 
   let targetState = String(state || '').trim();
+  let stateFromBoardMapping = false;
   if (cleanColumn) {
-    // 优先使用从 Azure 同步下来的真实列 mappings
+    // 优先使用从 Azure 同步下来的真实列 mappings（兼容 Agile / Basic / 自定义继承流程）
     const colDef = (Array.isArray(columns) ? columns : []).find((c) => String(c.name || '').trim() === cleanColumn);
-    const matchedMapping = colDef?.mappings?.find((m) => String(m.workItemType || '').toLowerCase() === typeKey.toLowerCase());
-    if (matchedMapping?.state) {
+    const matchedMapping = colDef?.mappings?.find((m) => {
+      const wt = String(m.workItemType || '').toLowerCase();
+      return wt === String(workItemType || '').toLowerCase() || wt === typeKey.toLowerCase();
+    });
+    if (matchedMapping?.state && isSafeDynamicWorkItemState(matchedMapping.state)) {
       targetState = String(matchedMapping.state).trim();
+      stateFromBoardMapping = true;
     } else {
       const mapped = (FALLBACK_COLUMN_TO_STATE[typeKey] || FALLBACK_COLUMN_TO_STATE.Task)[cleanColumn];
       if (mapped) {
@@ -978,7 +1002,7 @@ export async function updateAzureWorkItemState({ workItemId, workItemType = 'Tas
   }
 
   const allowed = ALLOWED_STATES_BY_TYPE[workItemType] || ALLOWED_STATES_BY_TYPE[typeKey] || ALLOWED_STATES_BY_TYPE.Task;
-  if (!allowed.has(targetState)) {
+  if (!stateFromBoardMapping && !allowed.has(targetState)) {
     throw new Error(`不允许将 ${workItemType} 状态设为「${targetState}」（可选：${[...allowed].join(' / ')}）`);
   }
 

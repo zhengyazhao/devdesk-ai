@@ -2,13 +2,38 @@ import AppKit
 import Foundation
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate {
+    private enum ServerHealth {
+        case healthyMatching
+        case staleDevDesk(pid: Int32, version: String)
+        case foreignService
+        case unreachable
+    }
+
     private var statusItem: NSStatusItem?
     private var window: NSWindow?
     private var webView: WKWebView?
     private var serverProcess: Process?
-    private let serverURL = URL(string: "http://127.0.0.1:3847")!
-    private let healthURL = URL(string: "http://127.0.0.1:3847/api/health")!
+    private lazy var serverPort: Int = Self.resolveConfiguredPort()
+    private var serverURL: URL { URL(string: "http://127.0.0.1:\(serverPort)")! }
+    private var healthURL: URL { URL(string: "http://127.0.0.1:\(serverPort)/api/health")! }
+    private let fallbackReleasesURL = URL(string: "https://github.com/zhengyazhao/devdesk-ai/releases")!
+    private var bundleVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0.0"
+    }
+
+    private static func resolveConfiguredPort() -> Int {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let cfgPath = "\(home)/.devdesk-ai/config.json"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rawPort = obj["port"] as? Int,
+           (1024...65535).contains(rawPort) {
+            return rawPort
+        }
+        return 3847
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -24,6 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 应用菜单
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        let updateMenuItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
+        updateMenuItem.target = self
+        appMenu.addItem(updateMenuItem)
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "隐藏 DevDesk AI", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
@@ -91,6 +120,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         openItem.target = self
         menu.addItem(openItem)
 
+        let checkUpdateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
+        checkUpdateItem.target = self
+        menu.addItem(checkUpdateItem)
+
         let reloadItem = NSMenuItem(title: "刷新界面", action: #selector(reloadWebView), keyEquivalent: "r")
         reloadItem.target = self
         menu.addItem(reloadItem)
@@ -110,6 +143,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
         let wv = WKWebView(frame: .zero, configuration: config)
+        wv.uiDelegate = self
+        wv.navigationDelegate = self
         wv.setValue(false, forKey: "drawsBackground")
 
         let win = NSWindow(
@@ -130,38 +165,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.window = win
     }
 
+    // 提取版本目录名（如 v22.14.0 / node-v20.18.0-darwin-arm64）的主版本号并过滤 >= 20
+    private func isModernNodeVersionName(_ name: String) -> Bool {
+        let pattern = #"(?:^|node-)v?(\d+)\."#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+              let range = Range(match.range(at: 1), in: name),
+              let major = Int(name[range]) else {
+            return false
+        }
+        return major >= 20
+    }
+
+    private func sortVersionNamesDescending(_ names: [String]) -> [String] {
+        names
+            .filter { isModernNodeVersionName($0) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+    }
+
     private func findNodeBinary() -> String {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         var candidates = [
             "/opt/homebrew/bin/node",
-            "/usr/local/bin/node",
             "\(home)/.volta/bin/node",
             "\(home)/.fnm/aliases/default/bin/node",
-            "\(home)/.local/bin/node",
-            "\(home)/.asdf/shims/node",
         ]
-        // 兼容 nvm 安装的多个 Node 版本，优先选最新版本
+        // 兼容 nvm 安装的多个 Node 版本，按自然数值排序优先选最新 >= 20 版本（避免 v9 > v22 字典序反转）
         let nvmDir = "\(home)/.nvm/versions/node"
         if let versions = try? fm.contentsOfDirectory(atPath: nvmDir) {
-            for name in versions.sorted().reversed() {
+            for name in sortVersionNamesDescending(versions) {
                 candidates.append("\(nvmDir)/\(name)/bin/node")
             }
         }
         // 兼容 fnm 版本目录
         let fnmDir = "\(home)/.fnm/node-versions"
         if let versions = try? fm.contentsOfDirectory(atPath: fnmDir) {
-            for name in versions.sorted().reversed() {
+            for name in sortVersionNamesDescending(versions) {
                 candidates.append("\(fnmDir)/\(name)/installation/bin/node")
             }
         }
+        candidates.append(contentsOf: [
+            "/usr/local/bin/node",
+            "\(home)/.local/bin/node",
+            "\(home)/.asdf/shims/node",
+        ])
         for path in candidates where fm.isExecutableFile(atPath: path) {
             return path
         }
         // 自动探测 ~/.local/node-*/bin/node
         let localDir = "\(home)/.local"
         if let entries = try? fm.contentsOfDirectory(atPath: localDir) {
-            for name in entries.sorted().reversed() where name.hasPrefix("node-") {
+            for name in sortVersionNamesDescending(entries.filter { $0.hasPrefix("node-") }) {
                 let candidate = "\(localDir)/\(name)/bin/node"
                 if fm.isExecutableFile(atPath: candidate) {
                     return candidate
@@ -186,27 +241,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return nil
     }
 
-    private func isServerHealthy(completion: @escaping (Bool) -> Void) {
+    private func checkServerHealth(allowAnyVersion: Bool = false, completion: @escaping (ServerHealth) -> Void) {
         var req = URLRequest(url: healthURL)
         req.timeoutInterval = 1.0
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self = self else { return }
+            if err != nil {
+                completion(.unreachable)
+                return
+            }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            completion(code == 200)
+            guard code == 200,
+                  let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["ok"] as? Bool) == true,
+                  let port = obj["port"] as? Int,
+                  port == self.serverPort,
+                  let pid = obj["pid"] as? Int else {
+                completion(code > 0 ? .foreignService : .unreachable)
+                return
+            }
+            let runningVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if allowAnyVersion || runningVer == self.bundleVersion {
+                completion(.healthyMatching)
+            } else {
+                completion(.staleDevDesk(pid: Int32(pid), version: runningVer))
+            }
         }.resume()
     }
 
     private func ensureServerAndLoad() {
-        isServerHealthy { [weak self] healthy in
+        checkServerHealth { [weak self] status in
             guard let self = self else { return }
-            if healthy {
+            switch status {
+            case .healthyMatching:
                 DispatchQueue.main.async {
                     let req = URLRequest(url: self.serverURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
                     self.webView?.load(req)
                 }
-                return
+            case .staleDevDesk(let oldPid, _):
+                // 升级新 .app 后检测到同用户旧版本孤儿后端进程：平滑通知旧进程退出并拉起当前版本内置服务
+                if oldPid > 1 {
+                    _ = kill(oldPid, SIGTERM)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    self.startLocalServer()
+                    self.pollUntilReady(attempts: 25)
+                }
+            case .foreignService:
+                self.showStartupErrorPage(reason: "本地端口 \(self.serverPort) 已被其他非 DevDesk AI 程序占用，请释放该端口或在 ~/.devdesk-ai/config.json 中修改 port。")
+            case .unreachable:
+                self.startLocalServer()
+                self.pollUntilReady(attempts: 25)
             }
-            self.startLocalServer()
-            self.pollUntilReady(attempts: 25)
         }
     }
 
@@ -266,9 +353,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               请按以下步骤排查：<br/>
               1. 确认本机已安装 <strong>Node.js 20+</strong>（终端执行 <code>node -v</code> 检查）；<br/>
               2. 若未安装，可用 Homebrew 安装：<code>brew install node</code>；<br/>
-              3. 确认本机 <code>3847</code> 端口未被其他程序占用。
+              3. 确认本机 <code>\(serverPort)</code> 端口未被其他程序占用。
             </div>
-            <button onclick="window.location.href='http://127.0.0.1:3847'">重新连接</button>
+            <button onclick="window.location.href='http://127.0.0.1:\(serverPort)'">重新连接</button>
           </div>
         </body>
         </html>
@@ -280,17 +367,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func pollUntilReady(attempts: Int) {
         guard attempts > 0 else {
-            showStartupErrorPage(reason: "后台 Node.js 服务未能成功启动或响应超时（端口 3847）。")
+            showStartupErrorPage(reason: "后台 Node.js 服务未能成功启动或响应超时（端口 \(serverPort)）。")
             return
         }
-        isServerHealthy { [weak self] ok in
+        checkServerHealth(allowAnyVersion: true) { [weak self] status in
             guard let self = self else { return }
-            if ok {
+            switch status {
+            case .healthyMatching:
                 DispatchQueue.main.async {
                     let req = URLRequest(url: self.serverURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
                     self.webView?.load(req)
                 }
-            } else {
+            case .foreignService:
+                self.showStartupErrorPage(reason: "本地端口 \(self.serverPort) 已被其他程序占用，无法绑定服务。")
+            case .staleDevDesk, .unreachable:
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     self.pollUntilReady(attempts: attempts - 1)
                 }
@@ -298,9 +388,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func isInternalServerURL(_ url: URL?) -> Bool {
+        guard let url = url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return false
+        }
+        let host = url.host?.lowercased() ?? ""
+        let effectivePort = url.port ?? (scheme == "https" ? 443 : 80)
+        return (host == "127.0.0.1" || host == "localhost") && effectivePort == serverPort
+    }
+
+    // 拦截新窗口与非当前工作台实例的外部链接（如打开 PR、Azure 工单、GitHub 仓库），安全交由系统默认浏览器打开
+    private func openExternalWebURLIfSafe(_ url: URL?) -> Bool {
+        guard let url = url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return false
+        }
+        if isInternalServerURL(url) {
+            return false
+        }
+        NSWorkspace.shared.open(url)
+        return true
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        _ = openExternalWebURLIfSafe(navigationAction.request.url)
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        let reqURL = navigationAction.request.url
+        if reqURL?.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
+        if navigationAction.targetFrame == nil, openExternalWebURLIfSafe(reqURL) {
+            decisionHandler(.cancel)
+            return
+        }
+        if (navigationAction.navigationType == .linkActivated || navigationAction.targetFrame?.isMainFrame == true),
+           !isInternalServerURL(reqURL),
+           openExternalWebURLIfSafe(reqURL) {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     @objc private func showMainWindow() {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        showMainWindow()
+        guard let wv = webView else {
+            NSWorkspace.shared.open(fallbackReleasesURL)
+            return
+        }
+        wv.evaluateJavaScript(
+            "typeof window.__devdeskTriggerUpdateCheck === 'function' ? (window.__devdeskTriggerUpdateCheck(), true) : false"
+        ) { [weak self] result, error in
+            guard let self = self else { return }
+            let handled = (result as? Bool) == true && error == nil
+            if !handled {
+                NSWorkspace.shared.open(self.fallbackReleasesURL)
+            }
+        }
     }
 
     @objc private func reloadWebView() {

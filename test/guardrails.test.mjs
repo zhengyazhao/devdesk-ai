@@ -2439,3 +2439,433 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('三模型审计核心回归：大小写高风险拦截、baseBranch 参数防注入、运行态互斥、未完成列防误归档、分块 UTF-8 与版本摘要校验', async () => {
+  const storeMod = await import(moduleUrl('server/store.mjs'));
+  const updaterMod = await import(moduleUrl('server/updater.mjs'));
+  const dtMod = await import(moduleUrl('server/dingtalk.mjs'));
+
+  // 1. 小写高风险 SQL 命中 & baseBranch / repoPath 校验
+  assert.deepEqual(storeMod.detectHighRisk('请执行 drop table old_logs; 清理'), ['DROP TABLE']);
+  assert.deepEqual(storeMod.detectHighRisk('delete from users where id=1'), ['DELETE FROM']);
+  assert.equal(storeMod.isValidGitBranchName('main'), true);
+  assert.equal(storeMod.isValidGitBranchName('feature/v1.2'), true);
+  assert.equal(storeMod.isValidGitBranchName('--output=/tmp/pwn'), false);
+  assert.equal(storeMod.isValidGitBranchName('../escape'), false);
+  assert.equal(storeMod.isValidRepoPath('/tmp/valid-repo'), true);
+  assert.equal(storeMod.isValidRepoPath('relative/repo'), false);
+  assert.equal(storeMod.isValidRepoPath('-bad/path'), false);
+
+  // 2. DMG tag 一致性校验
+  assert.equal(
+    updaterMod.isAllowedDmgDownloadUrl(
+      'https://github.com/zhengyazhao/devdesk-ai/releases/download/v1.2.0/DevDesk-AI-1.2.0.dmg',
+      { expectedTag: 'v1.2.0' }
+    ),
+    true
+  );
+  assert.equal(
+    updaterMod.isAllowedDmgDownloadUrl(
+      'https://github.com/zhengyazhao/devdesk-ai/releases/download/v1.1.0/DevDesk-AI-1.1.0.dmg',
+      { expectedTag: 'v1.2.0' }
+    ),
+    false
+  );
+
+  // 3. 钉钉 Stream 内层 payload.data 非 JSON 字符串不抛未捕获异常
+  const dtClient = new dtMod.DingTalkStreamClient({
+    getConfig: () => ({ dingtalk: { processCodes: [] } }),
+    saveConfig: () => {},
+    getTasks: () => [],
+    onIncomingOaTask: () => {},
+  });
+  await assert.doesNotReject(() =>
+    dtClient.handleMessage(
+      { send: () => {} },
+      JSON.stringify({
+        type: 'EVENT',
+        headers: { messageId: 'm-1', eventType: 'bpms_instance_change' },
+        data: JSON.stringify({ data: 'NOT_A_JSON_OBJECT{{{', processInstanceId: '' }),
+      })
+    )
+  );
+
+  // 4. CSS 隐藏角标与步骤删除按钮样式规则校验
+  const cssSrc = fs.readFileSync(path.join(REPO_ROOT, 'ui/styles.css'), 'utf8');
+  assert.match(cssSrc, /\.nav-badge\[hidden\]\s*\{[^}]*display:\s*none/s);
+  assert.match(cssSrc, /\.plan-step-card:hover\s+\.plan-del-btn/);
+
+  // 5. 启动带真实 HTTP 服务的综合边界验证
+  const root = makeTempDir('dd-audit-reg-');
+  const homeDir = path.join(root, 'home');
+  const repoDir = path.join(root, 'repo');
+  const fakeBin = path.join(root, 'bin');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+  git(repoDir, ['init', '-b', 'main']);
+  git(repoDir, ['config', 'user.email', 'test@example.com']);
+  git(repoDir, ['config', 'user.name', 'Tester']);
+  fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const x = 1;\n', 'utf8');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'init']);
+
+  // Mock az & sleeper CLI：支持「未完成」列、Agile 状态写回、跨组织同步与真实运行态 409 互斥
+  const fakeSleepCli = path.join(fakeBin, 'fake-sleep-cli');
+  writeExecutable(
+    fakeSleepCli,
+    `#!/bin/sh
+sleep 10
+`
+  );
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/bin/sh
+if [ "$1" = "boards" ] && [ "$2" = "work-item" ] && [ "$3" = "update" ]; then
+  echo '{"id":901,"fields":{"System.State":"Active"}}'
+  exit 0
+fi
+if [ "$1" = "devops" ] && [ "$2" = "invoke" ]; then
+  case "$*" in
+    *"taskboardcolumns"*)
+      echo '{"columns":[{"name":"未完成"}]}'
+      exit 0
+      ;;
+  esac
+  echo '{"ok":true}'
+  exit 0
+fi
+if [ "$1" = "devops" ] && [ "$2" = "team" ] && [ "$3" = "list" ]; then
+  echo '[{"name":"ProjB Team"}]'
+  exit 0
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list" ]; then
+  echo '[{"id":"sp-b1","name":"Sprint B1","path":"ProjB/Sprint B1","attributes":{"timeFrame":"current"}}]'
+  exit 0
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list-work-items" ]; then
+  echo '{"workItemRelations":[{"target":{"id":888}}]}'
+  exit 0
+fi
+if [ "$1" = "boards" ] && [ "$2" = "query" ]; then
+  echo '[{"id":888,"fields":{"System.Title":"OrgB Clean Ticket","System.WorkItemType":"Task","System.State":"To Do"}}]'
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "show" ]; then
+  echo '{"user":{"name":"dev@example.com"}}'
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "get-access-token" ]; then
+  exit 1
+fi
+if [ "$1" = "devops" ] && [ "$2" = "configure" ] && [ "$3" = "-l" ]; then
+  echo "organization = https://dev.azure.com/org-a"
+  echo "project = ProjA"
+  exit 0
+fi
+exit 0
+`
+  );
+
+  const seedState = {
+    tasks: [
+      {
+        id: 'T-RUN-LOCK',
+        source: 'dingtalk',
+        title: '运行态互斥测试单',
+        summary: '验证运行中不可改方案或移出待办',
+        status: 'running',
+        inInbox: true,
+        activeRunId: 'run-live-1',
+        repoId: 'r-main',
+        plan: ['原步骤 1'],
+        analysisReady: true,
+        highRisk: false,
+        riskReasons: [],
+      },
+      {
+        id: 'T-ORPHAN-LOCK',
+        source: 'dingtalk',
+        title: '历史残留锁清理测试单',
+        summary: '非运行态但残留 activeRunId 应在启动时自动清理',
+        status: 'plan_ready',
+        inInbox: true,
+        activeRunId: 'stale-orphan-run-id',
+        repoId: 'r-main',
+        plan: ['步骤 1'],
+        analysisReady: true,
+        highRisk: false,
+        riskReasons: [],
+      },
+      {
+        id: 'AZ-901',
+        azureWorkItemId: 901,
+        workItemType: 'User Story',
+        shortType: 'PBI',
+        source: 'azure',
+        organization: 'https://dev.azure.com/org-a',
+        project: 'ProjA',
+        title: 'Agile 流程未完成列测试',
+        summary: '移入未完成列不得被误归档',
+        azureState: 'New',
+        taskboardColumn: '计划',
+        boardColumn: 'planned',
+        status: 'not_started',
+        inInbox: false,
+        highRisk: false,
+        riskReasons: [],
+      },
+      {
+        id: 'AZ-888',
+        azureWorkItemId: 888,
+        workItemType: 'Task',
+        shortType: 'Task',
+        source: 'azure',
+        organization: 'https://dev.azure.com/org-a',
+        project: 'ProjA',
+        title: 'OrgA Old Risky Ticket',
+        summary: '旧组织曾命中敏感词与旧方案',
+        azureState: 'In Progress',
+        status: 'plan_ready',
+        inInbox: true,
+        analysisReady: true,
+        analyzedRepoId: 'r-main',
+        analyzedRepoFingerprint: 'old-fp',
+        plan: ['旧组织方案步骤'],
+        planVersion: 2,
+        pr: { id: 'PR-1', url: 'https://dev.azure.com/org-a/pr/1' },
+        highRisk: true,
+        riskReasons: ['生产库'],
+        stopReason: '命中高风险敏感词',
+        lastError: '旧组织历史报错',
+      },
+    ],
+    logs: [],
+    sprint: {
+      id: 'sp-1',
+      name: 'Sprint 1',
+      team: 'ProjA Team',
+      organization: 'https://dev.azure.com/org-a',
+      project: 'ProjA',
+      columns: [
+        { name: '未完成', key: 'planned', mappings: [{ workItemType: 'User Story', state: 'Active' }] },
+      ],
+    },
+  };
+  const seedConfig = {
+    port: 3929,
+    defaultEngine: 'agy',
+    engines: { agy: fakeSleepCli, codex: fakeSleepCli },
+    repos: [{ id: 'r-main', name: 'MainRepo', path: repoDir, baseBranch: 'main', prPlatform: 'azure', isDefault: true }],
+    dingtalk: { clientId: 'app-old', clientSecret: 'sec-old', processCodes: ['P1'], approverUserId: 'u1', onlyMyPendingTask: true },
+    azure: { organization: 'https://dev.azure.com/org-a', project: 'ProjA', team: 'ProjA Team', prMode: 'sandbox' },
+  };
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  const port = 3929;
+  let srv = null;
+  try {
+    srv = await startTempServer({ port, homeDir, seedState, seedConfig });
+    const hdrs = { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token };
+
+    // A. /api/state 返回服务端真实 version；注意 startTempServer 会将 running 重置为重启保护态，因此重新模拟一个排队/运行态或先验证孤儿 activeRunId 已清理
+    const st0 = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    assert.equal(st0.version, updaterMod.getCurrentAppVersion());
+    const orphanTask = st0.tasks.find((t) => t.id === 'T-ORPHAN-LOCK');
+    assert.equal(orphanTask.activeRunId, null);
+
+    // B. PUT /api/config 拒绝 "-" 开头 baseBranch (400)，且切换钉钉 clientId 未传新 secret 时自动清空旧 secret
+    const badBranchRes = await httpRequest({
+      port,
+      method: 'PUT',
+      reqPath: '/api/config',
+      headers: hdrs,
+      body: JSON.stringify({
+        repos: [{ id: 'r-bad', name: 'Bad', path: repoDir, baseBranch: '--output=/tmp/evil', prPlatform: 'azure' }],
+      }),
+    });
+    assert.equal(badBranchRes.status, 400);
+
+    const switchDtRes = await httpRequest({
+      port,
+      method: 'PUT',
+      reqPath: '/api/config',
+      headers: hdrs,
+      body: JSON.stringify({ dingtalk: { clientId: 'app-new-2', clientSecret: '' } }),
+    });
+    assert.equal(switchDtRes.status, 200);
+    assert.equal(JSON.parse(switchDtRes.body).config.dingtalk.hasSecret, false);
+
+    // C. authorize 缺少合法 mode 返回 400；plan 包含小写高风险 SQL 返回 403
+    const badModeRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-ORPHAN-LOCK/authorize',
+      headers: hdrs,
+      body: JSON.stringify({ mode: 'typo_mode' }),
+    });
+    assert.equal(badModeRes.status, 400);
+
+    const sqlPlanRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-ORPHAN-LOCK/plan',
+      headers: hdrs,
+      body: JSON.stringify({ plan: ['第一步：执行 drop table orders 清理'] }),
+    });
+    assert.equal(sqlPlanRes.status, 403);
+
+    // D. 分块（拆分多字节 UTF-8 中文字符到两个 TCP chunk）请求不出现乱码替换符
+    const payloadBuf = Buffer.from(JSON.stringify({ plan: ['步骤一：中文多字节跨块完整保留'] }), 'utf8');
+    const splitIdx = payloadBuf.indexOf(Buffer.from('中', 'utf8')) + 1; // 故意劈开 3 字节汉字“中”
+    const chunkedRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/api/tasks/T-ORPHAN-LOCK/plan',
+          headers: { ...hdrs, 'Content-Length': String(payloadBuf.length) },
+        },
+        (res) => {
+          let data = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => (data += c));
+          res.on('end', () => resolve({ status: res.statusCode, body: data }));
+        }
+      );
+      req.on('error', reject);
+      req.write(payloadBuf.subarray(0, splitIdx));
+      setTimeout(() => {
+        req.end(payloadBuf.subarray(splitIdx));
+      }, 15);
+    });
+    assert.equal(chunkedRes.status, 200);
+    assert.deepEqual(JSON.parse(chunkedRes.body).task.plan, ['步骤一：中文多字节跨块完整保留']);
+
+    // E. Azure 移入「未完成」列 + Agile Active 状态：放行成功且绝不误归档
+    const moveUnfinished = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/work-items/AZ-901/state',
+      headers: hdrs,
+      body: JSON.stringify({ column: '未完成' }),
+    });
+    assert.equal(moveUnfinished.status, 200, moveUnfinished.body);
+    const stAfterMove = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const az901 = stAfterMove.tasks.find((t) => t.id === 'AZ-901');
+    assert.equal(az901.azureState, 'Active');
+    assert.notEqual(az901.status, 'archived');
+    assert.notEqual(az901.boardColumn, 'done');
+
+    // F. 真实运行态互斥：启动 T-RUN-LOCK 后，并发改 plan / inbox(false) / unarchive / queue 全部返回 409，stop 干净释放
+    const runAuth = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-RUN-LOCK/authorize',
+      headers: hdrs,
+      body: JSON.stringify({ mode: 'analyze', engine: 'agy', repoId: 'r-main' }),
+    });
+    assert.equal(runAuth.status, 200);
+    for (const [act, reqBody] of [
+      ['plan', { plan: ['试图篡改运行中方案'] }],
+      ['inbox', { inInbox: false }],
+      ['unarchive', {}],
+      ['queue', {}],
+    ]) {
+      const r409 = await httpRequest({
+        port,
+        method: 'POST',
+        reqPath: `/api/tasks/T-RUN-LOCK/${act}`,
+        headers: hdrs,
+        body: JSON.stringify(reqBody),
+      });
+      assert.equal(r409.status, 409, `${act} should return 409 while running`);
+    }
+    const stopRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/T-RUN-LOCK/stop',
+      headers: hdrs,
+      body: '{}',
+    });
+    assert.equal(stopRes.status, 200);
+
+    // G. 跨组织同号工单 AZ-888 同步：切到 org-b 后彻底清除旧组织残留的 highRisk / analysisReady / pr / lastError
+    await httpRequest({
+      port,
+      method: 'PUT',
+      reqPath: '/api/config',
+      headers: hdrs,
+      body: JSON.stringify({ azure: { organization: 'https://dev.azure.com/org-b', project: 'ProjB', team: 'ProjB Team' } }),
+    });
+    const syncOrgB = await httpRequest({ port, reqPath: '/api/azure/sprint' });
+    assert.equal(syncOrgB.status, 200);
+    const stOrgB = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const az888 = stOrgB.tasks.find((t) => t.id === 'AZ-888');
+    assert.equal(az888.organization, 'https://dev.azure.com/org-b');
+    assert.equal(az888.title, 'OrgB Clean Ticket');
+    assert.equal(az888.analysisReady, false);
+    assert.equal(az888.pr, null);
+    assert.equal(az888.highRisk, false);
+    assert.deepEqual(az888.riskReasons, []);
+    assert.equal(az888.lastError, null);
+
+    // H. 版本下载 expectedVersion 漂移 (409) 与 SHA-256 摘要不匹配拦截 (502 + 0 文件落盘)
+    const dlTmp = path.join(root, 'dl-verify');
+    fs.mkdirSync(dlTmp, { recursive: true });
+    let digestServerPort = 0;
+    let serveBadHash = false;
+    const digestPayload = Buffer.from('VERIFIED_DMG_BYTES_PAYLOAD', 'utf8');
+    const digestServer = http.createServer((req, res) => {
+      const origin = `http://127.0.0.1:${digestServerPort}`;
+      if (req.url === '/latest') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            tag_name: 'v9.8.0',
+            html_url: 'https://github.com/zhengyazhao/devdesk-ai/releases/tag/v9.8.0',
+            assets: [
+              {
+                browser_download_url: `${origin}/DevDesk-AI-9.8.0.dmg`,
+                size: digestPayload.length,
+                digest: serveBadHash ? `sha256:${'0'.repeat(64)}` : undefined,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === '/DevDesk-AI-9.8.0.dmg') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(digestPayload);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => digestServer.listen(0, '127.0.0.1', r));
+    digestServerPort = digestServer.address().port;
+    try {
+      const apiUrl = `http://127.0.0.1:${digestServerPort}/latest`;
+      // expectedVersion 不一致 -> 409
+      await assert.rejects(
+        () => updaterMod.downloadLatestUpdateDmg({ apiUrl, downloadsDir: dlTmp, revealInFinder: false, expectedVersion: '9.7.0' }),
+        (err) => err.statusCode === 409
+      );
+      // SHA-256 不一致 -> 拦截抛错且 0 落盘文件
+      serveBadHash = true;
+      await assert.rejects(
+        () => updaterMod.downloadLatestUpdateDmg({ apiUrl, downloadsDir: dlTmp, revealInFinder: false, expectedVersion: '9.8.0' }),
+        /SHA-256/
+      );
+      assert.deepEqual(fs.readdirSync(dlTmp), []);
+    } finally {
+      await new Promise((r) => digestServer.close(r));
+    }
+  } finally {
+    if (srv) await srv.stop();
+    process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

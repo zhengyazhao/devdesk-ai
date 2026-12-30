@@ -39,9 +39,11 @@
     modelDrafts: {},
     modelFamilyDrafts: {},
     modelLevelDrafts: {},
+    appVersion: '',
     updateInfo: null,
     updateChecking: false,
     updateDownloading: false,
+    pendingManualUpdateToast: false,
     pendingAction: false,
   };
 
@@ -128,9 +130,17 @@
     { name: 'Done', key: 'done' },
   ];
 
+  function isDoneColLabel(low) {
+    if (!low) return false;
+    if (/(?:未|待|不|非)完成|incomplete|unfinished|undone|not\s+done/i.test(low)) {
+      return false;
+    }
+    return low === '完成' || low === '已完成' || low === 'done' || low === 'closed' || low === 'completed' || low.includes('closed') || /(?:^|[\s/·-])(?:已)?完成(?:$|[\s/·-])/.test(low);
+  }
+
   function colKeyFromName(name) {
     const low = String(name || '').trim().toLowerCase();
-    if (low.includes('完成') || low === 'done' || low.includes('closed')) return 'done';
+    if (isDoneColLabel(low)) return 'done';
     if (low.includes('测试') || low.includes('test') || low.includes('qa') || low.includes('verify')) return 'to_test';
     if (low.includes('bug')) return 'bug_confirm';
     if (low.includes('进行') || low.includes('progress') || low.includes('doing') || low.includes('active')) return 'in_progress';
@@ -350,8 +360,11 @@
     return data;
   }
 
-  async function loadState(preserveSelection = true, { fromEvent = false } = {}) {
+  async function loadState(preserveSelection = true, { fromEvent = false, forceSettingsRender = false } = {}) {
     const data = await api('/api/state');
+    if (data.version) {
+      state.appVersion = data.version;
+    }
     state.tasks = data.tasks || [];
     state.logs = data.logs || [];
     state.sprint = data.sprint || null;
@@ -377,7 +390,7 @@
       els.detailPane.contains(document.activeElement) &&
       ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
     const protectSettingsDraft =
-      fromEvent &&
+      !forceSettingsRender &&
       state.nav === 'settings' &&
       state.settingsTab === 'general' &&
       (state.settingsDirty || hasSettingsFocus);
@@ -1771,7 +1784,11 @@
       <div class="drawer-footer">
         <div class="drawer-footer-wrap">
           <div class="footer-left">
-            ${task.inInbox ? `<button class="btn btn-secondary" id="dtRmInboxBtn" type="button">移出待办</button>` : `<span class="footer-hint">需 AI 处理请先加入待办</span>`}
+            ${task.inInbox
+              ? ((task.status === 'running' || task.status === 'queued')
+                ? `<span class="footer-hint">AI 执行或排队中，如需移出请先去待办中止</span>`
+                : `<button class="btn btn-secondary" id="dtRmInboxBtn" type="button">移出待办</button>`)
+              : `<span class="footer-hint">需 AI 处理请先加入待办</span>`}
           </div>
           <div class="footer-actions">
             ${task.inInbox
@@ -1847,7 +1864,9 @@
       ? state.tasks.filter((t) => t.parentId === task.id && t.status !== 'archived')
       : [];
     const curCol = resolveAzureColumn(task);
-    const allowedPbiStates = ['New', 'Approved', 'Committed', 'Done'];
+    const allowedPbiStates = /user story/i.test(task.workItemType || '')
+      ? ['New', 'Active', 'Resolved', 'Closed']
+      : ['New', 'Approved', 'Committed', 'Done'];
     if (isPbi && task.azureState && !allowedPbiStates.includes(task.azureState)) {
       allowedPbiStates.unshift(task.azureState);
     }
@@ -1923,7 +1942,9 @@
       <div class="drawer-footer">
         ${task.inInbox
           ? `<button class="btn btn-primary" id="drawerGoInboxBtn" type="button">去待办处理</button>
-             <button class="btn btn-secondary" id="drawerRemoveInboxBtn" type="button">移出待办</button>`
+             ${(task.status === 'running' || task.status === 'queued')
+               ? ''
+               : '<button class="btn btn-secondary" id="drawerRemoveInboxBtn" type="button">移出待办</button>'}`
           : `<button class="btn btn-primary" id="drawerAddInboxBtn" type="button">加入待办</button>
              <button class="btn btn-secondary" id="drawerAnalyzeBtn" type="button">让 AI 查代码给方案</button>`}
       </div>
@@ -2055,7 +2076,22 @@
   }
 
   function renderSprintBoard() {
-    const liveItems = state.tasks.filter((t) => t.source === 'azure' && t.status !== 'archived');
+    const curSprintOrg = String(state.sprint?.organization || state.config?.azure?.organization || '')
+      .trim()
+      .replace(/\/+$/, '')
+      .toLowerCase();
+    const curSprintProj = String(state.sprint?.project || state.config?.azure?.project || '')
+      .trim()
+      .toLowerCase();
+    const liveItems = state.tasks.filter((t) => {
+      if (t.source !== 'azure' || t.status === 'archived') return false;
+      if (t.inCurrentSprint === false) return false;
+      const tOrg = String(t.organization || '').trim().replace(/\/+$/, '').toLowerCase();
+      if (curSprintOrg && tOrg && tOrg !== curSprintOrg) return false;
+      const tProj = String(t.project || '').trim().toLowerCase();
+      if (curSprintProj && tProj && tProj !== curSprintProj) return false;
+      return true;
+    });
     const assignees = [...new Set(liveItems.map((t) => t.assignee || t.submitter || '未指派'))].sort();
 
     let filtered = liveItems;
@@ -2385,7 +2421,7 @@
           });
           state.azureStatus = r.status;
           toast('已切换并关联所选 Azure 组织/项目');
-          await loadState(true);
+          await loadState(true, { forceSettingsRender: true });
         } catch (err) {
           toast(err.message, 'error');
         }
@@ -2419,50 +2455,80 @@
     }
   }
 
-  function renderSettingsVersionBarInner() {
+  function renderAboutSettingsCardInner() {
     const u = state.updateInfo;
+    const currentVer = u?.currentVersion || state.appVersion || '1.0.0';
+
     if (u?.hasUpdate) {
       const notesBtn = u.notes
-        ? '<button class="diff-toggle" id="viewReleaseNotesBtn" type="button">更新说明</button>'
+        ? '<button class="btn btn-secondary btn-sm" id="viewReleaseNotesBtn" type="button">更新说明</button>'
         : '';
       const dlLabel = u.dmgUrl
         ? (state.updateDownloading ? '下载中…' : '下载更新 (.dmg)')
         : (state.updateDownloading ? '打开中…' : '前往下载页 ↗');
-      const dlBtn = `<button class="btn btn-primary btn-sm" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${dlLabel}</button>`;
       return `
-        <span class="version-pill-new"><span class="status-dot dot-indigo"></span>发现新版本 v${esc(u.latestVersion)}</span>
-        ${notesBtn}
-        ${dlBtn}
-        <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking || state.updateDownloading ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '重新检查'}</button>
+        <div class="panel-card-head">
+          <span class="panel-card-title">关于 DevDesk AI</span>
+          <span class="version-pill-new"><span class="status-dot dot-indigo"></span>发现新版本 v${esc(u.latestVersion)}</span>
+        </div>
+        <div class="about-card-body">
+          <div class="about-version-meta">
+            <div class="about-version-line">当前版本 <strong>v${esc(currentVer)}</strong> → 最新版本 <strong>v${esc(u.latestVersion)}</strong></div>
+            <div class="about-version-sub">下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地 ~/.devdesk-ai 配置与工单记录全部自动保留。</div>
+          </div>
+          <div class="about-card-actions">
+            ${notesBtn}
+            <button class="btn btn-primary btn-sm" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${dlLabel}</button>
+            <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking || state.updateDownloading ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '重新检查'}</button>
+          </div>
+        </div>
       `;
     }
-    const ver = u?.currentVersion || '1.0.0';
-    const suffix = u?.ok ? ' · 已是最新' : '';
+
+    const headBadgeSuffix = u?.ok ? (u.noReleaseYet ? ' · 暂未发布线上 Release' : ' · 已是最新') : '';
+    const statusText = u?.ok
+      ? (u.noReleaseYet ? '官方 GitHub Releases 尚未发布线上安装包，当前运行本地构建版本' : '当前已是最新版本')
+      : (u?.error ? u.error : '支持从 GitHub Releases 检查并一键下载新版安装包（自动保留本地配置）');
     return `
-      <span class="version-current">v${esc(ver)}${suffix}</span>
-      <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '检查更新'}</button>
+      <div class="panel-card-head">
+        <span class="panel-card-title">关于 DevDesk AI</span>
+        <span class="version-current">v${esc(currentVer)}${headBadgeSuffix}</span>
+      </div>
+      <div class="about-card-body">
+        <div class="about-version-meta">
+          <div class="about-version-sub">${esc(statusText)} · <a class="diff-toggle" href="https://github.com/zhengyazhao/devdesk-ai" target="_blank" rel="noopener noreferrer" style="text-decoration:none">GitHub 仓库 ↗</a></div>
+        </div>
+        <div class="about-card-actions">
+          <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '检查更新'}</button>
+        </div>
+      </div>
     `;
   }
 
-  function updateSettingsVersionBarInPlace() {
+  function updateAboutCardInPlace() {
     renderNav();
-    const bar = document.getElementById('settingsVersionBar');
-    if (bar) {
-      bar.innerHTML = renderSettingsVersionBarInner();
-      bindSettingsVersionBarActions();
+    const card = document.getElementById('aboutSettingsCard');
+    if (card) {
+      card.innerHTML = renderAboutSettingsCardInner();
+      bindAboutSettingsCardActions();
     }
   }
 
   async function downloadAppUpdate() {
     if (state.updateDownloading) return;
     state.updateDownloading = true;
-    updateSettingsVersionBarInPlace();
+    updateAboutCardInPlace();
     try {
-      const r = await api('/api/system/update/download', { method: 'POST', body: '{}' });
+      const expectedVersion = state.updateInfo?.latestVersion || '';
+      const r = await api('/api/system/update/download', {
+        method: 'POST',
+        body: JSON.stringify({ expectedVersion }),
+      });
       if (r.downloaded) {
-        toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，拖入应用程序覆盖即可（配置自动保留）`);
+        toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
       } else if (r.upToDate) {
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || '1.0.0'}`);
+        if (state.updateInfo) state.updateInfo.hasUpdate = false;
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.0'}`);
       } else if (r.releaseUrl) {
         if (!r.openedInBrowser) {
           window.open(r.releaseUrl, '_blank', 'noopener,noreferrer');
@@ -2471,39 +2537,47 @@
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
+      checkAppUpdate(false);
     } finally {
       state.updateDownloading = false;
-      updateSettingsVersionBarInPlace();
+      updateAboutCardInPlace();
     }
   }
 
   async function checkAppUpdate(manual = false) {
-    if (state.updateChecking) return;
+    if (state.updateChecking) {
+      if (manual) state.pendingManualUpdateToast = true;
+      return;
+    }
     state.updateChecking = true;
-    updateSettingsVersionBarInPlace();
+    if (manual) state.pendingManualUpdateToast = true;
+    updateAboutCardInPlace();
     try {
       const info = await api(`/api/system/update?force=${manual ? '1' : '0'}`);
       state.updateInfo = info;
-      if (manual) {
+      if (state.pendingManualUpdateToast) {
         if (!info.ok) {
           toast(info.error || '检查更新失败，请稍后重试', 'error');
         } else if (info.hasUpdate) {
           toast(`发现新版本 v${info.latestVersion}，可点击「下载更新 (.dmg)」安装`);
+        } else if (info.noReleaseYet) {
+          toast(`当前版本 v${info.currentVersion || state.appVersion || '1.0.0'}（线上尚未发布新 Release）`);
         } else {
-          toast(`当前已是最新版本 v${info.currentVersion || '1.0.0'}`);
+          toast(`当前已是最新版本 v${info.currentVersion || state.appVersion || '1.0.0'}`);
         }
       }
     } catch (err) {
-      if (manual) {
+      if (state.pendingManualUpdateToast) {
         toast(err.message || '检查更新失败', 'error');
       }
     } finally {
       state.updateChecking = false;
-      updateSettingsVersionBarInPlace();
+      state.pendingManualUpdateToast = false;
+      updateAboutCardInPlace();
     }
   }
 
-  function bindSettingsVersionBarActions() {
+  function bindAboutSettingsCardActions() {
     const checkBtn = document.getElementById('checkUpdateBtn');
     if (checkBtn) {
       checkBtn.onclick = () => checkAppUpdate(true);
@@ -2519,7 +2593,7 @@
         if (!u?.notes) return;
         openModal({
           title: `DevDesk AI v${u.latestVersion} 更新说明`,
-          desc: '下载新版 .dmg 后拖入「应用程序」覆盖即可，本地 ~/.devdesk-ai 配置与历史数据全部自动保留。',
+          desc: '下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地 ~/.devdesk-ai 配置与历史数据全部自动保留。',
           withInput: true,
           readOnly: true,
           initialValue: u.notes,
@@ -2532,6 +2606,19 @@
       };
     }
   }
+
+  // 供 macOS 顶部应用菜单与右上角状态栏「检查更新…」直接唤起（自动收起抽屉并保留未保存的设置页草稿）
+  window.__devdeskTriggerUpdateCheck = () => {
+    closeDrawer();
+    if (state.nav !== 'settings' || state.settingsTab !== 'general') {
+      state.nav = 'settings';
+      state.settingsTab = 'general';
+      loadAzureStatus();
+      render();
+    }
+    document.getElementById('aboutSettingsCard')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    checkAppUpdate(true);
+  };
 
   function renderSettingsPage() {
     const cfg = state.config || { repos: [], dingtalk: {}, azure: {}, redlines: [] };
@@ -2579,10 +2666,7 @@
       els.detailPane.innerHTML = `
         <div class="page-scroll">
           <div class="page-inner">
-            <div class="settings-title-row">
-              <h1 class="page-title">设置</h1>
-              <div class="version-bar" id="settingsVersionBar">${renderSettingsVersionBarInner()}</div>
-            </div>
+            <h1 class="page-title">设置</h1>
             ${tabsHtml}
             <div class="archive-toolbar">
               <div class="type-seg" id="archSourceSeg">
@@ -2626,7 +2710,6 @@
           await loadState(true);
         };
       });
-      bindSettingsVersionBarActions();
       return;
     }
 
@@ -2653,10 +2736,7 @@
     els.detailPane.innerHTML = `
       <div class="page-scroll">
         <div class="page-inner">
-          <div class="settings-title-row">
-            <h1 class="page-title">设置</h1>
-            <div class="version-bar" id="settingsVersionBar">${renderSettingsVersionBarInner()}</div>
-          </div>
+          <h1 class="page-title">设置</h1>
           ${tabsHtml}
 
           <div class="panel-card" id="azSettingsCard">
@@ -2775,6 +2855,10 @@
               ${(cfg.redlines || []).map((r) => `<li>${esc(r)}</li>`).join('')}
             </ul>
           </div>
+
+          <div class="panel-card" id="aboutSettingsCard">
+            ${renderAboutSettingsCardInner()}
+          </div>
         </div>
       </div>
     `;
@@ -2821,7 +2905,7 @@
           body: JSON.stringify({ defaultEngine, maxConcurrentRuns, defaultModels }),
         });
         toast('AI 引擎、模型与并发设置已保存');
-        await loadState(true);
+        await loadState(true, { forceSettingsRender: true });
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -2865,7 +2949,7 @@
                 ? '团队配置已导入（保留了你现有的个人 UserID）'
                 : '团队配置已导入，请点击「手机号查 ID」填入你的钉钉 UserID'
             );
-            await loadState(true);
+            await loadState(true, { forceSettingsRender: true });
           } catch (err) {
             toast(err.message, 'error');
           }
@@ -2902,7 +2986,7 @@
       try {
         await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
         toast('钉钉 OA 配置已保存（本机权限 0600）');
-        await loadState(true);
+        await loadState(true, { forceSettingsRender: true });
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -2940,7 +3024,7 @@
         });
         state.oaTemplates = r.templates || [];
         toast(`已拉取 ${state.oaTemplates.length} 个 OA 审批模板`);
-        await loadState(true);
+        await loadState(true, { forceSettingsRender: true });
       } catch (err) {
         toast(err.message, 'error');
       } finally {
@@ -2954,7 +3038,7 @@
         await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
         const r = await api('/api/dingtalk/sync', { method: 'POST' });
         toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
-        await loadState(true);
+        await loadState(true, { forceSettingsRender: true });
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -2971,7 +3055,7 @@
           await api('/api/dingtalk/connect', { method: 'POST' });
           toast(isPolling ? '已开启只读定时轮询' : '钉钉 OA Stream 网关已连接');
         }
-        await loadState(true);
+        await loadState(true, { forceSettingsRender: true });
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -3020,7 +3104,7 @@
       const repos = [...latestRepos, { id: `repo-${Date.now()}`, name, path: repoPath, baseBranch, prPlatform, testCommand, isDefault: latestRepos.length === 0, isSandbox: false }];
       await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
       toast('已添加本地仓库');
-      await loadState(true);
+      await loadState(true, { forceSettingsRender: true });
       const scrollAfter = els.detailPane.querySelector('.page-scroll');
       if (scrollAfter) scrollAfter.scrollTop = curScroll;
       document.getElementById('newRepoName')?.focus({ preventScroll: true });
@@ -3033,14 +3117,14 @@
         const repos = (state.config?.repos || []).filter((r) => r.id !== delId);
         await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
         toast('已移除仓库');
-        await loadState(true);
+        await loadState(true, { forceSettingsRender: true });
         const scrollAfter = els.detailPane.querySelector('.page-scroll');
         if (scrollAfter) scrollAfter.scrollTop = curScroll;
       };
     });
 
     state.settingsDirty = false;
-    bindSettingsVersionBarActions();
+    bindAboutSettingsCardActions();
     els.detailPane.querySelectorAll('input, textarea, select').forEach((el) => {
       const markDirty = () => {
         state.settingsDirty = true;
