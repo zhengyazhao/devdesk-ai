@@ -36,6 +36,11 @@
       codex: { defaultModel: '', defaultReasoningEffort: 'medium', source: 'fallback', models: [], families: [] },
     },
     expandedDiffIds: new Set(),
+    drawerTabByTask: {}, // `${taskId}` -> 'plan' | 'chat'
+    originOpenByTask: {}, // `${taskId}:${tab}` -> boolean
+    convCacheByTask: {}, // `${taskId}` -> { syncKey, loading, items }
+    convInputDrafts: {}, // `${taskId}` -> string
+    expandedRawTurnIds: new Set(),
     constraintDrafts: {},
     planDrafts: {},
     modelDrafts: {},
@@ -74,6 +79,330 @@
   const RASTER_DATA_IMG_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
   const ICON_ZOOM_IN = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>`;
   const ICON_PAPERCLIP = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>`;
+  const ICON_AI_SPARKLE = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4Q11 12 18 13Q11 14 10 22Q9 14 2 13Q9 12 10 4Z"></path><path d="M19 2v6M16 5h6"></path></svg>`;
+  const ICON_CHAT_BUBBLE = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>`;
+  const ICON_PERSON_MINI = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"></circle><path d="M4 20a8 7 0 0 1 16 0"></path></svg>`;
+  const ICON_FOLDER_MINI = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h5l2 2.5h7a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"></path></svg>`;
+  const ICON_DING_PLANE = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none"><path fill="#118dfb" d="M2 5.2 12.2 9l9.8-5.4-5.4 13.8-5.4-2.7-3.6 4.5-.9-7.2Z"></path><path fill="#5cc3ff" d="M2 5.2 12.2 9 22 3.6 6.7 12Z"></path><path fill="#0568db" d="M6.7 12 22 3.6 10.8 14.5l-3.2 4.7Z"></path></svg>`;
+  const ICON_COPY_MINI = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+  const ICON_SYNC_MINI = `<svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>`;
+
+  // 稳定按姓名分配柔和色彩姓氏圆头像（跨迭代看板、待办看板与抽屉保持同一人同色）
+  function cleanPersonDisplayName(rawName) {
+    const raw = String(rawName || '').trim();
+    if (!raw) return '未指派';
+    const noAngle = raw.replace(/<[^>]+>/g, '').trim();
+    if (noAngle.includes('@')) {
+      return noAngle.split('@')[0].trim() || noAngle;
+    }
+    return noAngle;
+  }
+
+  function renderPersonBadge(rawName, { compact = false } = {}) {
+    const display = cleanPersonDisplayName(rawName);
+    const ch = [...display][0] || '?';
+    let hash = 0;
+    for (let i = 0; i < display.length; i += 1) {
+      hash = (hash * 31 + display.charCodeAt(i)) >>> 0;
+    }
+    const tone = hash % 5;
+    return `<span class="person-chip${compact ? ' is-compact' : ''}" title="${esc(rawName || display)}"><i class="person-avatar tone-${tone}" aria-hidden="true">${esc(ch.toUpperCase())}</i><span class="person-name">${esc(display)}</span></span>`;
+  }
+
+  function formatShortClock(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    if (sameDay) return `${hh}:${mm}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+  }
+
+  function formatModelShortBadge(engine, model, effort) {
+    const eng = engine ? String(engine).toUpperCase() : '';
+    const cleanModel = String(model || '')
+      .replace(/^gemini-4-/i, '')
+      .replace(/^claude-/i, 'Claude ')
+      .replace(/-/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase())
+      .trim();
+    const cleanEffort = effort && !cleanModel.toLowerCase().includes(String(effort).toLowerCase())
+      ? String(effort).replace(/^\w/, (c) => c.toUpperCase())
+      : '';
+    return [eng, cleanModel, cleanEffort].filter(Boolean).join(' · ');
+  }
+
+  // 读取并缓存单个任务的多轮 AI 对话记录（兼容历史无 jsonl 任务自动回填）
+  function buildSynthesizedConversation(task) {
+    const out = [];
+    const auths = Array.isArray(task.authorizations) ? task.authorizations : [];
+    const corrs = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
+    for (const a of auths) {
+      out.push({
+        id: a.id || `auth-${out.length}`,
+        ts: a.authorizedAt || task.createdAt,
+        role: 'user',
+        kind: a.action === 'develop' ? 'develop_request' : 'analyze_request',
+        engine: a.engine || task.engine,
+        model: a.model || task.model,
+        reasoningEffort: a.reasoningEffort || task.reasoningEffort,
+        planVersion: a.planVersion || 0,
+        summary: a.action === 'develop'
+          ? '确认按方案隔离开发并提 PR'
+          : (a.constraintNote ? `只读排查：${a.constraintNote}` : '发起 AI 只读查代码'),
+      });
+    }
+    for (const c of corrs) {
+      out.push({
+        id: `corr-${c.version || 0}-${c.createdAt || out.length}`,
+        ts: c.createdAt || task.updatedAt,
+        role: 'user',
+        kind: 'correction',
+        planVersion: c.version || 0,
+        summary: c.feedback || '',
+      });
+    }
+    const analysis = task.analysis || task.investigation;
+    if (analysis?.headline) {
+      out.push({
+        id: `ana-cur-${task.planVersion || 1}`,
+        ts: task.updatedAt,
+        role: 'assistant',
+        kind: 'analysis_result',
+        engine: task.engine,
+        model: task.model,
+        reasoningEffort: task.reasoningEffort,
+        planVersion: task.planVersion || 1,
+        summary: analysis.headline,
+        details: Array.isArray(task.plan) ? task.plan : [],
+        rawOutput: analysis.rawOutput || '',
+      });
+    }
+    if (task.pr) {
+      out.push({
+        id: `pr-${task.pr.number}`,
+        ts: task.updatedAt,
+        role: 'assistant',
+        kind: 'develop_result',
+        engine: task.engine,
+        model: task.model,
+        planVersion: task.planVersion || 1,
+        summary: `PR #${task.pr.number} · 分支 ${task.pr.branch || ''} · ${task.pr.testSummary || '开发完成'}`,
+        details: Array.isArray(task.pr.highlights) ? task.pr.highlights : [],
+      });
+    }
+    if (task.lastError) {
+      out.push({
+        id: `err-latest`,
+        ts: task.updatedAt,
+        role: 'system',
+        kind: 'run_failed',
+        engine: task.engine,
+        model: task.model,
+        summary: task.lastError,
+      });
+    }
+    return out;
+  }
+
+  function normalizeConversationTimeline(task, rawItems = []) {
+    const source = Array.isArray(rawItems) && rawItems.length > 0 ? rawItems : buildSynthesizedConversation(task);
+    const merged = [];
+    for (let i = 0; i < source.length; i += 1) {
+      const cur = source[i];
+      if (!cur) continue;
+      // 紧跟在「纠正 AI」后的自动重查请求合并模型元信息，不重复渲染一条冗余的“发起只读查代码”气泡
+      if (
+        cur.kind === 'correction' &&
+        source[i + 1]?.kind === 'analyze_request'
+      ) {
+        const nextReq = source[i + 1];
+        merged.push({
+          ...cur,
+          engine: cur.engine || nextReq.engine,
+          model: cur.model || nextReq.model,
+          reasoningEffort: cur.reasoningEffort || nextReq.reasoningEffort,
+        });
+        i += 1;
+        continue;
+      }
+      merged.push(cur);
+    }
+    return merged;
+  }
+
+  function bindRawTurnToggles(container) {
+    if (!container) return;
+    container.querySelectorAll('[data-raw-turn]').forEach((det) => {
+      det.addEventListener('toggle', () => {
+        const tid = det.dataset.rawTurn;
+        if (!tid) return;
+        if (det.open) state.expandedRawTurnIds.add(tid);
+        else state.expandedRawTurnIds.delete(tid);
+      });
+    });
+  }
+
+  function snapshotDrawerScroll(nextKey) {
+    const prevKey = state._drawerScrollKey || '';
+    const bodyEl = els.drawerPanel?.querySelector('.drawer-body');
+    const prevTop = bodyEl ? bodyEl.scrollTop : 0;
+    state._drawerScrollKey = nextKey;
+    return { preserve: Boolean(nextKey && prevKey === nextKey), scrollTop: prevTop };
+  }
+
+  function restoreDrawerScroll(snap) {
+    if (!snap?.preserve || !(snap.scrollTop > 0)) return;
+    const bodyEl = els.drawerPanel?.querySelector('.drawer-body');
+    if (bodyEl) bodyEl.scrollTop = snap.scrollTop;
+  }
+
+  async function ensureTaskConversationLoaded(task, { force = false } = {}) {
+    if (!task?.id) return;
+    const syncKey = `${task.conversationCount || 0}:${task.updatedAt || ''}:${task.status || ''}`;
+    const cached = state.convCacheByTask[task.id];
+    if (!force && cached && (cached.loading || cached.syncKey === syncKey)) {
+      return;
+    }
+    state.convCacheByTask[task.id] = {
+      syncKey,
+      loading: true,
+      items: cached?.items || [],
+    };
+    try {
+      const res = await api(`/api/tasks/${encodeURIComponent(task.id)}/conversation?limit=80`);
+      state.convCacheByTask[task.id] = {
+        syncKey,
+        loading: false,
+        items: Array.isArray(res?.items) ? res.items : [],
+      };
+    } catch {
+      state.convCacheByTask[task.id] = {
+        syncKey,
+        loading: false,
+        items: cached?.items || [],
+      };
+    }
+    // 就地轻量刷新角标与时间线，绝不整抽屉重绘冲掉用户的输入焦点或滚动位置
+    if (state.drawerTaskId === task.id && state.drawerMode === 'inbox') {
+      const latestTask = state.tasks.find((t) => t.id === task.id) || task;
+      const chatTabLabel = els.drawerPanel.querySelector('[data-drawer-tab="chat"] span');
+      if (chatTabLabel) {
+        chatTabLabel.textContent = `对话记录 (${getTaskDisplayTurnCount(latestTask)})`;
+      }
+      const wrap = els.drawerPanel.querySelector('#convTimelineList');
+      if (wrap) {
+        const bodyEl = els.drawerPanel.querySelector('.drawer-body');
+        const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
+        wrap.innerHTML = renderConversationEventsHtml(latestTask);
+        bindRawTurnToggles(wrap);
+        if (bodyEl && prevScrollTop > 0) {
+          bodyEl.scrollTop = prevScrollTop;
+        }
+      }
+    }
+  }
+
+  function getTaskDisplayTurnCount(task) {
+    const cached = state.convCacheByTask[task.id];
+    if (cached && Array.isArray(cached.items) && (cached.items.length > 0 || !cached.loading)) {
+      return normalizeConversationTimeline(task, cached.items).length;
+    }
+    if (task.conversationCount > 0) {
+      const corrCount = Array.isArray(task.correctionHistory) ? task.correctionHistory.length : 0;
+      return Math.max(1, task.conversationCount - corrCount);
+    }
+    return normalizeConversationTimeline(task, []).length;
+  }
+
+  function renderConversationEventsHtml(task) {
+    const cached = state.convCacheByTask[task.id];
+    const items = normalizeConversationTimeline(task, cached?.items || []);
+    if (cached?.loading && items.length === 0) {
+      return `<div class="conv-empty-box">正在读取对话记录…</div>`;
+    }
+    if (items.length === 0) {
+      return `<div class="conv-empty-box">当前任务尚未产生 AI 对话记录。可在下方输入排查方向直接发送，或点击底部「让 AI 查代码给方案」。</div>`;
+    }
+
+    let latestPlanIdx = -1;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (items[i].kind === 'analysis_result') {
+        latestPlanIdx = i;
+        break;
+      }
+    }
+
+    return items.map((item, idx) => {
+      const turnId = item.id || `turn-${idx}`;
+      const isAssistant = item.role === 'assistant';
+      const isCorrection = item.kind === 'correction';
+      const isFailed = item.kind === 'run_failed';
+      const isStopped = item.kind === 'run_stopped';
+      const isCurrentPlan = idx === latestPlanIdx && (task.status === 'plan_ready' || task.analysisReady);
+      const engName = (item.engine || task.engine || 'AGY').toUpperCase();
+      const modelTag = formatModelShortBadge(
+        isAssistant ? '' : item.engine,
+        item.model,
+        item.reasoningEffort
+      );
+
+      let titleText = '系统事件';
+      if (isCorrection) {
+        titleText = '你 · 纠正 AI';
+      } else if (item.kind === 'analyze_request') {
+        titleText = '你 · 发起只读排查';
+      } else if (item.kind === 'develop_request') {
+        titleText = '你 · 确认隔离开发';
+      } else if (isStopped) {
+        titleText = '你 · 中止任务';
+      } else if (item.kind === 'analysis_result') {
+        const ver = item.planVersion || 1;
+        titleText = `${engName} · ${ver > 1 ? `更新为方案 v${ver}` : `生成初版方案 v${ver}`}`;
+      } else if (item.kind === 'develop_result') {
+        titleText = `${engName} · 隔离开发完成`;
+      } else if (isFailed) {
+        titleText = `${engName} · 执行异常`;
+      }
+
+      const bubbleCls = isCorrection
+        ? 'is-correction'
+        : (isFailed ? 'is-error' : (isAssistant ? 'is-assistant' : 'is-user'));
+      const railCls = isAssistant ? 'is-ai' : (isFailed ? 'is-err' : 'is-human');
+      const detailsList = Array.isArray(item.details) ? item.details.filter(Boolean) : [];
+      const rawText = String(item.rawOutput || '').trim();
+      const rawOpen = state.expandedRawTurnIds.has(turnId);
+
+      return `
+        <div class="conv-event">
+          <i class="conv-rail-icon ${railCls}" aria-hidden="true">${isAssistant ? ICON_AI_SPARKLE : ICON_PERSON_MINI}</i>
+          <div class="conv-bubble ${bubbleCls}">
+            <div class="conv-bubble-head">
+              <strong class="conv-bubble-title">${esc(titleText)}</strong>
+              ${isCurrentPlan ? `<span class="conv-current-tag"><i></i>当前方案</span>` : ''}
+              ${modelTag ? `<small class="conv-model-meta">${esc(modelTag)}</small>` : ''}
+              <time class="conv-time">${esc(formatShortClock(item.ts))}</time>
+            </div>
+            <div class="conv-bubble-body">${formatRichInline(item.summary || '')}</div>
+            ${detailsList.length > 0 && item.kind === 'analysis_result' ? `
+              <ol class="conv-step-mini-list">
+                ${detailsList.slice(0, 4).map((d) => `<li>${formatRichInline(d)}</li>`).join('')}
+              </ol>
+            ` : ''}
+            ${rawText ? `
+              <details class="conv-raw-details" data-raw-turn="${esc(turnId)}" ${rawOpen ? 'open' : ''}>
+                <summary>展开 AI 原始输出 ▸</summary>
+                <pre class="conv-raw-pre">${esc(rawText)}</pre>
+              </details>
+            ` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
 
   function resolveTaskImageSrc(rawUrl) {
     const clean = String(rawUrl || '').trim();
@@ -1043,6 +1372,13 @@
     const correctBtn = q('#correctBtn');
     if (correctBtn) {
       correctBtn.onclick = () => {
+        if (inDrawer && state.drawerMode === 'inbox') {
+          state.drawerTabByTask[task.id] = 'chat';
+          onReRender?.();
+          const inpNow = document.getElementById('convInlineInput');
+          if (inpNow && !inpNow.disabled) inpNow.focus();
+          return;
+        }
         const chosenEngine = q('#engineSelect')?.value || task.engine || 'agy';
         const chosenFam = q('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
         const chosenLv = q('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
@@ -1184,97 +1520,93 @@
 
     const cardHtml = (t, colKey) => {
       const isAz = t.source === 'azure';
+      const laneClass = colKey === 'running' ? 'is-lane-running' : (colKey === 'done' ? 'is-lane-done' : 'is-lane-todo');
       const srcClass = isAz ? 'is-azure' : 'is-dingtalk';
       const selectedClass = state.drawerTaskId === t.id && state.drawerMode === 'inbox' ? 'is-selected' : '';
-      const srcBadge = `<span class="src-badge ${isAz ? 'azure' : 'dingtalk'}">${isAz ? `迭代 · ${esc(t.shortType || 'Task')}` : '钉钉'}</span>`;
+      const azSubType = t.shortType || 'Task';
+      const srcBadge = isAz
+        ? `<span class="src-badge ${azSubType === 'Bug' ? 'azure-bug' : 'azure'}">迭代 · ${esc(azSubType)}</span>`
+        : `<span class="src-badge dingtalk">${ICON_DING_PLANE}<span>钉钉</span></span>`;
       const person = t.assignee || t.submitter || '未知';
       const repoName = getRepoName(t.repoId, t);
-      const analysis = t.analysis || t.investigation;
 
-      let midHtml = '';
-      let footLeft = '';
-      let footActions = '';
+      let rightChip = '';
+      let extraBodyHtml = '';
+      let footRightHtml = `<time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>`;
 
       if (colKey === 'todo') {
         if (t.highRisk) {
-          midHtml = `<span class="kanban-status-pill is-failed"><span class="status-dot dot-red"></span>高风险拦截</span>`;
-          footLeft = '仅支持人工处理';
-          footActions = `<button class="kanban-btn" data-card-finish="${esc(t.id)}" type="button">结束</button>`;
+          rightChip = `<span class="kanban-state-chip is-danger">高风险拦截</span>`;
+          footRightHtml = `<button class="kanban-btn" data-card-finish="${esc(t.id)}" type="button">结束</button>`;
         } else {
-          footLeft = relTime(t.updatedAt);
-          footActions = `<button class="kanban-btn primary" data-card-analyze="${esc(t.id)}" type="button">▷ 启动 AI</button>`;
+          rightChip = `<span class="kanban-state-chip is-todo">待分析</span>`;
+          footRightHtml = `
+            <time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>
+            <button class="kanban-btn primary is-compact-btn" data-card-analyze="${esc(t.id)}" type="button">启动 AI</button>
+          `;
         }
       } else if (colKey === 'running') {
         if (t.status === 'queued') {
-          midHtml = `<span class="kanban-status-pill is-running" data-stage-id="${esc(t.id)}"><span class="status-dot dot-indigo"></span>${esc(t.runStage || '排队等待中…')}</span>`;
-          footLeft = `${esc((t.engine || 'agy').toUpperCase())}${t.model ? ` · ${esc(t.model)}` : ''}`;
-          footActions = `<button class="kanban-btn" data-card-stop="${esc(t.id)}" type="button">取消排队</button>`;
+          rightChip = `<span class="kanban-state-chip is-running" data-stage-id="${esc(t.id)}">${esc(t.runStage || '排队中')}</span>`;
+          footRightHtml = `<button class="kanban-btn is-compact-btn" data-card-stop="${esc(t.id)}" type="button">取消排队</button>`;
         } else if (t.status === 'running') {
           const startedIso = getRunningStartIso(t);
-          midHtml = `<span class="kanban-status-pill is-running" data-stage-id="${esc(t.id)}"><span class="status-dot dot-indigo"></span>${esc(t.runStage || 'AI 执行中…')}</span>`;
-          footLeft = `<span data-elapsed-since="${esc(startedIso || '')}">${formatElapsed(startedIso)}</span>`;
-          footActions = `<button class="kanban-btn danger" data-card-stop="${esc(t.id)}" type="button">中止</button>`;
-        } else {
-          // failed：极简错误展示，不渲染多步伪进度，也不放查看日志
-          midHtml = `<span class="kanban-status-pill is-failed"><span class="status-dot dot-red"></span>执行失败</span>
-            ${t.lastError ? `<div class="kanban-error-line">${esc(t.lastError)}</div>` : ''}`;
-          footLeft = relTime(t.updatedAt);
-          footActions = `
-            <button class="kanban-btn" data-card-open="${esc(t.id)}" type="button">查看详情</button>
-            <button class="kanban-btn primary" data-card-analyze="${esc(t.id)}" type="button">↻ 重新执行</button>
+          const shortStage = String(t.runStage || '正在分析代码').replace(/…|\.\.\.$/g, '');
+          rightChip = `<span class="kanban-state-chip is-running" data-stage-id="${esc(t.id)}">${esc(shortStage)}</span>`;
+          footRightHtml = `
+            <span class="kanban-card-time" data-elapsed-since="${esc(startedIso || '')}">${formatElapsed(startedIso)}</span>
+            <button class="kanban-btn danger is-compact-btn" data-card-stop="${esc(t.id)}" type="button">中止</button>
           `;
+        } else {
+          rightChip = `<span class="kanban-state-chip is-danger">执行失败</span>`;
+          if (t.lastError) {
+            extraBodyHtml = `<div class="kanban-error-line">${esc(t.lastError)}</div>`;
+          }
+          footRightHtml = `<button class="kanban-btn primary is-compact-btn" data-card-analyze="${esc(t.id)}" type="button">重试</button>`;
         }
+      } else if (t.status === 'pending_review' && t.pr) {
+        rightChip = `<span class="kanban-state-chip is-done">${esc(t.pr.testSummary?.includes('通过') ? '单测通过' : '待审')} · PR #${esc(t.pr.number)}</span>`;
+        footRightHtml = `
+          <time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>
+          <button class="kanban-btn primary is-compact-btn" data-card-finish="${esc(t.id)}" data-finish-reason="确认完成" type="button">验收</button>
+        `;
       } else {
-        // 已完成（plan_ready / pending_review）
-        if (t.status === 'pending_review' && t.pr) {
-          midHtml = `<span class="kanban-status-pill is-done"><span class="status-dot dot-green"></span>${esc(t.pr.testSummary || '单测通过')} · PR #${esc(t.pr.number)}</span>`;
-          footLeft = esc(t.pr.branch || '');
-          footActions = `
-            <button class="kanban-btn" data-card-correct="${esc(t.id)}" type="button">纠正 AI</button>
-            <button class="kanban-btn primary" data-card-finish="${esc(t.id)}" data-finish-reason="确认完成" type="button">验收并归档</button>
-          `;
-        } else {
-          midHtml = `<span class="kanban-status-pill is-done"><span class="status-dot dot-green"></span>分析方案已生成</span>
-            ${analysis?.headline ? `<div class="kanban-headline-preview"><div class="kanban-headline-preview-text">${esc(analysis.headline)}</div></div>` : ''}`;
-          footLeft = t.planVersion > 0 ? `方案 v${t.planVersion}` : relTime(t.updatedAt);
-          footActions = `
-            <button class="kanban-btn" data-card-open="${esc(t.id)}" type="button">查看方案</button>
-            <button class="kanban-btn" data-card-finish="${esc(t.id)}" data-finish-reason="已结束" type="button">归档</button>
-          `;
-        }
+        rightChip = `<span class="kanban-state-chip is-plan">待确认方案${t.planVersion > 1 ? ` v${t.planVersion}` : ''}</span>`;
+        footRightHtml = `
+          <time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>
+          ${!t.highRisk ? `<button class="kanban-btn is-compact-btn" data-card-correct="${esc(t.id)}" type="button">纠正</button>` : ''}
+          <button class="kanban-btn primary is-compact-btn" data-card-open="${esc(t.id)}" type="button">查看方案</button>
+        `;
       }
 
       if (t.externalNotice) {
-        midHtml += `<div class="correction-note" style="margin-top:8px;font-size:12px;line-height:1.45">${esc(t.externalNotice)}</div>`;
+        extraBodyHtml += `<div class="correction-note" style="margin-top:4px;padding:6px 9px;font-size:11.5px;line-height:1.4">${esc(t.externalNotice)}</div>`;
       }
 
       return `
-        <div class="kanban-card ${srcClass} ${selectedClass}" data-inbox-card="${esc(t.id)}" role="button" tabindex="0">
+        <div class="kanban-card ${srcClass} ${laneClass} ${selectedClass}" data-inbox-card="${esc(t.id)}" role="button" tabindex="0">
           <div class="kanban-card-top">
-            <div class="kanban-card-top-left">
-              ${srcBadge}
-              <span class="kanban-card-id">${esc(t.id)}</span>
-            </div>
-            ${t.status === 'running' || t.status === 'queued' ? `<span class="status-dot dot-indigo" title="${t.status === 'queued' ? '排队中' : '后台执行中'}"></span>` : ''}
+            <div class="kanban-card-top-left">${srcBadge}</div>
+            ${rightChip}
           </div>
           <div class="kanban-card-title">${esc(t.title)}</div>
-          <div class="kanban-card-meta">
-            <span>${isAz ? '负责人' : '提交人'}：${esc(person)}</span>
-            ${repoName ? `<span class="kanban-repo-tag">${esc(repoName)}</span>` : '<span class="kanban-repo-tag" style="color:var(--text-subtle)">未选项目</span>'}
+          <div class="kanban-card-repo-row">
+            <span class="kanban-repo-inline">${ICON_FOLDER_MINI}<span>${esc(repoName || '未选项目')}</span></span>
+            <span class="kanban-card-id">${esc(t.id)}</span>
           </div>
-          ${midHtml}
+          ${extraBodyHtml}
           <div class="kanban-card-foot">
-            <div class="kanban-foot-left">${footLeft}</div>
-            <div class="kanban-foot-actions">${footActions}</div>
+            <div class="kanban-foot-left">${renderPersonBadge(person, { compact: true })}</div>
+            <div class="kanban-foot-actions">${footRightHtml}</div>
           </div>
         </div>
       `;
     };
 
-    const colHtml = (title, dotCls, items, colKey, emptyText) => `
+    const colHtml = (title, dotColor, items, colKey, emptyText) => `
       <section class="kanban-col" data-kanban-col="${colKey}">
         <div class="kanban-col-head">
-          <span class="kanban-col-title"><span class="status-dot ${dotCls}"></span>${title}</span>
+          <span class="kanban-col-title"><span class="col-color-dot" style="background:${dotColor}"></span>${title}</span>
           <span class="kanban-col-count">${items.length}</span>
         </div>
         <div class="kanban-col-body">
@@ -1285,50 +1617,36 @@
 
     els.detailPane.innerHTML = `
       <div class="inbox-board-page">
-        <header class="inbox-board-header">
-          <div class="inbox-header-left">
-            <h1 class="inbox-header-title">任务看板</h1>
-            <span class="inbox-header-sep">|</span>
-            <span class="inbox-header-sub">DevDesk AI</span>
+        <header class="unified-top-header">
+          <div class="unified-header-left">
+            <h1 class="unified-page-title">待办</h1>
+            <div class="inbox-source-seg" id="inboxSourceSeg">
+              <button type="button" data-isrc="all" class="${state.inboxSource === 'all' ? 'active' : ''}">全部 ${allInbox.length}</button>
+              <button type="button" data-isrc="dingtalk" class="${state.inboxSource === 'dingtalk' ? 'active' : ''}">钉钉 ${dtCount}</button>
+              <button type="button" data-isrc="azure" class="${state.inboxSource === 'azure' ? 'active' : ''}">迭代 ${azCount}</button>
+            </div>
           </div>
-          <div class="inbox-header-right">
-            <span class="sync-pill"><span class="status-dot ${syncDot}"></span>${esc(syncText)}</span>
-            <button class="archive-jump-btn" id="jumpArchiveBtn" type="button">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="4" width="20" height="5" rx="1"></rect>
-                <path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"></path>
-                <line x1="10" y1="13" x2="14" y2="13"></line>
-              </svg>
-              归档记录
-            </button>
-          </div>
-        </header>
-
-        <div class="inbox-toolbar">
-          <div class="inbox-source-seg" id="inboxSourceSeg">
-            <button type="button" data-isrc="all" class="${state.inboxSource === 'all' ? 'active' : ''}">全部 ${allInbox.length}</button>
-            <button type="button" data-isrc="dingtalk" class="${state.inboxSource === 'dingtalk' ? 'active' : ''}"><span class="seg-dot dingtalk"></span>钉钉 ${dtCount}</button>
-            <button type="button" data-isrc="azure" class="${state.inboxSource === 'azure' ? 'active' : ''}"><span class="seg-dot azure"></span>迭代 ${azCount}</button>
-          </div>
-          <div class="inbox-filter-right">
+          <div class="unified-header-right">
             <div class="inbox-search-box">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="11" cy="11" r="8"></circle>
                 <path d="m21 21-4.3-4.3"></path>
               </svg>
-              <input id="inboxSearchInput" type="text" value="${esc(state.inboxSearch)}" placeholder="搜索任务标题、编号或负责人..." autocomplete="off" />
+              <input id="inboxSearchInput" type="text" value="${esc(state.inboxSearch)}" placeholder="搜索任务标题或编号..." autocomplete="off" />
             </div>
             <select class="board-select" id="inboxRepoSelect" aria-label="按项目筛选">
               <option value="all">全部项目</option>
               ${repos.map((r) => `<option value="${esc(r.id)}" ${state.inboxRepo === r.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
             </select>
+            <span class="sync-pill"><span class="status-dot ${syncDot}"></span>${esc(syncText)}</span>
+            <button class="archive-jump-btn" id="jumpArchiveBtn" type="button" title="查看归档记录">归档</button>
           </div>
-        </div>
+        </header>
 
         <div class="inbox-kanban">
-          ${colHtml('待开始', 'dot-gray', colTodo, 'todo', '没有待启动的任务')}
-          ${colHtml('执行中', 'dot-indigo', colRunning, 'running', '当前没有执行中或失败的任务')}
-          ${colHtml('已完成', 'dot-green', colDone, 'done', '还没有已出方案或待审 PR 的任务')}
+          ${colHtml('待处理', '#5962ee', colTodo, 'todo', '没有待启动的任务')}
+          ${colHtml('执行中', '#359ef5', colRunning, 'running', '当前没有执行中或失败的任务')}
+          ${colHtml('已完成', '#16bb90', colDone, 'done', '还没有已出方案或待审 PR 的任务')}
         </div>
       </div>
     `;
@@ -1435,8 +1753,14 @@
     els.detailPane.querySelectorAll('[data-card-correct]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const tk = state.tasks.find((x) => x.id === btn.dataset.cardCorrect);
-        if (tk) openCorrectModal(tk);
+        const id = btn.dataset.cardCorrect;
+        const tk = state.tasks.find((x) => x.id === id);
+        if (tk) {
+          state.drawerTabByTask[id] = 'chat';
+          openDrawer(id, 'inbox');
+          const inpNow = document.getElementById('convInlineInput');
+          if (inpNow && !inpNow.disabled) inpNow.focus();
+        }
       });
     });
 
@@ -1467,6 +1791,7 @@
     state.drawerMode = null;
     state.editingPlanKey = null;
     state._lastDrawerStatus = null;
+    state._drawerScrollKey = '';
     els.drawerBackdrop.hidden = true;
     els.drawerPanel.classList.remove('drawer-wide');
     els.drawerPanel.innerHTML = '';
@@ -1488,6 +1813,10 @@
       els.detailPane.querySelectorAll('.dt-row').forEach((r) => {
         r.classList.toggle('is-selected', r.dataset.dtRow === taskId && mode === 'dingtalk');
       });
+    } else if (state.nav === 'sprint') {
+      els.detailPane.querySelectorAll('[data-drawer-id]').forEach((el) => {
+        el.classList.toggle('is-selected', el.dataset.drawerId === taskId);
+      });
     }
   }
 
@@ -1495,49 +1824,80 @@
     els.drawerPanel.classList.add('drawer-wide');
     const st = statusInfo(task);
     const isAz = task.source === 'azure';
-    const personLabel = isAz ? '负责人' : '提交人';
     const person = task.assignee || task.submitter || '未知';
     const engineVal = task.engine || state.config?.defaultEngine || 'agy';
     const draftNote = state.constraintDrafts[task.id] ?? task.constraintNote ?? '';
     const analysis = task.analysis || task.investigation;
-    const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
     const isResultReady = task.status === 'plan_ready' || task.status === 'pending_review';
-    const originOpen = !isResultReady;
+    const activeTab = state.drawerTabByTask[task.id] === 'chat' ? 'chat' : 'plan';
+    const originStateKey = `${task.id}:${activeTab}`;
+    const defaultOriginOpen = activeTab === 'chat' ? false : !isResultReady;
+    const originOpen = state.originOpenByTask[originStateKey] !== undefined
+      ? Boolean(state.originOpenByTask[originStateKey])
+      : defaultOriginOpen;
     const { allImages: originImages } = collectTaskImages(task);
     const originImgHint = originImages.length > 0 ? `（含 ${originImages.length} 张截图）` : '';
 
-    // 顶部一体化任务卡片：标题 + 元信息条 + 可展开的原始需求（融在卡片内）
+    // 异步确保对话记录已加载，使对话数角标与时间线实时准确
+    void ensureTaskConversationLoaded(task);
+    const turnCount = getTaskDisplayTurnCount(task);
+
+    const azSubType = task.shortType || 'Task';
+    const srcChipHtml = isAz
+      ? `<span class="src-badge ${azSubType === 'Bug' ? 'azure-bug' : 'azure'}">迭代 · ${esc(azSubType)}</span>`
+      : `<span class="src-badge dingtalk">${ICON_DING_PLANE}<span>钉钉</span></span>`;
+
+    // 顶部一体化任务卡片：标题 + 精致分割线元信息行 + 可展开的原始需求
     let tier1Html = `
       <div class="drawer-task-card">
         <div class="drawer-task-card-main">
           <h2 class="drawer-hero-title">${esc(task.title)}</h2>
-          <div class="drawer-meta-bar">
-            <span>${personLabel}：<strong>${esc(person)}</strong></span>
-            ${task.parentTitle ? `<span>所属 PBI：<strong>${esc(task.parentTitle)}</strong></span>` : ''}
-            <span style="display:inline-flex;align-items:center;gap:4px">项目：${renderRepoPicker(task) || '<strong>未配置仓库</strong>'}</span>
+          <div class="inbox-meta-strip">
+            ${renderPersonBadge(person)}
+            <span class="meta-v-sep"></span>
+            ${srcChipHtml}
+            <span class="meta-v-sep"></span>
+            <span class="inbox-repo-pick-wrap">${renderRepoPicker(task) || '<strong>未配置仓库</strong>'}</span>
+            ${task.sprintName ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label">${esc(task.sprintName)}</span>` : (task.parentTitle ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label" title="${esc(task.parentTitle)}">${esc(task.parentTitle)}</span>` : '')}
           </div>
         </div>
-        <details class="drawer-origin-inline" ${originOpen ? 'open' : ''}>
+        <details class="drawer-origin-inline" id="drawerOriginDetails" ${originOpen ? 'open' : ''}>
           <summary>
             <span class="drawer-origin-toggle-label"><span class="origin-caret">▸</span>原始需求${esc(originImgHint)}</span>
-            <button class="diff-toggle" id="copySummaryBtn" type="button">复制</button>
+            <button class="diff-toggle copy-inline-btn" id="copySummaryBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
           </summary>
           <div class="drawer-origin-body">${renderInboxOriginRichBody(task)}</div>
         </details>
       </div>
     `;
 
+    const planTabLabel = task.planVersion > 0
+      ? `当前方案 v${task.planVersion}`
+      : (task.status === 'pending_review' ? '开发结果与 PR' : '当前方案');
+
+    tier1Html += `
+      <div class="drawer-view-tabs" id="drawerViewTabs" role="tablist">
+        <button type="button" role="tab" data-drawer-tab="plan" class="${activeTab === 'plan' ? 'is-active' : ''}">
+          ${ICON_AI_SPARKLE}
+          <span>${esc(planTabLabel)}</span>
+        </button>
+        <button type="button" role="tab" data-drawer-tab="chat" class="${activeTab === 'chat' ? 'is-active' : ''}">
+          ${ICON_CHAT_BUBBLE}
+          <span>对话记录 (${turnCount})</span>
+        </button>
+      </div>
+    `;
+
+    let statusAlertHtml = '';
     if (task.highRisk) {
-      tier1Html += `<div class="risk-banner" style="margin-bottom:16px">安全红线拦截：命中敏感操作（${esc((task.riskReasons || []).join('、'))}）。系统禁止 AI 自动执行或改库，请人工处理后点「结束」归档。</div>`;
+      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:14px">安全红线拦截：命中敏感操作（${esc((task.riskReasons || []).join('、'))}）。系统禁止 AI 自动执行或改库，请人工处理后点「结束」归档。</div>`;
     }
-
     if (task.externalNotice && task.status !== 'archived') {
-      tier1Html += `<div class="risk-banner" style="margin-bottom:16px">${esc(task.externalNotice)}</div>`;
+      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:14px">${esc(task.externalNotice)}</div>`;
     }
-
     if (task.status === 'running') {
       const startedIso = getRunningStartIso(task);
-      tier1Html += `
+      statusAlertHtml += `
         <div class="live-stage-bar" id="liveStageBar">
           <span class="status-dot dot-indigo"></span>
           <span>${esc(task.runStage || `${engineVal.toUpperCase()} 执行中…`)}</span>
@@ -1545,7 +1905,7 @@
         </div>
       `;
     } else if (task.status === 'queued') {
-      tier1Html += `
+      statusAlertHtml += `
         <div class="live-stage-bar" id="liveStageBar">
           <span class="status-dot dot-indigo"></span>
           <span>${esc(task.runStage || '排队等待中…')}</span>
@@ -1557,138 +1917,159 @@
       const showRetainedHint = Boolean(
         task.failedWorktreePath && !(task.lastError || '').includes(task.failedWorktreePath)
       );
-      tier1Html += `
-        <div class="risk-banner" style="margin-bottom:16px">
+      statusAlertHtml += `
+        <div class="risk-banner" style="margin-bottom:14px">
           ${mainMsg ? `<div>${esc(mainMsg)}</div>` : ''}
           ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止或归档时自动清理）</div>` : ''}
         </div>
       `;
-    } else if (task.status === 'pending_review' && task.pr) {
-      const pr = task.pr;
-      tier1Html += `
-        <div class="pr-card" style="margin-bottom:18px">
-          <div class="pr-card-top">
-            <div class="pr-card-left">
-              <span class="pr-num"><span class="status-dot dot-green"></span>PR #${esc(pr.number)} · ${esc(pr.status || 'Open')}</span>
-              <span class="branch-code">${esc(pr.branch)} → ${esc(pr.baseBranch || 'main')}</span>
-            </div>
-            <div class="pr-card-actions">
-              <button class="btn btn-secondary btn-sm" id="copyBranchBtn" type="button">复制分支</button>
-              ${pr.url ? `<a class="btn btn-secondary btn-sm" href="${esc(pr.url)}" target="_blank" rel="noreferrer" style="text-decoration:none">打开 PR ↗</a>` : ''}
-            </div>
-          </div>
-          <div class="pr-card-bottom">
-            <span>改动 ${esc(pr.filesChanged)} 个文件 (+${esc(pr.insertions)} / -${esc(pr.deletions)})</span>
-            <span>${esc(pr.testSummary || '测试完成')}</span>
-            <span>${pr.isSimulated ? '本地沙箱演练 PR' : '已推送 Azure PR'}</span>
-          </div>
-        </div>
-      `;
     }
 
-    // 第二层：一体化「AI 核心结论 + 建议方案」主卡片 + 代码位置 + 回复草稿
-    let tier2Html = '';
-    if (task.status === 'plan_ready' && analysis) {
-      const currentPlan = Array.isArray(state.planDrafts[task.id])
-        ? state.planDrafts[task.id]
-        : (Array.isArray(task.plan) ? [...task.plan] : []);
-      const planAtLimit = currentPlan.length >= MAX_PLAN_STEPS;
+    let tier2Html = statusAlertHtml;
+    if (activeTab === 'chat') {
+      const convDraft = state.convInputDrafts[task.id] ?? '';
+      const isBusy = task.status === 'running' || task.status === 'queued';
+      const hasExistingResult = Boolean(task.analysisReady || (task.status === 'pending_review' && task.pr));
       tier2Html += `
-        <div class="ai-proposal-card" id="planEditor">
-          <div class="ai-proposal-conclusion">
-            <div class="ai-proposal-conclusion-head">
-              <div class="plan-card-title-wrap">
-                <span class="ai-proposal-badge">AI 核心结论</span>
-                ${task.planVersion > 0 ? `<span class="plan-version-pill">v${task.planVersion}</span>` : ''}
+        <div class="conv-timeline-panel">
+          <div class="conv-timeline" id="convTimelineList">
+            ${renderConversationEventsHtml(task)}
+          </div>
+          ${!task.highRisk ? `
+            <div class="conv-inline-composer ${isBusy ? 'is-disabled' : ''}">
+              <input
+                id="convInlineInput"
+                type="text"
+                value="${esc(convDraft)}"
+                placeholder="${isBusy ? 'AI 正在后台处理中，请稍候…' : (hasExistingResult ? '继续补充要求或纠正 AI 方案…' : '输入补充排查方向，直接让 AI 只读查代码…')}"
+                ${isBusy ? 'disabled' : ''}
+                autocomplete="off"
+              />
+              <button class="conv-send-btn" id="convInlineSendBtn" type="button" ${isBusy ? 'disabled' : ''}>${hasExistingResult ? '发送重算' : '发送排查'}</button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    } else {
+      if (task.status === 'pending_review' && task.pr) {
+        const pr = task.pr;
+        const expanded = state.expandedDiffIds.has(task.id);
+        tier2Html += `
+          <div class="pr-card" style="margin-bottom:16px">
+            <div class="pr-card-top">
+              <div class="pr-card-left">
+                <span class="pr-num"><span class="status-dot dot-green"></span>PR #${esc(pr.number)} · ${esc(pr.status || 'Open')}</span>
+                <span class="branch-code">${esc(pr.branch)} → ${esc(pr.baseBranch || 'main')}</span>
               </div>
-              <span class="plan-card-tip"><span id="planSaveHint"></span>点任意步骤可直接改</span>
+              <div class="pr-card-actions">
+                <button class="btn btn-secondary btn-sm" id="copyBranchBtn" type="button">复制分支</button>
+                ${pr.url ? `<a class="btn btn-secondary btn-sm" href="${esc(pr.url)}" target="_blank" rel="noreferrer" style="text-decoration:none">打开 PR ↗</a>` : ''}
+              </div>
             </div>
-            <div class="ai-proposal-conclusion-text">${formatRichInline(analysis.headline)}</div>
-          </div>
-          <div class="ai-proposal-steps">
-            <div class="ai-proposal-steps-label">建议执行步骤</div>
-            <div class="plan-step-list">
-              ${currentPlan.map((step, idx) => {
-                const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
-                return `
-                  <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
-                    <span class="plan-step-badge">${idx + 1}</span>
-                    ${isEditing
-                      ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
-                      : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
-                    <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
-                  </div>
-                `;
-              }).join('')}
+            <div class="pr-card-bottom">
+              <span>改动 ${esc(pr.filesChanged)} 个文件 (+${esc(pr.insertions)} / -${esc(pr.deletions)})</span>
+              <span>${esc(pr.testSummary || '测试完成')}</span>
+              <span>${pr.isSimulated ? '本地沙箱演练 PR' : '已推送 Azure PR'}</span>
             </div>
-            <button class="plan-add-btn" id="addPlanStepBtn" type="button" ${planAtLimit ? 'disabled' : ''}>${planAtLimit ? `已达 ${MAX_PLAN_STEPS} 步上限` : '+ 添加步骤'}</button>
           </div>
-        </div>
-        <div class="drawer-tier-section">
-          <div class="section-head"><span class="section-label">代码位置与排查依据</span></div>
-          <ol class="plan-list">
-            ${(analysis.facts || []).map((f) => `<li>${formatRichInline(f)}</li>`).join('')}
-          </ol>
-        </div>
-      `;
-    } else if (task.status === 'pending_review' && task.pr) {
-      const pr = task.pr;
-      const expanded = state.expandedDiffIds.has(task.id);
-      tier2Html += `
-        <div class="drawer-tier-section">
-          <div class="section-head">
-            <span class="section-label">改动要点与未验证项</span>
-            <button class="diff-toggle" id="toggleDiffBtn" type="button">${expanded ? '收起 Diff ▾' : '展开 Diff ▸'}</button>
+          <div class="drawer-tier-section">
+            <div class="section-head">
+              <span class="section-label">改动要点与未验证项</span>
+              <button class="diff-toggle" id="toggleDiffBtn" type="button">${expanded ? '收起 Diff ▾' : '展开 Diff ▸'}</button>
+            </div>
+            <ol class="plan-list">
+              ${(pr.highlights || []).map((h) => `<li>${esc(h)}</li>`).join('')}
+            </ol>
+            ${expanded ? `<div class="diff-view">${esc(pr.diff || '暂无 Diff 内容')}</div>` : ''}
           </div>
-          <ol class="plan-list">
-            ${(pr.highlights || []).map((h) => `<li>${esc(h)}</li>`).join('')}
-          </ol>
-          ${expanded ? `<div class="diff-view">${esc(pr.diff || '暂无 Diff 内容')}</div>` : ''}
-        </div>
-      `;
-    } else if (task.status !== 'running' && task.status !== 'archived' && !task.highRisk) {
-      tier2Html += `
-        <div class="drawer-tier-section">
-          <div class="section-head"><span class="section-label">补充排查方向（可选）</span></div>
-          <textarea class="constraint-box" id="constraintInput" style="min-height:74px" placeholder="例如：重点看一下某页面、表名或接口...">${esc(draftNote)}</textarea>
-        </div>
-      `;
+        `;
+      } else if (task.status === 'plan_ready' && analysis) {
+        const currentPlan = Array.isArray(state.planDrafts[task.id])
+          ? state.planDrafts[task.id]
+          : (Array.isArray(task.plan) ? [...task.plan] : []);
+        const planAtLimit = currentPlan.length >= MAX_PLAN_STEPS;
+        tier2Html += `
+          <div class="ai-proposal-card" id="planEditor">
+            <div class="ai-proposal-conclusion">
+              <div class="ai-proposal-conclusion-head">
+                <div class="plan-card-title-wrap">
+                  <span class="ai-proposal-badge">${ICON_AI_SPARKLE}<span>AI 核心结论</span></span>
+                  ${task.planVersion > 0 ? `<span class="plan-version-pill">v${task.planVersion}</span>` : ''}
+                </div>
+                <span class="plan-card-tip"><span id="planSaveHint"></span>点任意步骤可直接改</span>
+              </div>
+              <div class="ai-proposal-conclusion-text">${formatRichInline(analysis.headline)}</div>
+            </div>
+            <div class="ai-proposal-steps">
+              <div class="ai-proposal-steps-label">建议执行步骤</div>
+              <div class="plan-step-list">
+                ${currentPlan.map((step, idx) => {
+                  const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
+                  return `
+                    <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
+                      <span class="plan-step-badge">${idx + 1}</span>
+                      ${isEditing
+                        ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
+                        : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
+                      <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+              <button class="plan-add-btn" id="addPlanStepBtn" type="button" ${planAtLimit ? 'disabled' : ''}>${planAtLimit ? `已达 ${MAX_PLAN_STEPS} 步上限` : '+ 添加步骤'}</button>
+            </div>
+          </div>
+          ${(analysis.facts || []).length > 0 ? `
+            <div class="drawer-tier-section">
+              <div class="section-head"><span class="section-label">代码位置与排查依据</span></div>
+              <ol class="plan-list">
+                ${(analysis.facts || []).map((f) => `<li>${formatRichInline(f)}</li>`).join('')}
+              </ol>
+            </div>
+          ` : ''}
+        `;
+      } else if (task.status !== 'running' && task.status !== 'queued' && task.status !== 'archived' && !task.highRisk) {
+        tier2Html += `
+          <div class="drawer-tier-section">
+            <div class="section-head"><span class="section-label">补充排查方向（可选）</span></div>
+            <textarea class="constraint-box" id="constraintInput" style="min-height:74px" placeholder="例如：重点看一下某页面、表名或接口...">${esc(draftNote)}</textarea>
+          </div>
+        `;
+      }
     }
 
-    // 底部操作栏
+    // 底部单行胶囊模型选择器 + 操作按钮
     const iconCode = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>`;
-    const iconPR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><path d="M13 6h3a2 2 0 0 1 2 2v7"></path><line x1="6" y1="9" x2="6" y2="21"></line></svg>`;
     const draftFamily = state.modelFamilyDrafts[task.id] ?? '';
     const draftLevel = state.modelLevelDrafts[task.id] ?? '';
     const levelOptsHtml = renderModelLevelOptions(engineVal, draftFamily, draftLevel);
     const levelDisabled = !draftFamily || (levelOptsHtml.match(/<option/g) || []).length <= 1;
     const enginePicker = `
-      <div class="engine-picker-pills">
+      <div class="engine-picker-pills is-connected-capsule">
         <div class="picker-pill">
-          <svg class="picker-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"></path>
-          </svg>
           <select class="picker-pill-select" id="engineSelect" aria-label="选择执行引擎">
             <option value="agy" ${engineVal === 'agy' ? 'selected' : ''}>AGY</option>
             <option value="codex" ${engineVal === 'codex' ? 'selected' : ''}>Codex</option>
           </select>
-          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="6 9 12 15 18 9"></polyline>
           </svg>
         </div>
+        <span class="picker-capsule-sep"></span>
         <div class="picker-pill">
           <select class="picker-pill-select picker-pill-family" id="modelFamilySelect" aria-label="选择模型">
             ${renderModelFamilyOptions(engineVal, draftFamily)}
           </select>
-          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="6 9 12 15 18 9"></polyline>
           </svg>
         </div>
+        <span class="picker-capsule-sep"></span>
         <div class="picker-pill ${levelDisabled ? 'is-disabled' : ''}">
           <select class="picker-pill-select picker-pill-level" id="modelLevelSelect" aria-label="选择思考强度" ${levelDisabled ? 'disabled' : ''}>
             ${levelOptsHtml}
           </select>
-          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="6 9 12 15 18 9"></polyline>
           </svg>
         </div>
@@ -1711,12 +2092,11 @@
       `;
     } else if (task.status === 'plan_ready') {
       footerActions = `
-        <button class="btn btn-primary" id="developBtn" type="button">${iconPR} 确认开发</button>
+        <button class="btn btn-primary" id="developBtn" type="button">确认开发</button>
         <button class="btn btn-secondary" id="correctBtn" type="button">纠正 AI</button>
         <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
       `;
     } else if (task.status === 'pending_review') {
-      footerLeft = `<span class="footer-hint">不会自动合并主干</span>`;
       footerActions = `
         <button class="btn btn-primary" id="finishBtn" type="button">确认完成</button>
         <button class="btn btn-secondary" id="correctBtn" type="button">纠正 AI</button>
@@ -1724,18 +2104,22 @@
       `;
     } else {
       footerActions = `
-        <button class="btn btn-primary" id="analyzeBtn" type="button">${iconCode} ${task.status === 'failed' ? '重新查代码给方案' : '让 AI 查代码给方案'}</button>
+        <button class="btn btn-primary" id="analyzeBtn" type="button">${iconCode} ${task.status === 'failed' ? '重新查代码' : '查代码给方案'}</button>
         <button class="btn btn-secondary" id="removeInboxBtn" type="button">移出待办</button>
         <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
       `;
     }
 
+    const headChipCls = task.status === 'pending_review'
+      ? 'is-done'
+      : (task.status === 'failed' || task.highRisk ? 'is-danger' : (task.status === 'plan_ready' ? 'is-plan' : 'is-running'));
+
+    const scrollSnap = snapshotDrawerScroll(`inbox:${task.id}:${activeTab}`);
     els.drawerPanel.innerHTML = `
       <div class="drawer-head">
         <div class="drawer-head-left">
-          <span class="src-badge ${isAz ? 'azure' : 'dingtalk'}">${isAz ? `迭代 · ${esc(task.shortType || 'Task')}` : '钉钉'}</span>
-          <span class="board-card-id">${esc(task.id)}</span>
-          <span class="status-pill-plain" style="font-size:12px;margin-left:4px"><span class="status-dot ${st.dot}"></span>${esc(st.text)}</span>
+          <strong class="drawer-head-id">${esc(task.id)}</strong>
+          <span class="kanban-state-chip ${headChipCls}">${esc(st.text)}</span>
         </div>
         <button class="drawer-close" id="drawerCloseBtn" type="button" title="关闭（Esc）">×</button>
       </div>
@@ -1744,7 +2128,7 @@
         ${tier2Html}
       </div>
       <div class="drawer-footer">
-        <div class="drawer-footer-wrap ${footerLeft === enginePicker ? 'is-stacked' : ''}">
+        <div class="drawer-footer-wrap is-single-line">
           <div class="footer-left">${footerLeft}</div>
           <div class="footer-actions">${footerActions}</div>
         </div>
@@ -1752,7 +2136,109 @@
     `;
 
     els.drawerBackdrop.hidden = false;
+    restoreDrawerScroll(scrollSnap);
     els.drawerPanel.querySelector('#drawerCloseBtn').onclick = closeDrawer;
+
+    const originDetails = els.drawerPanel.querySelector('#drawerOriginDetails');
+    if (originDetails) {
+      originDetails.addEventListener('toggle', () => {
+        state.originOpenByTask[originStateKey] = originDetails.open;
+      });
+    }
+
+    els.drawerPanel.querySelectorAll('[data-drawer-tab]').forEach((tabBtn) => {
+      tabBtn.onclick = () => {
+        const nextTab = tabBtn.dataset.drawerTab === 'chat' ? 'chat' : 'plan';
+        if (state.drawerTabByTask[task.id] !== nextTab) {
+          state.drawerTabByTask[task.id] = nextTab;
+          renderInboxDrawer(task);
+        }
+      };
+    });
+
+    bindRawTurnToggles(els.drawerPanel);
+
+    const convInput = els.drawerPanel.querySelector('#convInlineInput');
+    const convSendBtn = els.drawerPanel.querySelector('#convInlineSendBtn');
+    if (convInput) {
+      convInput.addEventListener('input', () => {
+        state.convInputDrafts[task.id] = convInput.value;
+      });
+    }
+    const submitInlineConversation = async () => {
+      if (!convInput || convInput.disabled || state.pendingAction) return;
+      const text = convInput.value.trim();
+      if (!text) {
+        toast('请先输入补充要求或纠正意见', 'error');
+        convInput.focus();
+        return;
+      }
+      const chosenEngine = els.drawerPanel.querySelector('#engineSelect')?.value || task.engine || 'agy';
+      const chosenFam = els.drawerPanel.querySelector('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
+      const chosenLv = els.drawerPanel.querySelector('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
+      const { model, reasoningEffort } = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+      const chosenRepo = els.drawerPanel.querySelector('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId;
+      const hasExistingResult = Boolean(task.analysisReady || (task.status === 'pending_review' && task.pr));
+      if (!hasExistingResult && (state.config?.repos || []).length === 0) {
+        toast('请先在「设置 → 本地仓库映射」添加至少一个项目仓库', 'error');
+        return;
+      }
+
+      state.pendingAction = true;
+      if (convSendBtn) convSendBtn.disabled = true;
+      try {
+        if (hasExistingResult) {
+          const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/correct`, {
+            method: 'POST',
+            body: JSON.stringify({
+              feedback: text,
+              engine: chosenEngine,
+              model,
+              reasoningEffort,
+              repoId: chosenRepo,
+            }),
+          });
+          delete state.convInputDrafts[task.id];
+          delete state.convCacheByTask[task.id];
+          toast(
+            r.mode === 'revise_pr'
+              ? '已记录修改要求并生成修订方案'
+              : (r.queued ? `已加入队列（第 ${r.queuePosition || 1} 位）等待重算` : '已发送纠正意见，AI 正在重新查代码给方案')
+          );
+        } else {
+          const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/authorize`, {
+            method: 'POST',
+            body: JSON.stringify({
+              mode: 'analyze',
+              constraintNote: text,
+              engine: chosenEngine,
+              model,
+              reasoningEffort,
+              repoId: chosenRepo,
+            }),
+          });
+          delete state.convInputDrafts[task.id];
+          delete state.convCacheByTask[task.id];
+          toast(r.queued ? `已加入队列（第 ${r.queuePosition || 1} 位）` : '已发起 AI 只读查代码');
+        }
+        await loadState(true);
+      } catch (err) {
+        toast(err.message, 'error');
+        if (convSendBtn) convSendBtn.disabled = false;
+      } finally {
+        state.pendingAction = false;
+      }
+    };
+    if (convSendBtn) convSendBtn.onclick = submitInlineConversation;
+    if (convInput) {
+      convInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          submitInlineConversation();
+        }
+      });
+    }
+
     bindRichTaskActions(els.drawerPanel, task, {
       inDrawer: true,
       onReRender: () => renderDrawer(),
@@ -2079,6 +2565,7 @@
       ? '<span class="dt-tag-risk">高风险拦截</span>'
       : (task.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : '<span class="dt-tag-new">新单</span>');
 
+    const dtScrollSnap = snapshotDrawerScroll(`dingtalk:${task.id}`);
     els.drawerPanel.innerHTML = `
       <div class="drawer-head">
         <div class="drawer-head-left">
@@ -2131,6 +2618,7 @@
     `;
 
     els.drawerBackdrop.hidden = false;
+    restoreDrawerScroll(dtScrollSnap);
     els.drawerPanel.querySelector('#drawerCloseBtn').onclick = closeDrawer;
     els.drawerPanel.querySelector('#dtCopyBtn').onclick = async () => {
       const ok = await copyText(`${task.title}\n\n${task.summary}`);
@@ -2209,17 +2697,22 @@
         : '');
 
     const stateSelectHtml = isPbi
-      ? `<select class="board-select" id="drawerStateSelect" style="width:100%;height:30px;margin-top:2px">
+      ? `<select class="sprint-inline-select" id="drawerStateSelect">
           ${allowedPbiStates.map((s) => `<option value="${esc(s)}" ${task.azureState === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
         </select>`
-      : `<select class="board-select" id="drawerColumnSelect" style="width:100%;height:30px;margin-top:2px">
+      : `<select class="sprint-inline-select ${azStateClass(curCol)}" id="drawerColumnSelect">
           ${getAzureColumns().map((c) => `<option value="${esc(c.name)}" ${curCol === c.name ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
         </select>`;
 
+    const shortTypeLabel = task.shortType || 'Task';
+    const sprintScrollSnap = snapshotDrawerScroll(`sprint:${task.id}`);
     els.drawerPanel.innerHTML = `
       <div class="drawer-head">
-        <div class="drawer-head-left">
-          <span class="src-badge azure">迭代 · ${esc(task.shortType || 'Task')}</span>
+        <div class="drawer-head-left sprint-head-crumb">
+          <span>迭代</span>
+          <span class="crumb-dot">·</span>
+          <span class="crumb-type ${shortTypeLabel === 'Bug' ? 'is-bug' : ''}">${esc(shortTypeLabel)}</span>
+          <span class="crumb-dot">·</span>
           <span class="board-card-id">${esc(task.id)}</span>
           ${task.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : ''}
         </div>
@@ -2228,60 +2721,59 @@
       <div class="drawer-body">
         <h2 class="drawer-title">${esc(task.title)}</h2>
         ${aiStatusHtml}
-        <div class="drawer-meta-grid">
-          <div>
-            <div class="drawer-meta-label">${isPbi ? 'Azure PBI 状态（修改即同步）' : '看板进度列（修改即同步 Azure）'}</div>
-            ${stateSelectHtml}
-          </div>
-          <div>
-            <div class="drawer-meta-label">负责人</div>
-            <div style="font-weight:500;padding-top:5px">${esc(task.assignee || task.submitter || '未指派')}</div>
-          </div>
-          ${task.parentTitle ? `
-          <div style="grid-column:1 / -1">
-            <div class="drawer-meta-label">所属需求 PBI</div>
-            <div style="color:var(--text-body)">${esc(task.parentId || '')} ${esc(task.parentTitle)}</div>
-          </div>` : ''}
+        <div class="sprint-meta-strip">
+          ${renderPersonBadge(task.assignee || task.submitter || '未指派')}
+          <span class="meta-v-sep"></span>
+          <span class="sprint-progress-label">${isPbi ? 'PBI 状态' : '看板进度'}</span>
+          ${stateSelectHtml}
         </div>
+        ${task.parentTitle ? `
+          <div class="sprint-parent-line">
+            <span class="sprint-parent-label">所属 PBI</span>
+            <span class="sprint-parent-val">${esc(task.parentId || '')}　${esc(task.parentTitle)}</span>
+          </div>
+        ` : ''}
+        <hr class="sprint-drawer-hr" />
 
         <div class="section-block">
           <div class="section-head">
-            <span class="section-label">卡片内容</span>
-            <button class="diff-toggle" id="drawerCopyBtn" type="button">复制</button>
+            <strong class="sprint-section-title">卡片内容</strong>
+            <button class="diff-toggle copy-inline-btn" id="drawerCopyBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
           </div>
           ${renderSprintTaskRichContent(task)}
         </div>
 
         ${isPbi && childTasks.length > 0 ? `
         <div class="section-block">
-          <div class="section-head"><span class="section-label">关联子任务（${childTasks.length}）</span></div>
+          <div class="section-head"><strong class="sprint-section-title" style="font-size:14px">关联子任务（${childTasks.length}）</strong></div>
           ${childTasks.map((c) => {
             const cCol = resolveAzureColumn(c);
             return `
             <button class="drawer-child-row" data-drawer-child="${esc(c.id)}" type="button">
               <div style="min-width:0;flex:1">
                 <div style="font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.title)}</div>
-                <div style="font-size:11.5px;color:var(--text-subtle)">${esc(c.id)} · ${esc(c.assignee || '未指派')}</div>
+                <div style="font-size:11.5px;color:var(--text-subtle)">${esc(c.id)} · ${esc(cleanPersonDisplayName(c.assignee || '未指派'))}</div>
               </div>
               <span class="az-state-chip ${azStateClass(cCol)}">${esc(cCol)}</span>
             </button>`;
           }).join('')}
         </div>` : ''}
 
-        ${task.webUrl ? `<div style="margin-top:8px"><a class="diff-toggle" href="${esc(task.webUrl)}" target="_blank" rel="noreferrer" style="text-decoration:none">在 Azure DevOps 中打开 ↗</a></div>` : ''}
+        ${task.webUrl ? `<div style="margin-top:12px"><a class="sprint-ext-link" href="${esc(task.webUrl)}" target="_blank" rel="noreferrer">在 Azure DevOps 中打开 ↗</a></div>` : ''}
       </div>
-      <div class="drawer-footer">
+      <div class="drawer-footer sprint-drawer-footer">
         ${task.inInbox
-          ? `<button class="btn btn-primary" id="drawerGoInboxBtn" type="button">去待办处理</button>
-             ${(task.status === 'running' || task.status === 'queued')
+          ? `${(task.status === 'running' || task.status === 'queued')
                ? ''
-               : '<button class="btn btn-secondary" id="drawerRemoveInboxBtn" type="button">移出待办</button>'}`
-          : `<button class="btn btn-primary" id="drawerAddInboxBtn" type="button">加入待办</button>
-             <button class="btn btn-secondary" id="drawerAnalyzeBtn" type="button">让 AI 查代码给方案</button>`}
+               : '<button class="btn btn-secondary" id="drawerRemoveInboxBtn" type="button">移出待办</button>'}
+             <button class="btn btn-primary sprint-primary-grow" id="drawerGoInboxBtn" type="button">${ICON_AI_SPARKLE}<span>去待办处理</span></button>`
+          : `<button class="btn btn-secondary" id="drawerAddInboxBtn" type="button">＋ 加入待办</button>
+             <button class="btn btn-primary sprint-primary-grow" id="drawerAnalyzeBtn" type="button">${ICON_AI_SPARKLE}<span>让 AI 查代码给方案</span></button>`}
       </div>
     `;
 
     els.drawerBackdrop.hidden = false;
+    restoreDrawerScroll(sprintScrollSnap);
 
     document.getElementById('drawerCloseBtn').onclick = closeDrawer;
     document.getElementById('drawerCopyBtn').onclick = async () => {
@@ -2536,20 +3028,21 @@
     const taskCardHtml = (t) => {
       const colName = resolveAzureColumn(t);
       const colKey = colKeyOf(colName);
-      const stChip = `<span class="az-state-chip ${azStateClass(colName)}">${esc(colName)}</span>`;
+      const isSelected = state.drawerTaskId === t.id && state.drawerMode !== 'inbox';
+      const shortType = t.shortType || 'Task';
+      const numId = t.azureWorkItemId || String(t.id || '').replace(/^AZ-/i, '');
       const rightTag = t.status === 'running'
         ? `<span class="board-ai-hint">AI 运行中</span>`
         : (t.inInbox ? `<span class="in-inbox-tag">待办</span>` : '');
       return `
-        <button class="az-card" draggable="true" data-col="${colKey}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
+        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" draggable="true" data-col="${colKey}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
           <div class="az-card-top">
-            <span class="board-card-id">${esc(t.id)}</span>
-            ${stChip}
+            <span class="az-card-id-group"><span class="board-type-pill board-type-tag ${shortType === 'Bug' ? 'is-bug' : 'is-task'}">${esc(shortType)}</span><span class="board-card-id">#${esc(numId)}</span></span>
+            ${rightTag}
           </div>
           <div class="az-card-title">${esc(t.title)}</div>
           <div class="az-card-meta">
-            <span>${esc(t.assignee || '未指派')}</span>
-            ${rightTag}
+            ${renderPersonBadge(t.assignee || '未指派', { compact: true })}
           </div>
         </button>
       `;
@@ -2557,16 +3050,17 @@
 
     const laneHtml = ({ pbi, tasks }) => {
       const byCol = (name) => tasks.filter((t) => resolveAzureColumn(t) === name);
+      const pbiSelected = pbi && state.drawerTaskId === pbi.id && state.drawerMode !== 'inbox';
+      const pbiNum = pbi ? (pbi.azureWorkItemId || String(pbi.id || '').replace(/^AZ-/i, '')) : '';
       const pbiCell = pbi
-        ? `<button class="swim-pbi-cell" data-drawer-id="${esc(pbi.id)}" type="button">
+        ? `<button class="swim-pbi-cell ${pbiSelected ? 'is-selected' : ''}" data-drawer-id="${esc(pbi.id)}" type="button">
             <div class="az-card-top">
-              <span class="board-card-id">${esc(pbi.id)}</span>
-              <span class="az-state-chip ${azStateClass(pbi.azureState)}">${esc(pbi.azureState || 'Approved')}</span>
+              <span class="az-card-id-group"><span class="board-type-pill board-type-tag is-pbi">PBI</span><span class="board-card-id">#${esc(pbiNum)}</span></span>
+              ${pbi.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : `<span class="pbi-sub-count">${tasks.length} 项</span>`}
             </div>
             <div class="az-card-title">${esc(pbi.title)}</div>
             <div class="az-card-meta">
-              <span>${esc(pbi.assignee || '未指派')}</span>
-              <span>${pbi.inInbox ? '已在待办' : `${tasks.length} 个任务`}</span>
+              ${renderPersonBadge(pbi.assignee || '未指派', { compact: true })}
             </div>
           </button>`
         : `<div class="swim-pbi-cell orphan-lane">
@@ -2595,32 +3089,50 @@
           <span class="sprint-iter-chevron" aria-hidden="true">▾</span>
         </div>
       `
-      : `<h1 class="board-title">${esc(sprintName)}</h1>`;
+      : `<span class="sprint-fallback-name">${esc(sprintName)}</span>`;
+
+    const sprintColDot = (key) => (
+      key === 'done'
+        ? '#19b887'
+        : key === 'to_test'
+          ? '#f1a333'
+          : key === 'in_progress'
+            ? '#4799f6'
+            : key === 'bug_confirm'
+              ? '#ee6473'
+              : '#94a1ba'
+    );
 
     els.detailPane.innerHTML = `
       <div class="board-page">
-        <div class="board-header">
-          <div class="board-title-group">
+        <header class="unified-top-header">
+          <div class="unified-header-left">
+            <h1 class="unified-page-title">迭代</h1>
             ${switcherHtml}
-            <span class="board-count">${isPastSprint ? `${liveItems.length} 张卡片（历史迭代 · 含已完成）` : `${liveItems.length} 张活跃（可拖动改进度）`}</span>
-            <button class="mini-action" id="syncBoardBtn" type="button" ${state.sprintSwitching ? 'disabled' : ''}>${state.sprintSwitching ? '同步中' : '同步'}</button>
+            <span class="board-count">${isPastSprint ? `${liveItems.length} 张（历史迭代）` : `${liveItems.length} 张活跃`}</span>
+            <button class="sync-outline-btn" id="syncBoardBtn" type="button" ${state.sprintSwitching ? 'disabled' : ''}>${ICON_SYNC_MINI}<span>${state.sprintSwitching ? '同步中' : '同步'}</span></button>
           </div>
-          <div class="board-controls">
-            <input class="board-search" id="boardSearch" value="${esc(state.sprintSearch)}" placeholder="搜索卡片或需求..." />
+          <div class="unified-header-right">
+            <div class="inbox-search-box">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.3-4.3"></path>
+              </svg>
+              <input id="boardSearch" type="text" value="${esc(state.sprintSearch)}" placeholder="搜索卡片或需求..." autocomplete="off" />
+            </div>
             <select class="board-select" id="assigneeFilter" aria-label="按负责人筛选">
               <option value="all">全部负责人</option>
               ${assignees.map((name) => `<option value="${esc(name)}" ${state.sprintAssignee === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
             </select>
           </div>
-        </div>
+        </header>
         <div class="swimlane-wrap">
           <div class="swimlane-grid" style="--sprint-cols:${boardCols.length}">
             <div class="swimlane-head">
-              <div class="swim-col-label"><span>需求 PBI</span><span class="board-col-count">${pbiList.length}</span></div>
+              <div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:#5962ee"></span>需求 PBI</span><span class="board-col-count-pill">${pbiList.length}</span></div>
               ${boardCols.map((c) => {
-                const cls = c.key === 'done' ? ' done-col' : (c.key === 'bug_confirm' ? ' bug-col' : '');
                 const cnt = (c.key === 'done' && !isPastSprint) ? '归档' : countByCol(c.name);
-                return `<div class="swim-col-label${cls}"><span>${esc(c.name)}</span><span class="board-col-count">${cnt}</span></div>`;
+                return `<div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:${sprintColDot(c.key)}"></span>${esc(c.name)}</span><span class="board-col-count-pill">${cnt}</span></div>`;
               }).join('')}
             </div>
             ${lanes.length ? lanes.map(laneHtml).join('') : `<div class="board-empty" style="padding:48px">${isPastSprint ? '该历史迭代下没有匹配的卡片' : '当前筛选下没有活跃卡片'}</div>`}
@@ -2826,10 +3338,10 @@
     }
   }
 
-  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.4 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
+  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.5 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
   function renderTopUpdaterInner() {
     const u = state.updateInfo;
-    const currentVer = u?.currentVersion || state.appVersion || '1.0.4';
+    const currentVer = u?.currentVersion || state.appVersion || '1.0.5';
     if (u?.hasUpdate) {
       const notesBtn = u.notes
         ? '<button class="mac-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
@@ -2868,7 +3380,7 @@
         toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
       } else if (r.upToDate) {
         if (state.updateInfo) state.updateInfo.hasUpdate = false;
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.4'}`);
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.5'}`);
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
@@ -2900,9 +3412,9 @@
               : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
           );
         } else if (info.noReleaseYet) {
-          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.4'}`);
+          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.5'}`);
         } else {
-          toast(`v${info.currentVersion || state.appVersion || '1.0.4'} 已是最新版本`);
+          toast(`v${info.currentVersion || state.appVersion || '1.0.5'} 已是最新版本`);
         }
       }
     } catch (err) {
@@ -4230,8 +4742,10 @@
         const task = state.tasks.find((t) => t.id === payload.taskId);
         if (task) {
           task.runStage = payload.runStage;
+          const shortStage = String(payload.runStage || 'AI 执行中').replace(/[。.…]+$/g, '');
           document.querySelectorAll(`[data-stage-id="${CSS.escape(task.id)}"]`).forEach((pill) => {
-            pill.innerHTML = `<span class="status-dot dot-indigo"></span>${esc(payload.runStage)}`;
+            pill.textContent = shortStage;
+            pill.title = payload.runStage || '';
           });
           const bar = document.getElementById('liveStageBar');
           const activeTaskId = state.drawerTaskId || state.selectedId;

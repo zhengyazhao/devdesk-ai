@@ -3765,3 +3765,180 @@ exit 0
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('v1.0.5：Azure Git 远端解析、worktree/跨 Project 创建 PR 降级重试与对话记录 rawOutput 持久化', async () => {
+  const root = makeTempDir('dd-v105-pr-');
+  const fakeBin = path.join(root, 'bin');
+  const mainRepo = path.join(root, 'main-repo');
+  const worktreeDir = path.join(root, 'worktree-run-1');
+  const tempHome = path.join(root, 'devdesk-home');
+  const azArgsLog = path.join(root, 'az-pr-calls.jsonl');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.mkdirSync(mainRepo, { recursive: true });
+  fs.mkdirSync(tempHome, { recursive: true });
+
+  // 初始化主仓库 + URL 编码中文 Project 名的 Azure DevOps origin + 真实 git worktree（.git 为指针文件）
+  git(mainRepo, ['init', '-b', 'main']);
+  git(mainRepo, ['config', 'user.name', 'DevDesk Test']);
+  git(mainRepo, ['config', 'user.email', 'devdesk-test@localhost']);
+  fs.writeFileSync(path.join(mainRepo, 'index.js'), 'export const v = 1;\n', 'utf8');
+  git(mainRepo, ['add', '.']);
+  git(mainRepo, ['commit', '-m', 'init']);
+  git(mainRepo, [
+    'remote',
+    'add',
+    'origin',
+    'https://dev.azure.com/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83-%E5%89%8D%E7%AB%AF%E5%B7%A5%E7%A8%8B/_git/DemoActive-Web.git',
+  ]);
+  git(mainRepo, ['worktree', 'add', '-b', 'feat/az-901', worktreeDir, 'main']);
+  assert.equal(fs.statSync(path.join(worktreeDir, '.git')).isFile(), true);
+
+  // Mock az：校验是否显式传入 --organization / --project / --repository；
+  // 首次带 --work-items 时模拟跨 Project 关联工作项失败（TF401232），第二次不带 --work-items 时返回成功 PR JSON
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'extension' && args[1] === 'show') {
+  console.log('{"name":"azure-devops"}');
+  process.exit(0);
+}
+if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'create') {
+  fs.appendFileSync(${JSON.stringify(azArgsLog)}, JSON.stringify(args) + '\\n');
+  if (!args.includes('--repository')) {
+    console.error('WARNING: Auto-detect was enabled but no Azure DevOps remote was found.\\nERROR: A valid repository name is required. Parameter name: Name');
+    process.exit(1);
+  }
+  if (args.includes('--work-items')) {
+    console.error('WARNING: Preview extension warning\\nERROR: TF401232: Work item 901 does not exist, or you do not have permissions to read it in project 研发中心-前端工程.');
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    pullRequestId: 77,
+    title: 'AZ-901: 修复导出超时',
+    repository: {
+      webUrl: 'https://dev.azure.com/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83-%E5%89%8D%E7%AB%AF%E5%B7%A5%E7%A8%8B/_git/DemoActive-Web'
+    }
+  }));
+  process.exit(0);
+}
+process.exit(0);
+`
+  );
+
+  const prevPath = process.env.PATH;
+  const prevHome = process.env.DEVDESK_HOME;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  process.env.DEVDESK_HOME = tempHome;
+  try {
+    const azMod = await import(moduleUrl('server/azure.mjs'));
+
+    // 1. 四种主流 Azure Git Remote 格式解析校验 + 非法/跨平台远端拒绝
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl(
+        'https://dev.azure.com/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83-%E5%89%8D%E7%AB%AF%E5%B7%A5%E7%A8%8B/_git/DemoActive-Web.git'
+      ),
+      {
+        organization: 'https://dev.azure.com/acme-org',
+        project: '研发中心-前端工程',
+        repository: 'DemoActive-Web',
+      }
+    );
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl('https://user@dev.azure.com/acme-org/_git/SameNameRepo'),
+      {
+        organization: 'https://dev.azure.com/acme-org',
+        project: 'SameNameRepo',
+        repository: 'SameNameRepo',
+      }
+    );
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl('git@ssh.dev.azure.com:v3/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83/DemoRepo.git'),
+      {
+        organization: 'https://dev.azure.com/acme-org',
+        project: '研发中心',
+        repository: 'DemoRepo',
+      }
+    );
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl('https://acme.visualstudio.com/DefaultCollection/CoreProj/_git/CoreApi'),
+      {
+        organization: 'https://acme.visualstudio.com',
+        project: 'CoreProj',
+        repository: 'CoreApi',
+      }
+    );
+    assert.equal(azMod.parseAzureGitRemoteUrl('https://github.com/example/repo.git'), null);
+    assert.equal(azMod.parseAzureGitRemoteUrl('https://dev.azure.com/acme-org/Proj/_git/-evil-flag'), null);
+
+    // 2. 在真实 git worktree 目录中创建 PR：显式携带 --organization / --project / --repository，并在跨 Project --work-items 报错时自动降级重试
+    const pr = await azMod.createAzurePullRequest({
+      repoPath: worktreeDir,
+      fallbackOrganization: 'https://dev.azure.com/other-fallback',
+      sourceBranch: 'feat/az-901',
+      targetBranch: 'main',
+      title: 'AZ-901: 修复导出超时',
+      description: '- 自动修复导出连接池超时\n- 补齐回归测试',
+      workItemId: 901,
+    });
+    assert.equal(pr.number, 77);
+    assert.equal(pr.status, 'Open');
+    assert.match(pr.url, /\/pullrequest\/77$/);
+
+    await assert.rejects(
+      () =>
+        azMod.createAzurePullRequest({
+          repoPath: worktreeDir,
+          sourceBranch: '--upload-pack=evil',
+          targetBranch: 'main',
+          title: 'bad',
+          description: 'bad',
+        }),
+      /非法源分支名称/
+    );
+
+    const recordedCalls = fs
+      .readFileSync(azArgsLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(recordedCalls.length, 2);
+
+    const [firstCall, secondCall] = recordedCalls;
+    assert.equal(firstCall[firstCall.indexOf('--organization') + 1], 'https://dev.azure.com/acme-org');
+    assert.equal(firstCall[firstCall.indexOf('--project') + 1], '研发中心-前端工程');
+    assert.equal(firstCall[firstCall.indexOf('--repository') + 1], 'DemoActive-Web');
+    assert.equal(firstCall[firstCall.indexOf('--work-items') + 1], '901');
+    assert.equal(firstCall[firstCall.indexOf('--description') + 1].startsWith('-'), false);
+
+    assert.equal(secondCall.includes('--work-items'), false);
+    assert.equal(secondCall[secondCall.indexOf('--repository') + 1], 'DemoActive-Web');
+    assert.match(secondCall[secondCall.indexOf('--description') + 1], /关联工作项：#901/);
+
+    // 3. 对话记录 rawOutput 截断持久化（<=2400 字）且不污染 state.json
+    const storeMod = await import(moduleUrl('server/store.mjs'));
+    const longRaw = `{"conclusion":"定位完成","steps":["1","2"]}\n${'x'.repeat(3000)}`;
+    storeMod.appendTaskConversation('AZ-901', {
+      role: 'assistant',
+      kind: 'analysis_result',
+      engine: 'codex',
+      model: 'gpt-6.3-astra',
+      planVersion: 1,
+      summary: '定位到导出接口未透传超时参数',
+      details: ['补齐 signal 透传', '补充超时回归单测'],
+      rawOutput: longRaw,
+    });
+    const items = storeMod.readTaskConversation('AZ-901');
+    assert.equal(items.length, 1);
+    assert.equal(items[0].planVersion, 1);
+    assert.equal(items[0].rawOutput.length, 2400);
+    assert.ok(items[0].rawOutput.startsWith('{"conclusion":"定位完成"'));
+    assert.equal(fs.existsSync(path.join(tempHome, 'state.json')), false);
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevHome === undefined) delete process.env.DEVDESK_HOME;
+    else process.env.DEVDESK_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

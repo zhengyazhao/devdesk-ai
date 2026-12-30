@@ -1604,34 +1604,225 @@ export async function updateAzureWorkItemState({ workItemId, workItemType = 'Tas
   };
 }
 
-// 仅在真实授权的 Azure 仓库开发完成后调用，严禁自动 merge / complete
-export async function createAzurePullRequest({ repoPath, sourceBranch, targetBranch, title, description, workItemId }) {
-  const args = [
-    'repos',
-    'pr',
-    'create',
-    '--source-branch',
-    sourceBranch,
-    '--target-branch',
-    targetBranch,
-    '--title',
-    title,
-    '--description',
-    description || title,
-    '--auto-complete',
-    'false',
-    '-o',
-    'json',
-  ];
-  if (workItemId) {
-    args.push('--work-items', String(workItemId));
+function safeDecodeUriPart(part) {
+  const s = String(part || '').trim();
+  if (!s) return '';
+  try {
+    return decodeURIComponent(s).trim();
+  } catch {
+    return s;
   }
+}
+
+function stripTrailingGitExt(name) {
+  const s = String(name || '').trim();
+  return s.replace(/\.git$/i, '').trim();
+}
+
+function validateAzureRepositoryName(repo) {
+  const s = String(repo || '').trim();
+  if (!s || s.startsWith('-') || CONTROL_CHAR_RE.test(s) || s.includes('/') || s.includes('\\')) {
+    return '';
+  }
+  return s;
+}
+
+// 从 Git 远端地址精确解析 Azure DevOps { organization, project, repository }（兼容 HTTPS 编码中文项目名、SSH v3、visualstudio.com 及 git worktree）
+export function parseAzureGitRemoteUrl(remoteUrl) {
+  const raw = String(remoteUrl || '').trim();
+  if (!raw || CONTROL_CHAR_RE.test(raw)) return null;
+
+  const buildValidated = (org, proj, repo) => {
+    const cleanOrg = tryValidateAzureOrg(org);
+    const cleanRepo = validateAzureRepositoryName(stripTrailingGitExt(safeDecodeUriPart(repo)));
+    const decodedProj = safeDecodeUriPart(proj) || cleanRepo;
+    const cleanProj = tryValidateAzureProj(decodedProj);
+    if (!cleanOrg || !cleanProj || !cleanRepo) return null;
+    return {
+      organization: cleanOrg,
+      project: cleanProj,
+      repository: cleanRepo,
+    };
+  };
+
+  // 1) SSH v3: git@ssh.dev.azure.com:v3/{org}/{project}/{repo}(.git) 或 ssh://git@ssh.dev.azure.com(:22)/v3/{org}/{project}/{repo}
+  const sshDevMatch = raw.match(
+    /^(?:ssh:\/\/)?(?:[^@/\s]+@)?ssh\.dev\.azure\.com(?::\d+)?[:/]v3\/([^/]+)\/([^/]+)\/([^/?#]+?)(?:\.git)?\/?$/i
+  );
+  if (sshDevMatch) {
+    const orgSeg = safeDecodeUriPart(sshDevMatch[1]);
+    return orgSeg ? buildValidated(`https://dev.azure.com/${encodeURIComponent(orgSeg)}`, sshDevMatch[2], sshDevMatch[3]) : null;
+  }
+
+  // 2) SSH visualstudio.com:
+  //    (a) {org}@vs-ssh.visualstudio.com:v3/{org}/{project}/{repo}
+  //    (b) ssh://{org}@vs-ssh.visualstudio.com:22/(DefaultCollection/)?{project}/_ssh/{repo}
+  const sshVsoV3 = raw.match(
+    /^(?:ssh:\/\/)?(?:[^@/\s]+@)?vs-ssh\.visualstudio\.com(?::\d+)?[:/]v3\/([^/]+)\/([^/]+)\/([^/?#]+?)(?:\.git)?\/?$/i
+  );
+  if (sshVsoV3) {
+    const orgSeg = safeDecodeUriPart(sshVsoV3[1]);
+    return orgSeg && /^[A-Za-z0-9-]+$/.test(orgSeg)
+      ? buildValidated(`https://${orgSeg}.visualstudio.com`, sshVsoV3[2], sshVsoV3[3])
+      : null;
+  }
+  const sshVsoLegacy = raw.match(
+    /^(?:ssh:\/\/)?([^@/\s]+)@vs-ssh\.visualstudio\.com(?::\d+)?[:/](?:DefaultCollection\/)?(?:([^/]+)\/)?_ssh\/([^/?#]+?)(?:\.git)?\/?$/i
+  );
+  if (sshVsoLegacy) {
+    const orgSeg = safeDecodeUriPart(sshVsoLegacy[1]);
+    return orgSeg && /^[A-Za-z0-9-]+$/.test(orgSeg)
+      ? buildValidated(`https://${orgSeg}.visualstudio.com`, sshVsoLegacy[2] || sshVsoLegacy[3], sshVsoLegacy[3])
+      : null;
+  }
+
+  // 3) HTTPS: https://(user@)?dev.azure.com/{org}/({project}/)?_git/{repo}
+  //    以及 https://{org}.visualstudio.com/(DefaultCollection/)?({project}/)?_git/{repo}
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase();
+  const segs = parsed.pathname.split('/').filter(Boolean);
+
+  if (host === 'dev.azure.com') {
+    const gitIdx = segs.findIndex((s) => s.toLowerCase() === '_git');
+    if (gitIdx >= 1 && segs[gitIdx + 1]) {
+      const orgSeg = safeDecodeUriPart(segs[0]);
+      const projSeg = gitIdx >= 2 ? segs[gitIdx - 1] : segs[gitIdx + 1];
+      const repoSeg = segs[gitIdx + 1];
+      return orgSeg ? buildValidated(`https://dev.azure.com/${encodeURIComponent(orgSeg)}`, projSeg, repoSeg) : null;
+    }
+  } else if (host.endsWith('.visualstudio.com') && host.length > '.visualstudio.com'.length) {
+    const trimmed = segs[0]?.toLowerCase() === 'defaultcollection' ? segs.slice(1) : segs;
+    const gitIdx = trimmed.findIndex((s) => s.toLowerCase() === '_git');
+    if (gitIdx >= 0 && trimmed[gitIdx + 1]) {
+      const projSeg = gitIdx >= 1 ? trimmed[gitIdx - 1] : trimmed[gitIdx + 1];
+      const repoSeg = trimmed[gitIdx + 1];
+      return buildValidated(`https://${host}`, projSeg, repoSeg);
+    }
+  }
+  return null;
+}
+
+async function detectGitOriginUrl(repoPath) {
+  if (!repoPath) return '';
+  for (const gitArgs of [
+    ['remote', 'get-url', '--push', 'origin'],
+    ['remote', 'get-url', 'origin'],
+  ]) {
+    try {
+      const { stdout } = await execFileAsync('git', gitArgs, { cwd: repoPath, timeout: 5_000 });
+      const firstLine = String(stdout || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+      if (firstLine) return firstLine;
+    } catch {
+      // try next
+    }
+  }
+  return '';
+}
+
+function validateAzureBranchRef(branch, label) {
+  const s = String(branch || '').trim();
+  if (!s || s.startsWith('-') || CONTROL_CHAR_RE.test(s)) {
+    throw new Error(`非法${label}名称`);
+  }
+  return s;
+}
+
+function safeAzTextArg(val, fallback = '') {
+  const raw = String(val || fallback || '');
+  // 防止以 "-" 开头的 Markdown 列表描述被 az CLI (Python argparse) 误判为命令行 flag
+  return raw.startsWith('-') ? `\n${raw}` : raw;
+}
+
+// 仅在真实授权的 Azure 仓库开发完成后调用，严禁自动 merge / complete
+export async function createAzurePullRequest({
+  repoPath,
+  remoteUrl = '',
+  fallbackOrganization = '',
+  sourceBranch,
+  targetBranch,
+  title,
+  description,
+  workItemId,
+}) {
+  const cleanSourceBranch = validateAzureBranchRef(sourceBranch, '源分支');
+  const cleanTargetBranch = validateAzureBranchRef(targetBranch, '目标分支');
+  const effectiveRemoteUrl = String(remoteUrl || '').trim() || (await detectGitOriginUrl(repoPath));
+  const parsedRemote = parseAzureGitRemoteUrl(effectiveRemoteUrl);
+  const effectiveOrg = parsedRemote?.organization || tryValidateAzureOrg(fallbackOrganization);
+  const effectiveProject = parsedRemote?.project || '';
+  const effectiveRepository = parsedRemote?.repository || '';
+  const cleanWiId = workItemId && Number.isFinite(Number(workItemId)) && Number(workItemId) > 0
+    ? String(Number(workItemId))
+    : '';
+
+  const buildPrArgs = ({ includeWorkItems = true, descOverride = '' } = {}) => {
+    const args = ['repos', 'pr', 'create'];
+    if (effectiveOrg) args.push('--organization', effectiveOrg);
+    if (effectiveProject) args.push('--project', effectiveProject);
+    if (effectiveRepository) args.push('--repository', effectiveRepository);
+    args.push(
+      '--source-branch',
+      cleanSourceBranch,
+      '--target-branch',
+      cleanTargetBranch,
+      '--title',
+      safeAzTextArg(title, cleanSourceBranch),
+      '--description',
+      safeAzTextArg(descOverride || description || title, cleanSourceBranch),
+      '--auto-complete',
+      'false',
+      '-o',
+      'json'
+    );
+    if (includeWorkItems && cleanWiId) {
+      args.push('--work-items', cleanWiId);
+    }
+    return args;
+  };
+
   await ensureAzureDevopsExtension();
-  const { stdout } = await runAz(args, {
-    cwd: repoPath,
-    timeout: 30_000,
-    maxBuffer: 2 * 1024 * 1024,
-  });
+  let stdout = '';
+  try {
+    ({ stdout } = await runAz(buildPrArgs({ includeWorkItems: true }), {
+      cwd: repoPath,
+      timeout: 30_000,
+      maxBuffer: 2 * 1024 * 1024,
+    }));
+  } catch (err) {
+    const rawReason = stripAzWarnings(err?.stderr || err?.stdout || err?.message || '');
+    // 当代码仓库所在 Azure Project 与看板工作项所在 Project 不同导致 --work-items 关联被拒时，自动降级为写入描述重试，避免卡死已推送分支的 PR 创建
+    const isWorkItemLinkErr = Boolean(
+      cleanWiId && /work[- ]?item|TF401232|TF401289|--work-items/i.test(rawReason)
+    );
+    if (isWorkItemLinkErr) {
+      const baseDesc = String(description || title).trim();
+      const fallbackDesc = baseDesc.includes(`#${cleanWiId}`)
+        ? baseDesc
+        : `${baseDesc}\n关联工作项：#${cleanWiId}`;
+      try {
+        ({ stdout } = await runAz(
+          buildPrArgs({ includeWorkItems: false, descOverride: fallbackDesc }),
+          {
+            cwd: repoPath,
+            timeout: 30_000,
+            maxBuffer: 2 * 1024 * 1024,
+          }
+        ));
+      } catch (retryErr) {
+        const retryReason = stripAzWarnings(retryErr?.stderr || retryErr?.stdout || retryErr?.message || '创建 Azure PR 失败');
+        throw new Error(`创建 Azure PR 失败：${retryReason.slice(0, 320)}`);
+      }
+    } else {
+      throw new Error(`创建 Azure PR 失败：${(rawReason || '未知错误').slice(0, 320)}`);
+    }
+  }
+
   const pr = JSON.parse(stdout);
   const prId = pr.pullRequestId;
   const repoWebUrl = pr.repository?.webUrl || '';

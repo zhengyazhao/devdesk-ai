@@ -112,7 +112,7 @@ function resolveConversationFile(taskId) {
   return target;
 }
 
-// 轻量追加单步对话记录（每单最多保留最近 100 行，绝不存完整 Prompt / rawOutput / diff）
+// 轻量追加单步对话记录（每单最多保留最近 100 行，rawOutput 截断保留 <=2400 字，绝不污染 state.json）
 export function appendTaskConversation(taskId, entry = {}) {
   try {
     const file = resolveConversationFile(taskId);
@@ -129,6 +129,9 @@ export function appendTaskConversation(taskId, entry = {}) {
       summary: String(entry.summary || '').trim().slice(0, 300),
       ...(Array.isArray(entry.details) && entry.details.length > 0
         ? { details: entry.details.map((s) => String(s || '').trim().slice(0, 120)).filter(Boolean).slice(0, 8) }
+        : {}),
+      ...(typeof entry.rawOutput === 'string' && entry.rawOutput.trim()
+        ? { rawOutput: entry.rawOutput.trim().slice(0, 2400) }
         : {}),
     };
     fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });

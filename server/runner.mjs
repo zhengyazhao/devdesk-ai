@@ -1061,6 +1061,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           planVersion: task.planVersion,
           summary: parsed.analysis.headline,
           details: Array.isArray(task.plan) ? task.plan : [],
+          rawOutput: parsed.analysis.rawOutput || '',
         });
         persist();
         emit('state:changed', { reason: 'completed', taskId: task.id });
@@ -1235,6 +1236,8 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
         appendLiveLog(task, '调用 az repos pr create 自动创建 Azure PR（禁用自动合并）...', emit);
         pr = await createAzurePullRequest({
           repoPath: worktreePath,
+          remoteUrl: pushUrlList[0] || '',
+          fallbackOrganization: jobCfg.azure?.organization || '',
           sourceBranch: postTestBranch,
           targetBranch: baseBranch,
           title: commitMsg,
@@ -1304,6 +1307,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
         planVersion: task.planVersion || 0,
         summary: `PR #${pr.number} · 分支 ${postTestBranch} · 改动 ${filesChanged} 个文件 · ${testRes.summary}`,
         details: highlights,
+        rawOutput: String(result.stdout || '').slice(-2400),
       });
       persist();
       emit('state:changed', { reason: 'completed', taskId: task.id });
