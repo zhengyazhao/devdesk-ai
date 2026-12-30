@@ -18,6 +18,7 @@
     sprintType: 'all', // all | PBI | Task
     sprintSearch: '',
     settingsTab: 'general', // general | archived
+    settingsSheet: null, // null | 'azure' | 'dingtalk' | 'team' | 'add-repo' | `repo:${id}`
     settingsDirty: false,
     _azEventSeq: 0,
     archiveSearch: '',
@@ -393,14 +394,10 @@
       !forceSettingsRender &&
       state.nav === 'settings' &&
       state.settingsTab === 'general' &&
-      (state.settingsDirty || hasSettingsFocus);
+      (state.settingsDirty || hasSettingsFocus || Boolean(state.settingsSheet));
     renderNav();
     if (protectSettingsDraft) {
-      const archTab = els.detailPane.querySelector('[data-stab="archived"]');
-      if (archTab) {
-        archTab.textContent = `已归档 ${state.tasks.filter((t) => t.status === 'archived').length}`;
-      }
-      updateSettingsStatusStripInPlace();
+      updateMacSettingsRowsInPlace();
     } else if (!inDrawerEdit || state.nav !== 'inbox') {
       renderDetail();
     } else {
@@ -419,7 +416,7 @@
         state.nav === 'settings' &&
         (state.settingsDirty || activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT');
       if (state.nav === 'settings') {
-        if (state.settingsTab === 'general' && !isEditingSettings) {
+        if (state.settingsTab === 'general' && !isEditingSettings && !state.settingsSheet) {
           renderDetail();
         } else {
           const azCard = document.getElementById('azSettingsCard');
@@ -427,7 +424,7 @@
             azCard.innerHTML = renderAzureSettingsCardInner();
             bindAzureSettingsCardActions();
           }
-          updateSettingsStatusStripInPlace();
+          updateMacSettingsRowsInPlace();
         }
       }
     } catch {
@@ -442,7 +439,7 @@
         state.engineModels = { agy: r.agy, codex: r.codex };
         const activeTag = document.activeElement?.tagName;
         const isEditing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
-        const isEditingSettings = state.nav === 'settings' && (state.settingsDirty || isEditing);
+        const isEditingSettings = state.nav === 'settings' && (state.settingsDirty || isEditing || Boolean(state.settingsSheet));
         if (state.nav === 'settings' && state.settingsTab === 'general' && !isEditingSettings) {
           renderDetail();
         }
@@ -2321,34 +2318,279 @@
     if (state.drawerTaskId) renderDrawer();
   }
 
+  const MAC_GLYPHS = {
+    right: 'm9 6 6 6-6 6',
+    select: 'm7 9 5-5 5 5m-10 6 5 5 5-5',
+    plus: 'M5 12h14m-7-7v14',
+    sync: 'M20 4v5h-5M4 20v-5h5M20 9A8.4 8.4 0 0 0 4 10m0 5a8.4 8.4 0 0 0 16-1',
+    download: 'M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4',
+    upload: 'M12 15V3m-5 5 5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4',
+    more: 'M5 12h.1M12 12h.1M19 12h.1',
+    close: 'M6 6l12 12M6 18 18 6',
+    layers: 'm12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',
+    cpu: 'M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM9 9h6v6H9zm0-7v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
+    team: 'M14 20v-1a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v1M11.5 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0M16 4a3.5 3.5 0 0 1 0 7m1 3a5 5 0 0 1 5 5v1',
+    archive: 'M3 4h18v4H3zM5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8m-9 4h4',
+  };
+
+  function macIcon(name, size = 16, strokeWidth = 1.8) {
+    const w = name === 'more' ? 4 : strokeWidth;
+    return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"><path d="${MAC_GLYPHS[name] || ''}"/></svg>`;
+  }
+
+  let _macSvgSeq = 0;
+  function macLogo(name, size = 24) {
+    const uid = ++_macSvgSeq;
+    const shapes = {
+      azure: '<path fill="#0078D4" d="M1 9.2 4 5.5l10.8-4.4v3L23 6.5v12.6L14.8 23v-3l-7.3-2.6v2.4L1 15.4z"/><path fill="#0098f7" d="M1 9.2 4 5.5l10.8-4.4v3L7.5 7v10.4L1 15.4z"/><path fill="white" d="m4 11 3.5-1.5V7l7.3-1.8v12.1l-7.3-1V14L4 13.3z"/>',
+      ding: '<rect width="24" height="24" rx="5.5" fill="#1286ff"/><path fill="white" d="M4.3 4.2c3.1.75 10.2 2.5 14.6 3.99.9.3.88.88.41 1.73l-2.81 5.17h1.94L11.5 21l1.61-4.07h-1.94l1.05-2.54c-1.18.21-3.62.51-4.55-.47-.39-.4-.87-1.38-.72-1.57l5.8-.64c-2.41-.31-5.41-.54-6.47-1.58-.68-.67-.97-1.73-.89-1.88l8.13 1.05C10.08 8.2 6.45 7.79 5.1 5.91c-.44-.6-.72-1.11-.8-1.71Z"/>',
+      agy: `<defs><linearGradient id="macAgySpectrum_${uid}" x1="0" y1=".5" x2="1" y2=".5"><stop stop-color="#3986ff"/><stop offset=".32" stop-color="#4b5aff"/><stop offset=".55" stop-color="#8b54ff"/><stop offset=".8" stop-color="#eb545e"/><stop offset="1" stop-color="#fa9b30"/></linearGradient></defs><path fill="none" stroke="url(#macAgySpectrum_${uid})" stroke-width="3.6" stroke-linecap="round" d="M2.8 18.8C7 18.3 8.2 5 12 5s5 13.3 9.2 13.8"/>`,
+      codex: '<path d="M12 2.2c3-1.1 6.4.5 7.3 3.6a5.8 5.8 0 0 1 2.9 8 5.8 5.8 0 0 1-5.6 6.5A5.8 5.8 0 0 1 8 21a5.8 5.8 0 0 1-6.1-6.5 5.8 5.8 0 0 1 .9-7.2A5.8 5.8 0 0 1 9 3a6 6 0 0 1 3-.8Z" fill="#20232a"/><path d="m6.7 8.5 3.9 3.6-3.9 3.5m6-.4h4.4" stroke="white" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>',
+      folder: `<defs><linearGradient id="macFolderBlue_${uid}" x2="0" y2="1"><stop stop-color="#8fdafe"/><stop offset="1" stop-color="#49a9ef"/></linearGradient></defs><path d="M1 6a2 2 0 0 1 2-2h6l2 2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2z" fill="#439de9"/><rect x="2.5" y="7" width="19" height="10" rx="1" fill="white"/><rect x="1" y="8" width="22" height="12.5" rx="2" fill="url(#macFolderBlue_${uid})"/>`,
+    };
+    return `<svg class="mac-logo" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">${shapes[name] || ''}</svg>`;
+  }
+
+  function macTile(iconName, color) {
+    return `<span class="mac-tile ${color}">${macIcon(iconName, 16, 1.9)}</span>`;
+  }
+
+  function getModelDisplayLabel(engine, selectedModel = '') {
+    const bucket = state.engineModels?.[engine] || { defaultModel: '', models: [] };
+    const models = Array.isArray(bucket.models) ? bucket.models : [];
+    const effectiveId = selectedModel || bucket.defaultModel || '';
+    if (!effectiveId) return '本机自动默认';
+    const found = models.find((m) => m.id === effectiveId);
+    return found?.label || effectiveId;
+  }
+
+  function getAzRowSummary() {
+    const az = state.azureStatus;
+    const cfg = state.config || { azure: {} };
+    const proj = az?.project || cfg.azure?.project || '';
+    if (az?.loggedIn) {
+      const who = az.user || '已登录';
+      return {
+        sub: proj ? `${esc(who)}<span class="mac-sep">·</span>${esc(proj)}` : esc(who),
+        statusText: '已连接',
+        statusOff: false,
+      };
+    }
+    if (az?.loginInProgress) {
+      return { sub: '正在等待浏览器完成授权…', statusText: '登录中', statusOff: true };
+    }
+    if (az?.tokenExpired) {
+      return { sub: '登录凭证已过期，请重新登录', statusText: '未连接', statusOff: true };
+    }
+    return { sub: az?.cliInstalled === false ? '未检测到本机 az CLI' : '尚未登录', statusText: '未登录', statusOff: true };
+  }
+
+  function getDtRowSummary() {
+    const cfg = state.config || { dingtalk: {} };
+    const connected = Boolean(state.dingtalkStatus?.connected);
+    const isPolling = (cfg.dingtalk?.syncMode || 'polling') === 'polling';
+    const statusText = connected ? (isPolling ? '轮询中' : '已连接') : '未连接';
+    const sub = cfg.dingtalk?.lastSyncAt
+      ? `上次同步 ${esc(relTime(cfg.dingtalk.lastSyncAt))}`
+      : (cfg.dingtalk?.clientId ? '已保存应用凭证，暂未同步' : '尚未配置企业应用凭证');
+    return { sub, statusText, statusOff: !connected };
+  }
+
+  // 局部刷新设置页主列表行状态与归档计数（不关闭当前打开的 Sheet、不冲刷未保存草稿）
+  function updateMacSettingsRowsInPlace() {
+    const azInfo = getAzRowSummary();
+    const azSubEl = document.getElementById('macAzRowSub');
+    const azStEl = document.getElementById('macAzRowStatus');
+    if (azSubEl) azSubEl.innerHTML = azInfo.sub;
+    if (azStEl) {
+      azStEl.textContent = azInfo.statusText;
+      azStEl.classList.toggle('off', azInfo.statusOff);
+    }
+
+    const dtInfo = getDtRowSummary();
+    const dtSubEl = document.getElementById('macDtRowSub');
+    const dtStEl = document.getElementById('macDtRowStatus');
+    if (dtSubEl) dtSubEl.innerHTML = dtInfo.sub;
+    if (dtStEl) {
+      dtStEl.textContent = dtInfo.statusText;
+      dtStEl.classList.toggle('off', dtInfo.statusOff);
+    }
+
+    const archSubEl = document.getElementById('macArchivedSub');
+    if (archSubEl) {
+      const n = state.tasks.filter((t) => t.status === 'archived').length;
+      archSubEl.textContent = n > 0 ? `查看已归档的 ${n} 条任务记录` : '查看已归档的任务记录';
+    }
+  }
+
+  // 渲染右上角版本与按需更新按钮（无新版本仅显示 v1.0.1 · 检查更新；有新版本才显示立即更新按钮）
+  function renderTopUpdaterInner() {
+    const u = state.updateInfo;
+    const currentVer = u?.currentVersion || state.appVersion || '1.0.1';
+    if (u?.hasUpdate) {
+      const notesBtn = u.notes
+        ? '<button class="mac-plain-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
+        : '';
+      const dlBtn = u.hasDmg === false
+        ? '<button class="mac-btn" id="downloadUpdateBtn" type="button" disabled>安装包准备中</button>'
+        : `<button class="mac-update-primary-btn" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${macIcon('download', 14, 2)}${state.updateDownloading ? '下载中…' : `立即更新 v${esc(u.latestVersion)}`}</button>`;
+      return `${notesBtn}${dlBtn}`;
+    }
+    return `
+      <span>v${esc(currentVer)}</span>
+      <i>·</i>
+      <button class="mac-plain-btn" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '检查更新'}</button>
+    `;
+  }
+
+  function updateAboutCardInPlace() {
+    renderNav();
+    const topBar = document.getElementById('settingsTopUpdater');
+    if (topBar) {
+      topBar.innerHTML = renderTopUpdaterInner();
+      bindAboutSettingsCardActions();
+    }
+  }
+
+  async function downloadAppUpdate() {
+    if (state.updateDownloading || state.updateInfo?.hasDmg === false) return;
+    state.updateDownloading = true;
+    updateAboutCardInPlace();
+    try {
+      const expectedVersion = state.updateInfo?.latestVersion || '';
+      const r = await api('/api/system/update/download', {
+        method: 'POST',
+        body: JSON.stringify({ expectedVersion }),
+      });
+      if (r.downloaded) {
+        toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
+      } else if (r.upToDate) {
+        if (state.updateInfo) state.updateInfo.hasUpdate = false;
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.1'}`);
+      }
+    } catch (err) {
+      toast(err.message || '下载安装包失败', 'error');
+      checkAppUpdate(false);
+    } finally {
+      state.updateDownloading = false;
+      updateAboutCardInPlace();
+    }
+  }
+
+  async function checkAppUpdate(manual = false) {
+    if (state.updateChecking) {
+      if (manual) state.pendingManualUpdateToast = true;
+      return;
+    }
+    state.updateChecking = true;
+    if (manual) state.pendingManualUpdateToast = true;
+    updateAboutCardInPlace();
+    try {
+      const info = await api(`/api/system/update?force=${manual ? '1' : '0'}`);
+      state.updateInfo = info;
+      if (state.pendingManualUpdateToast) {
+        if (!info.ok) {
+          toast(info.error || '检查更新失败，请稍后重试', 'error');
+        } else if (info.hasUpdate) {
+          toast(
+            info.hasDmg === false
+              ? `发现新版本 v${info.latestVersion}，安装包准备中`
+              : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
+          );
+        } else if (info.noReleaseYet) {
+          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.1'}`);
+        } else {
+          toast(`v${info.currentVersion || state.appVersion || '1.0.1'} 已是最新版本`);
+        }
+      }
+    } catch (err) {
+      if (state.pendingManualUpdateToast) {
+        toast(err.message || '检查更新失败', 'error');
+      }
+    } finally {
+      state.updateChecking = false;
+      state.pendingManualUpdateToast = false;
+      updateAboutCardInPlace();
+    }
+  }
+
+  function bindAboutSettingsCardActions() {
+    const checkBtn = document.getElementById('checkUpdateBtn');
+    if (checkBtn) {
+      checkBtn.onclick = () => checkAppUpdate(true);
+    }
+    const dlBtn = document.getElementById('downloadUpdateBtn');
+    if (dlBtn && !dlBtn.disabled) {
+      dlBtn.onclick = () => downloadAppUpdate();
+    }
+    const notesBtn = document.getElementById('viewReleaseNotesBtn');
+    if (notesBtn) {
+      notesBtn.onclick = () => {
+        const u = state.updateInfo;
+        if (!u?.notes) return;
+        const canDownloadDmg = u.hasDmg !== false;
+        openModal({
+          title: `DevDesk AI v${u.latestVersion} 更新说明`,
+          desc: '下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地配置与历史数据全部自动保留。',
+          withInput: true,
+          readOnly: true,
+          initialValue: u.notes,
+          confirmText: canDownloadDmg ? `立即更新 v${u.latestVersion}` : '知道了',
+          cancelText: '关闭',
+          onConfirm: canDownloadDmg
+            ? async () => {
+                await downloadAppUpdate();
+              }
+            : null,
+        });
+      };
+    }
+  }
+
+  // 供 macOS 顶部应用菜单与右上角状态栏「检查更新…」直接唤起
+  window.__devdeskTriggerUpdateCheck = () => {
+    closeDrawer();
+    if (state.nav !== 'settings' || state.settingsTab !== 'general') {
+      state.nav = 'settings';
+      state.settingsTab = 'general';
+      loadAzureStatus();
+      render();
+    }
+    checkAppUpdate(true);
+  };
+
   function renderAzureSettingsCardInner() {
     const az = state.azureStatus;
     const cfg = state.config || { azure: {} };
     return `
-      <div class="panel-card-head">
-        <span class="panel-card-title">Azure DevOps 账号登录</span>
+      <div class="mac-sheet-head">
+        <h2>Azure DevOps</h2>
+        <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
+      </div>
+      <p class="mac-sheet-desc">通过系统浏览器登录企业微软账号，自动探测并关联迭代看板项目。</p>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;background:#f8f9fb;border-radius:10px;border:1px solid #eaedf1">
         <span class="status-pill-plain">
-          <span class="status-dot ${az?.loggedIn ? 'dot-green' : (az?.loginInProgress ? 'dot-indigo' : (az?.tokenExpired || az?.cliInstalled ? 'dot-amber' : 'dot-red'))}"></span>
+          <span class="status-dot ${az?.loggedIn ? 'dot-green' : (az?.loginInProgress ? 'dot-indigo' : 'dot-gray')}"></span>
           ${az?.loggedIn
-            ? `已登录${az?.user ? `（${esc(az.user)}）` : ''}`
+            ? `已连接${az?.user ? `（${esc(az.user)}）` : ''}`
             : (az?.loginInProgress
               ? '等待浏览器完成授权…'
-              : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled ? '未登录 Azure' : '未检测到 az CLI')))}
+              : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled === false ? '未检测到 az CLI' : '尚未登录')))}
         </span>
+        <div style="display:inline-flex;gap:8px;flex-shrink:0">
+          ${az?.loggedIn
+            ? `
+              <button class="btn btn-secondary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待授权…' : '重新登录'}</button>
+              <button class="btn btn-danger btn-sm" id="azLogoutBtn" type="button">退出登录</button>
+            `
+            : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待授权…' : '浏览器登录 Azure'}</button>`}
+        </div>
       </div>
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        ${az?.loggedIn
-          ? `
-            <button class="btn btn-secondary btn-sm" id="azLogoutBtn" type="button">退出登录</button>
-            <button class="btn btn-secondary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待浏览器授权…' : '重新登录'}</button>
-          `
-          : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待浏览器授权…' : '浏览器登录 Azure'}</button>`}
-        ${(az?.organization || cfg.azure?.organization)
-          ? `<span class="az-linked-meta">已关联：${esc(az?.organization || cfg.azure?.organization)}${(az?.project || cfg.azure?.project) ? ` / ${esc(az?.project || cfg.azure?.project)}` : '（请选择下方项目并点应用所选）'}</span>`
-          : ''}
-      </div>
+      ${(az?.organization || cfg.azure?.organization)
+        ? `<div style="margin-top:10px;font-size:12.5px;color:var(--text-muted)">当前关联：${esc(az?.organization || cfg.azure?.organization)}${(az?.project || cfg.azure?.project) ? ` / ${esc(az?.project || cfg.azure?.project)}` : ''}</div>`
+        : ''}
       ${az?.loggedIn && ((az.organizations || []).length > 1 || (az.projects || []).length > 1) ? `
-        <div class="form-grid" style="margin-top:12px">
+        <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px">
           ${(az.organizations || []).length > 1 ? `
             <div class="field">
               <label>选择组织</label>
@@ -2363,18 +2605,21 @@
                 ${az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('')}
               </select>
             </div>` : ''}
-          <div class="field" style="display:flex;align-items:flex-end">
-            <button class="btn btn-primary btn-sm" id="saveAzPickBtn" type="button">应用所选</button>
+          <div style="display:flex;justify-content:flex-end">
+            <button class="btn btn-primary btn-sm" id="saveAzPickBtn" type="button">应用所选项目</button>
           </div>
         </div>
       ` : ''}
-      ${az?.error ? `<div style="margin-top:8px;font-size:12px;color:var(--text-subtle)">${esc(az.error)}</div>` : ''}
+      ${az?.error ? `<div style="margin-top:10px;font-size:12px;color:var(--red)">${esc(az.error)}</div>` : ''}
     `;
   }
 
   function bindAzureSettingsCardActions() {
     const az = state.azureStatus;
     const cfg = state.config || { azure: {} };
+    document.querySelectorAll('#azSettingsCard [data-close-mac-sheet]').forEach((b) => {
+      b.onclick = closeMacSettingsSheet;
+    });
     const azLogoutBtn = document.getElementById('azLogoutBtn');
     if (azLogoutBtn) {
       azLogoutBtn.onclick = async () => {
@@ -2384,12 +2629,14 @@
           const r = await api('/api/azure/logout', { method: 'POST' });
           state.azureStatus = r.status;
           toast('已退出 Azure 登录并清除本地关联');
-          await loadState(true);
+          await loadState(true, { forceSettingsRender: true });
         } catch (err) {
           toast(err.message, 'error');
         } finally {
-          azLogoutBtn.disabled = false;
-          azLogoutBtn.textContent = '退出登录';
+          if (azLogoutBtn) {
+            azLogoutBtn.disabled = false;
+            azLogoutBtn.textContent = '退出登录';
+          }
         }
       };
     }
@@ -2401,7 +2648,7 @@
         const curOrg = (az?.organization || cfg.azure?.organization || '').replace(/\/+$/, '').toLowerCase();
         const nextOrg = azOrgSel.value.replace(/\/+$/, '').toLowerCase();
         if (projSel && nextOrg !== curOrg) {
-          projSel.innerHTML = '<option value="">切换组织后请先点「应用所选」</option>';
+          projSel.innerHTML = '<option value="">切换组织后请先点「应用所选项目」</option>';
           projSel.disabled = true;
         } else if (projSel && (az?.projects || []).length > 0) {
           projSel.innerHTML = az.projects.map((p) => `<option value="${esc(p)}" ${p === (az.project || cfg.azure?.project) ? 'selected' : ''}>${esc(p)}</option>`).join('');
@@ -2439,7 +2686,6 @@
         try {
           const r = await api('/api/azure/login', { method: 'POST' });
           toast(r.message || '已在浏览器打开 Azure 登录页，完成授权后将自动同步');
-          // 仅在请求往返期间尚未收到完成态 SSE 时置为等待中，防止把已完成的 SSE 状态覆盖回禁用态
           if (state._azEventSeq === seqBefore && state.azureStatus) {
             state.azureStatus.loginInProgress = Boolean(r.loginInProgress);
             const azCard = document.getElementById('azSettingsCard');
@@ -2447,7 +2693,7 @@
               azCard.innerHTML = renderAzureSettingsCardInner();
               bindAzureSettingsCardActions();
             }
-            updateSettingsStatusStripInPlace();
+            updateMacSettingsRowsInPlace();
           }
         } catch (err) {
           azLoginBtn.disabled = false;
@@ -2458,214 +2704,469 @@
     }
   }
 
-  // 渲染设置页顶栏只读环境状态速览胶囊
-  function renderSettingsStatusStripInner() {
-    const az = state.azureStatus;
-    const cfg = state.config || { repos: [] };
-    return `
-      <span class="settings-stat-pill"><span class="status-dot ${az?.loggedIn ? 'dot-green' : 'dot-gray'}"></span>Azure · ${az?.loggedIn ? '已登录' : '未登录'}</span>
-      <span class="settings-stat-pill"><span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>钉钉 OA · ${state.dingtalkStatus?.connected ? '已连接' : '未连接'}</span>
-      <span class="settings-stat-pill">本地仓库 · ${(cfg.repos || []).length} 个</span>
-      <span class="settings-stat-pill">v${esc(state.updateInfo?.currentVersion || state.appVersion || '1.0.0')}</span>
-    `;
+  function closeMacSettingsSheet() {
+    state.settingsSheet = null;
+    state.settingsDirty = false;
+    const backdrop = document.getElementById('macSheetBackdrop');
+    if (backdrop) backdrop.hidden = true;
   }
 
-  // 局部刷新设置页顶栏状态速览条（避免整页重绘冲掉未保存草稿）
-  function updateSettingsStatusStripInPlace() {
-    const strip = document.getElementById('settingsStatusStrip');
-    if (strip) {
-      strip.innerHTML = renderSettingsStatusStripInner();
+  function openMacSettingsSheet(sheetKey) {
+    state.settingsSheet = sheetKey;
+    state.settingsDirty = false;
+    renderMacSettingsSheet();
+  }
+
+  function renderMacSettingsSheet() {
+    const backdrop = document.getElementById('macSheetBackdrop');
+    const card = document.getElementById('macSheetCard');
+    if (!backdrop || !card) return;
+    if (!state.settingsSheet) {
+      backdrop.hidden = true;
+      card.innerHTML = '';
+      return;
     }
-  }
+    const cfg = state.config || { repos: [], dingtalk: {}, azure: {} };
+    backdrop.hidden = false;
 
-  function renderAboutSettingsCardInner() {
-    const u = state.updateInfo;
-    const currentVer = u?.currentVersion || state.appVersion || '1.0.0';
+    if (state.settingsSheet === 'azure') {
+      card.innerHTML = `<div id="azSettingsCard">${renderAzureSettingsCardInner()}</div>`;
+      bindAzureSettingsCardActions();
+      return;
+    }
 
-    if (u?.hasUpdate) {
-      const notesBtn = u.notes
-        ? '<button class="btn btn-secondary btn-sm" id="viewReleaseNotesBtn" type="button">更新说明</button>'
-        : '';
-      const dlBtnHtml = u.hasDmg === false
-        ? '<button class="btn btn-secondary btn-sm" id="downloadUpdateBtn" type="button" disabled>安装包准备中</button>'
-        : `<button class="btn btn-primary btn-sm" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${state.updateDownloading ? '下载中…' : '下载更新 (.dmg)'}</button>`;
-      return `
-        <div class="panel-card-head">
-          <span class="panel-card-title">版本更新</span>
-          <span class="version-pill-new"><span class="status-dot dot-indigo"></span>发现新版本 v${esc(u.latestVersion)}</span>
+    if (state.settingsSheet === 'dingtalk') {
+      const isPolling = (cfg.dingtalk?.syncMode || 'polling') === 'polling';
+      card.innerHTML = `
+        <div class="mac-sheet-head">
+          <h2>钉钉 OA 审批接入</h2>
+          <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
         </div>
-        <div class="about-card-body">
-          <div class="about-version-meta">
-            <div class="about-version-line">当前版本 <strong>v${esc(currentVer)}</strong> → 最新版本 <strong>v${esc(u.latestVersion)}</strong></div>
-            <div class="about-version-sub">下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地配置与工单记录自动保留。</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:#f8f9fb;border-radius:10px;border:1px solid #eaedf1;margin-bottom:14px">
+          <span class="status-pill-plain" id="dtSettingsStatusPill">
+            <span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}
+          </span>
+          <div style="display:inline-flex;gap:8px">
+            <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步 OA</button>
+            <button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">${state.dingtalkStatus?.connected ? (isPolling ? '停止自动轮询' : '断开连接') : (isPolling ? '开启自动轮询' : '连接钉钉')}</button>
           </div>
-          <div class="about-card-actions">
-            ${notesBtn}
-            ${dlBtnHtml}
-            <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking || state.updateDownloading ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '重新检查'}</button>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(cfg.dingtalk?.clientId || '')}" placeholder="企业应用 ClientId" /></div>
+          <div class="field"><label>Client Secret ${cfg.dingtalk?.hasSecret ? `（已保存 ${esc(cfg.dingtalk.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空保持原密钥不变" /></div>
+          <div class="field" style="grid-column:1 / -1">
+            <label>同步方式</label>
+            <select id="dtSyncMode">
+              <option value="polling" ${isPolling ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
+              <option value="stream" ${cfg.dingtalk?.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
+            </select>
+          </div>
+          <div class="field" style="grid-column:1 / -1">
+            <label>你的钉钉 UserID（仅拉取流转到你的审批单）</label>
+            <div class="field-inline">
+              <input id="dtApproverUserId" value="${esc(cfg.dingtalk?.approverUserId || '')}" placeholder="员工 UserID" />
+              <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
+            </div>
+          </div>
+          <div class="field" style="grid-column:1 / -1">
+            <label>OA 审批模板 ProcessCode（多个用逗号分隔）</label>
+            <div class="field-inline">
+              <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX" />
+              <button class="btn btn-secondary btn-sm" id="fetchTplBtn" type="button">拉取模板</button>
+            </div>
+          </div>
+        </div>
+        ${state.oaTemplates.length > 0 ? `
+          <div class="template-picker" id="tplPicker">
+            ${state.oaTemplates.map((t) => {
+              const checked = (cfg.dingtalk?.processCodes || []).includes(t.processCode);
+              return `<div class="template-item">
+                <label><input type="checkbox" class="tpl-check" value="${esc(t.processCode)}" ${checked ? 'checked' : ''} /> ${esc(t.name)}</label>
+                <span class="template-code">${esc(t.processCode)}</span>
+              </div>`;
+            }).join('')}
+          </div>
+        ` : ''}
+        <div class="check-row">
+          <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${cfg.dingtalk?.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单</label>
+          <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${cfg.dingtalk?.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
+        </div>
+        <div class="mac-sheet-foot">
+          ${cfg.dingtalk?.lastSyncAt ? `<span style="font-size:12px;color:var(--text-subtle)">上次同步：${esc(relTime(cfg.dingtalk.lastSyncAt))}</span>` : '<span></span>'}
+          <div class="mac-sheet-foot-right">
+            <button class="btn btn-secondary btn-sm" data-close-mac-sheet="1" type="button">关闭</button>
+            <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存配置</button>
           </div>
         </div>
       `;
-    }
 
-    const headBadgeSuffix = u?.ok ? (u.noReleaseYet ? ' · 暂无更新包' : ' · 已是最新') : '';
-    const statusText = u?.ok
-      ? (u.noReleaseYet ? '暂未发布线上更新包，当前已是最新可用版本。' : '当前已是最新版本，覆盖升级会自动保留本地全部配置与记录。')
-      : (u?.error ? u.error : '支持在线检查并一键下载新版安装包，覆盖安装自动保留本地配置。');
-    return `
-      <div class="panel-card-head">
-        <span class="panel-card-title">版本更新</span>
-        <span class="version-current">v${esc(currentVer)}${headBadgeSuffix}</span>
-      </div>
-      <div class="about-card-body">
-        <div class="about-version-meta">
-          <div class="about-version-sub">${esc(statusText)}</div>
-        </div>
-        <div class="about-card-actions">
-          <button class="btn btn-secondary btn-sm" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '检查更新'}</button>
-        </div>
-      </div>
-    `;
-  }
-
-  function updateAboutCardInPlace() {
-    renderNav();
-    const card = document.getElementById('aboutSettingsCard');
-    if (card) {
-      card.innerHTML = renderAboutSettingsCardInner();
-      bindAboutSettingsCardActions();
-    }
-    updateSettingsStatusStripInPlace();
-  }
-
-  async function downloadAppUpdate() {
-    if (state.updateDownloading || state.updateInfo?.hasDmg === false) return;
-    state.updateDownloading = true;
-    updateAboutCardInPlace();
-    try {
-      const expectedVersion = state.updateInfo?.latestVersion || '';
-      const r = await api('/api/system/update/download', {
-        method: 'POST',
-        body: JSON.stringify({ expectedVersion }),
+      card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
+      card.querySelectorAll('input, textarea, select').forEach((el) => {
+        el.addEventListener('input', () => (state.settingsDirty = true));
+        el.addEventListener('change', () => (state.settingsDirty = true));
       });
-      if (r.downloaded) {
-        toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
-      } else if (r.upToDate) {
-        if (state.updateInfo) state.updateInfo.hasUpdate = false;
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.0'}`);
-      }
-    } catch (err) {
-      toast(err.message || '下载安装包失败', 'error');
-      checkAppUpdate(false);
-    } finally {
-      state.updateDownloading = false;
-      updateAboutCardInPlace();
-    }
-  }
 
-  async function checkAppUpdate(manual = false) {
-    if (state.updateChecking) {
-      if (manual) state.pendingManualUpdateToast = true;
+      const collectDtPayload = () => {
+        const codesRaw = document.getElementById('dtProcessCodes').value;
+        const processCodes = codesRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+        return {
+          clientId: document.getElementById('dtClientId').value.trim(),
+          clientSecret: document.getElementById('dtClientSecret').value.trim(),
+          syncMode: document.getElementById('dtSyncMode').value,
+          approverUserId: document.getElementById('dtApproverUserId').value.trim(),
+          processCodes,
+          onlyMyPendingTask: document.getElementById('dtOnlyMine').checked,
+          autoConnect: document.getElementById('dtAutoConnect').checked,
+        };
+      };
+
+      card.querySelectorAll('.tpl-check').forEach((chk) => {
+        chk.onchange = () => {
+          const input = document.getElementById('dtProcessCodes');
+          const current = new Set(input.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean));
+          if (chk.checked) current.add(chk.value);
+          else current.delete(chk.value);
+          input.value = [...current].join(', ');
+          state.settingsDirty = true;
+        };
+      });
+
+      document.getElementById('saveDtBtn').onclick = async () => {
+        try {
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
+          toast('钉钉 OA 配置已保存（本机权限 0600）');
+          state.settingsSheet = null;
+          state.settingsDirty = false;
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+
+      document.getElementById('lookupUserBtn').onclick = () => {
+        openModal({
+          title: '用手机号查询钉钉 UserID',
+          desc: '仅调用钉钉只读通讯录接口换取你的 UserID，不会保存手机号到本地。',
+          withInput: true,
+          placeholder: '输入你绑定钉钉的 11 位手机号',
+          confirmText: '查询并回填',
+          onConfirm: async (mobile) => {
+            try {
+              const r = await api('/api/dingtalk/lookup-user', { method: 'POST', body: JSON.stringify({ mobile }) });
+              const uidEl = document.getElementById('dtApproverUserId');
+              if (uidEl) uidEl.value = r.userId;
+              state.settingsDirty = true;
+              toast(`已查到 UserID：${r.userId}`);
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          },
+        });
+      };
+
+      document.getElementById('fetchTplBtn').onclick = async () => {
+        const btn = document.getElementById('fetchTplBtn');
+        btn.disabled = true;
+        btn.textContent = '拉取中';
+        try {
+          const draftPayload = collectDtPayload();
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: draftPayload }) });
+          const r = await api('/api/dingtalk/templates', {
+            method: 'POST',
+            body: JSON.stringify({ userId: draftPayload.approverUserId }),
+          });
+          state.oaTemplates = r.templates || [];
+          state.settingsDirty = false;
+          toast(`已拉取 ${state.oaTemplates.length} 个 OA 审批模板`);
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          const latestBtn = document.getElementById('fetchTplBtn') || btn;
+          latestBtn.disabled = false;
+          latestBtn.textContent = '拉取模板';
+        }
+      };
+
+      document.getElementById('syncOaSettingsBtn').onclick = async () => {
+        const btn = document.getElementById('syncOaSettingsBtn');
+        btn.disabled = true;
+        btn.textContent = '同步中';
+        try {
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
+          const r = await api('/api/dingtalk/sync', { method: 'POST' });
+          toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
+          state.settingsDirty = false;
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          const latestBtn = document.getElementById('syncOaSettingsBtn') || btn;
+          latestBtn.disabled = false;
+          latestBtn.textContent = '立即同步 OA';
+        }
+      };
+
+      document.getElementById('connectDtBtn').onclick = async () => {
+        try {
+          const curPolling = (document.getElementById('dtSyncMode')?.value || cfg.dingtalk?.syncMode || 'polling') === 'polling';
+          if (state.dingtalkStatus?.connected) {
+            await api('/api/dingtalk/disconnect', { method: 'POST' });
+            toast(curPolling ? '已停止自动轮询' : '已断开钉钉长连接');
+          } else {
+            await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
+            await api('/api/dingtalk/connect', { method: 'POST' });
+            toast(curPolling ? '已开启只读定时轮询' : '钉钉 OA Stream 网关已连接');
+          }
+          state.settingsDirty = false;
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
       return;
     }
-    state.updateChecking = true;
-    if (manual) state.pendingManualUpdateToast = true;
-    updateAboutCardInPlace();
-    try {
-      const info = await api(`/api/system/update?force=${manual ? '1' : '0'}`);
-      state.updateInfo = info;
-      if (state.pendingManualUpdateToast) {
-        if (!info.ok) {
-          toast(info.error || '检查更新失败，请稍后重试', 'error');
-        } else if (info.hasUpdate) {
-          toast(
-            info.hasDmg === false
-              ? `发现新版本 v${info.latestVersion}，安装包准备中`
-              : `发现新版本 v${info.latestVersion}，可点击「下载更新 (.dmg)」安装`
-          );
-        } else if (info.noReleaseYet) {
-          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.0'}`);
-        } else {
-          toast(`当前已是最新版本 v${info.currentVersion || state.appVersion || '1.0.0'}`);
-        }
-      }
-    } catch (err) {
-      if (state.pendingManualUpdateToast) {
-        toast(err.message || '检查更新失败', 'error');
-      }
-    } finally {
-      state.updateChecking = false;
-      state.pendingManualUpdateToast = false;
-      updateAboutCardInPlace();
-    }
-  }
 
-  function bindAboutSettingsCardActions() {
-    const checkBtn = document.getElementById('checkUpdateBtn');
-    if (checkBtn) {
-      checkBtn.onclick = () => checkAppUpdate(true);
-    }
-    const dlBtn = document.getElementById('downloadUpdateBtn');
-    if (dlBtn && !dlBtn.disabled) {
-      dlBtn.onclick = () => downloadAppUpdate();
-    }
-    const notesBtn = document.getElementById('viewReleaseNotesBtn');
-    if (notesBtn) {
-      notesBtn.onclick = () => {
-        const u = state.updateInfo;
-        if (!u?.notes) return;
-        const canDownloadDmg = u.hasDmg !== false;
+    if (state.settingsSheet === 'team') {
+      card.innerHTML = `
+        <div class="mac-sheet-head">
+          <h2>团队配置共享</h2>
+          <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
+        </div>
+        <p class="mac-sheet-desc">一键导出或导入企业钉钉应用配置与审批模板，导出时自动剔除你的个人 UserID，导入时不会覆盖你本机已填的个人 UserID。</p>
+        <div class="mac-group" style="background:#fafbfc">
+          <div class="mac-row is-plain-divider">
+            <div class="mac-pair"><strong>导入团队配置</strong><small>粘贴同事发给你的 DEVDESK-DT1 配置串</small></div>
+            <button class="mac-btn" id="importDtBundleBtn" type="button">${macIcon('download', 14)}导入…</button>
+          </div>
+          <div class="mac-row is-plain-divider">
+            <div class="mac-pair"><strong>导出团队配置</strong><small>生成不含个人 UserID 的加密配置串（仅限内部私发）</small></div>
+            <button class="mac-btn" id="exportDtBundleBtn" type="button">${macIcon('upload', 14)}导出…</button>
+          </div>
+        </div>
+      `;
+      card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
+      document.getElementById('exportDtBundleBtn').onclick = async () => {
+        try {
+          const r = await api('/api/dingtalk/export-bundle', { method: 'POST' });
+          openModal({
+            title: '导出钉钉团队配置',
+            desc: '警告：该配置串包含企业应用 Secret，仅限团队内部私发，切勿公开发布！已自动剔除你的个人 UserID。点击「复制并关闭」后才会写入剪贴板。',
+            withInput: true,
+            initialValue: r.bundle,
+            readOnly: true,
+            confirmText: '复制并关闭',
+            onConfirm: async (val) => {
+              const copied = await copyText(val);
+              toast(copied ? '已复制团队配置串' : '复制失败，请手动选中后按 ⌘C', copied ? 'info' : 'error');
+            },
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+      document.getElementById('importDtBundleBtn').onclick = () => {
         openModal({
-          title: `DevDesk AI v${u.latestVersion} 更新说明`,
-          desc: '下载新版 .dmg 后先退出当前应用（⌘Q），再拖入「应用程序」覆盖即可，本地配置与历史数据全部自动保留。',
+          title: '导入钉钉团队配置',
+          desc: '粘贴管理员发给你的 DEVDESK-DT1:... 配置串。导入不会覆盖你本机已填的个人 UserID。',
           withInput: true,
-          readOnly: true,
-          initialValue: u.notes,
-          confirmText: canDownloadDmg ? '下载更新 (.dmg)' : '知道了',
-          cancelText: '关闭',
-          onConfirm: canDownloadDmg
-            ? async () => {
-                await downloadAppUpdate();
-              }
-            : null,
+          placeholder: 'DEVDESK-DT1:...',
+          confirmText: '导入配置',
+          onConfirm: async (bundle) => {
+            try {
+              const r = await api('/api/dingtalk/import-bundle', {
+                method: 'POST',
+                body: JSON.stringify({ bundle }),
+              });
+              toast(
+                r.hasApproverUserId
+                  ? '团队配置已导入（保留了你现有的个人 UserID）'
+                  : '团队配置已导入，请打开「钉钉 OA → 配置…」填入你的个人 UserID'
+              );
+              state.settingsSheet = null;
+              await loadState(true, { forceSettingsRender: true });
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          },
         });
+      };
+      return;
+    }
+
+    if (state.settingsSheet === 'add-repo') {
+      card.innerHTML = `
+        <div class="mac-sheet-head">
+          <h2>添加本地代码仓库</h2>
+          <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
+        </div>
+        <p class="mac-sheet-desc">AI 仅在独立 git worktree 隔离分支内修改代码并执行测试门禁，不会污染你当前工作目录。</p>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="field"><label>项目显示名</label><input id="newRepoName" placeholder="例如：管理后台" /></div>
+          <div class="field">
+            <label>本地绝对路径</label>
+            <div class="field-inline">
+              <input id="newRepoPath" placeholder="/Users/..." />
+              <button class="btn btn-secondary btn-sm" id="pickFolderBtn" type="button">选择文件夹</button>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field"><label>目标主干分支</label><input id="newRepoBranch" value="main" /></div>
+            <div class="field"><label>PR 平台</label><select id="newRepoPlatform"><option value="azure">Azure DevOps</option></select></div>
+          </div>
+          <div class="field"><label>测试命令（可选，失败或超时将阻断提交与推送）</label><input id="newRepoTestCmd" placeholder="例如：npm test 或 pnpm test" /></div>
+        </div>
+        <div class="mac-sheet-foot">
+          <span></span>
+          <div class="mac-sheet-foot-right">
+            <button class="btn btn-secondary btn-sm" data-close-mac-sheet="1" type="button">取消</button>
+            <button class="btn btn-primary btn-sm" id="addRepoBtn" type="button">添加仓库</button>
+          </div>
+        </div>
+      `;
+      card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
+      card.querySelectorAll('input, textarea, select').forEach((el) => {
+        el.addEventListener('input', () => (state.settingsDirty = true));
+        el.addEventListener('change', () => (state.settingsDirty = true));
+      });
+      document.getElementById('pickFolderBtn').onclick = async () => {
+        const btn = document.getElementById('pickFolderBtn');
+        btn.disabled = true;
+        btn.textContent = '打开中';
+        try {
+          const r = await api('/api/system/pick-folder', { method: 'POST' });
+          if (r.ok && r.path) {
+            document.getElementById('newRepoPath').value = r.path;
+            const nameInput = document.getElementById('newRepoName');
+            if (!nameInput.value.trim() && r.suggestedName) {
+              nameInput.value = r.suggestedName;
+            }
+            if (r.baseBranch) {
+              document.getElementById('newRepoBranch').value = r.baseBranch;
+            }
+            state.settingsDirty = true;
+            toast(`已选中目录：${r.suggestedName || r.path}`);
+          }
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '选择文件夹';
+        }
+      };
+      document.getElementById('addRepoBtn').onclick = async () => {
+        const name = document.getElementById('newRepoName').value.trim();
+        const repoPath = document.getElementById('newRepoPath').value.trim();
+        const baseBranch = document.getElementById('newRepoBranch').value.trim() || 'main';
+        const prPlatform = document.getElementById('newRepoPlatform').value;
+        const testCommand = document.getElementById('newRepoTestCmd')?.value.trim() || '';
+        if (!name || !repoPath) return toast('请填写名称和本地绝对路径', 'error');
+        try {
+          const latestRepos = state.config?.repos || [];
+          const repos = [
+            ...latestRepos,
+            { id: `repo-${Date.now()}`, name, path: repoPath, baseBranch, prPlatform, testCommand, isDefault: latestRepos.length === 0, isSandbox: false },
+          ];
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
+          toast('已添加本地仓库');
+          state.settingsSheet = null;
+          state.settingsDirty = false;
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+      return;
+    }
+
+    if (String(state.settingsSheet).startsWith('repo:')) {
+      const repoId = String(state.settingsSheet).slice(5);
+      const targetRepo = (cfg.repos || []).find((r) => r.id === repoId);
+      if (!targetRepo) {
+        closeMacSettingsSheet();
+        return;
+      }
+      card.innerHTML = `
+        <div class="mac-sheet-head">
+          <h2>管理仓库 · ${esc(targetRepo.name)}</h2>
+          <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
+        </div>
+        <p class="mac-sheet-desc" style="font-family:var(--mono);word-break:break-all">${esc(targetRepo.path)}</p>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="field"><label>目标主干分支</label><input id="editRepoBranch" value="${esc(targetRepo.baseBranch || 'main')}" /></div>
+          <div class="field"><label>测试命令（可选）</label><input id="editRepoTestCmd" value="${esc(targetRepo.testCommand || '')}" placeholder="留空表示跳过测试" /></div>
+        </div>
+        <div class="mac-sheet-foot">
+          <div style="display:inline-flex;gap:12px;align-items:center">
+            <button class="mac-plain-btn is-danger" data-del-repo-id="${esc(targetRepo.id)}" id="confirmDelRepoBtn" type="button">移除映射</button>
+            ${!targetRepo.isDefault ? `<button class="mac-plain-btn is-action" id="setDefaultRepoBtn" type="button">设为默认仓库</button>` : '<span style="font-size:12px;color:#737986">当前默认仓库</span>'}
+          </div>
+          <div class="mac-sheet-foot-right">
+            <button class="btn btn-secondary btn-sm" data-close-mac-sheet="1" type="button">取消</button>
+            <button class="btn btn-primary btn-sm" id="saveEditRepoBtn" type="button">保存</button>
+          </div>
+        </div>
+      `;
+      card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
+      card.querySelectorAll('input').forEach((el) => {
+        el.addEventListener('input', () => (state.settingsDirty = true));
+      });
+      const setDefBtn = document.getElementById('setDefaultRepoBtn');
+      if (setDefBtn) {
+        setDefBtn.onclick = async () => {
+          try {
+            const repos = (state.config?.repos || []).map((r) => ({ ...r, isDefault: r.id === targetRepo.id }));
+            await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
+            toast(`已将「${targetRepo.name}」设为默认仓库`);
+            state.settingsSheet = null;
+            state.settingsDirty = false;
+            await loadState(true, { forceSettingsRender: true });
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        };
+      }
+      document.getElementById('confirmDelRepoBtn').onclick = async () => {
+        try {
+          const repos = (state.config?.repos || []).filter((r) => r.id !== targetRepo.id);
+          if (repos.length > 0 && !repos.some((r) => r.isDefault)) {
+            repos[0].isDefault = true;
+          }
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
+          toast('已移除仓库');
+          state.settingsSheet = null;
+          state.settingsDirty = false;
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+      document.getElementById('saveEditRepoBtn').onclick = async () => {
+        const baseBranch = document.getElementById('editRepoBranch').value.trim() || 'main';
+        const testCommand = document.getElementById('editRepoTestCmd').value.trim();
+        try {
+          const repos = (state.config?.repos || []).map((r) =>
+            r.id === targetRepo.id ? { ...r, baseBranch, testCommand } : r
+          );
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
+          toast('仓库设置已更新');
+          state.settingsSheet = null;
+          state.settingsDirty = false;
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
       };
     }
   }
-
-  // 供 macOS 顶部应用菜单与右上角状态栏「检查更新…」直接唤起（自动收起抽屉并保留未保存的设置页草稿）
-  window.__devdeskTriggerUpdateCheck = () => {
-    closeDrawer();
-    if (state.nav !== 'settings' || state.settingsTab !== 'general') {
-      state.nav = 'settings';
-      state.settingsTab = 'general';
-      loadAzureStatus();
-      render();
-    }
-    document.getElementById('aboutSettingsCard')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    checkAppUpdate(true);
-  };
 
   function renderSettingsPage() {
     const cfg = state.config || { repos: [], dingtalk: {}, azure: {}, redlines: [] };
     const archivedTasks = state.tasks.filter((t) => t.status === 'archived');
 
-    const topHeadHtml = `
-      <div class="settings-top-head">
-        <h1 class="page-title">设置</h1>
-        <div class="settings-status-strip" id="settingsStatusStrip">${renderSettingsStatusStripInner()}</div>
-      </div>
-    `;
-
-    const tabsHtml = `
-      <div class="settings-tabs">
-        <button class="tab-btn ${state.settingsTab === 'general' ? 'active' : ''}" data-stab="general" type="button">常规配置</button>
-        <button class="tab-btn ${state.settingsTab === 'archived' ? 'active' : ''}" data-stab="archived" type="button">已归档 ${archivedTasks.length}</button>
-      </div>
-    `;
-
     if (state.settingsTab === 'archived') {
       state.settingsDirty = false;
+      state.settingsSheet = null;
       let filtered = archivedTasks;
       if (state.archiveSource !== 'all') {
         filtered = filtered.filter((t) => t.source === state.archiveSource);
@@ -2680,46 +3181,59 @@
         );
       }
 
-      const rows = filtered
-        .map(
-          (t) => `
-        <div class="archive-row">
-          <div class="archive-row-main">
-            <div class="archive-row-title">${esc(t.title)}</div>
-            <div class="archive-row-meta">
-              ${esc(t.id)} · ${esc(t.sourceLabel || (t.source === 'azure' ? 'Azure' : '钉钉'))} · ${esc(t.assignee || t.submitter || '未知')} · ${esc(t.archiveReason || '已归档')} · ${relTime(t.archivedAt || t.updatedAt)}
+      const rowsHtml = filtered.length > 0
+        ? filtered
+            .map(
+              (t) => `
+            <div class="mac-row is-plain-divider">
+              <div class="mac-left">
+                <div class="mac-pair">
+                  <strong>${esc(t.title)}</strong>
+                  <small>${esc(t.id)} · ${esc(t.sourceLabel || (t.source === 'azure' ? 'Azure' : '钉钉'))} · ${esc(t.assignee || t.submitter || '未知')} · ${esc(t.archiveReason || '已归档')} · ${esc(relTime(t.archivedAt || t.updatedAt))}</small>
+                </div>
+              </div>
+              <div class="mac-right">
+                <button class="mac-btn" data-unarchive-id="${esc(t.id)}" type="button">还原</button>
+              </div>
+            </div>
+          `
+            )
+            .join('')
+        : `
+          <div class="mac-row is-plain-divider">
+            <div class="mac-left">
+              ${macTile('archive', 'gray')}
+              <div class="mac-pair"><strong>暂无已归档记录</strong><small>已完成或手动结束的任务会自动归档到这里</small></div>
             </div>
           </div>
-          <button class="btn btn-secondary btn-sm" data-unarchive-id="${esc(t.id)}" type="button">还原</button>
-        </div>
-      `
-        )
-        .join('');
+        `;
 
       els.detailPane.innerHTML = `
-        <div class="page-scroll">
-          <div class="page-inner settings-page-inner">
-            ${topHeadHtml}
-            ${tabsHtml}
-            <div class="archive-toolbar">
+        <div class="mac-settings-page">
+          <div class="mac-version-bar" id="settingsTopUpdater">${renderTopUpdaterInner()}</div>
+          <div class="mac-settings-content">
+            <div class="mac-back-row">
+              <button class="mac-plain-btn is-action" id="backToGeneralSettingsBtn" type="button">‹ 返回设置</button>
+            </div>
+            <h1 class="mac-settings-title">已归档 <span style="font-size:15px;font-weight:500;color:#737986">${archivedTasks.length}</span></h1>
+            <div class="archive-toolbar" style="margin-bottom:16px">
               <div class="type-seg" id="archSourceSeg">
                 <button type="button" data-src="all" class="${state.archiveSource === 'all' ? 'active' : ''}">全部</button>
                 <button type="button" data-src="dingtalk" class="${state.archiveSource === 'dingtalk' ? 'active' : ''}">钉钉</button>
                 <button type="button" data-src="azure" class="${state.archiveSource === 'azure' ? 'active' : ''}">迭代</button>
               </div>
-              <input class="board-search" id="archSearch" value="${esc(state.archiveSearch)}" placeholder="搜索已归档记录..." style="width:240px" />
+              <input class="board-search" id="archSearch" value="${esc(state.archiveSearch)}" placeholder="搜索已归档记录..." style="width:240px;background:#fff" />
             </div>
-            ${rows || '<div class="panel-card" style="color:var(--text-subtle)">暂无已归档记录。</div>'}
+            <div class="mac-group">${rowsHtml}</div>
           </div>
         </div>
       `;
 
-      els.detailPane.querySelectorAll('[data-stab]').forEach((b) => {
-        b.onclick = () => {
-          state.settingsTab = b.dataset.stab;
-          renderSettingsPage();
-        };
-      });
+      bindAboutSettingsCardActions();
+      document.getElementById('backToGeneralSettingsBtn').onclick = () => {
+        state.settingsTab = 'general';
+        renderSettingsPage();
+      };
       els.detailPane.querySelectorAll('#archSourceSeg button').forEach((b) => {
         b.onclick = () => {
           state.archiveSource = b.dataset.src;
@@ -2746,174 +3260,276 @@
       return;
     }
 
-    const prevScrollEl = els.detailPane.querySelector('.page-scroll');
+    const prevScrollEl = els.detailPane.querySelector('.mac-settings-page');
     const savedScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
 
-    const reposHtml = (cfg.repos || []).length > 0
+    const azSummary = getAzRowSummary();
+    const dtSummary = getDtRowSummary();
+    const curEngine = (cfg.defaultEngine || 'agy') === 'codex' ? 'codex' : 'agy';
+    const curMaxJobs = Math.min(5, Math.max(1, Number(cfg.maxConcurrentRuns) || 2));
+    const curAgyModel = cfg.defaultModels?.agy || '';
+    const curCodexModel = cfg.defaultModels?.codex || '';
+
+    const reposRowsHtml = (cfg.repos || []).length > 0
       ? (cfg.repos || [])
           .map(
             (r) => `
-      <div class="repo-item">
-        <div>
-          <div style="font-weight:600;font-size:13px">${esc(r.name)}${r.isDefault ? ' · 默认' : ''}</div>
-          <div class="repo-meta">${esc(r.path)} · 分支 ${esc(r.baseBranch)} · PR 平台 ${esc(r.prPlatform)}${r.testCommand ? ` · 测试：${esc(r.testCommand)}` : ''}</div>
-        </div>
-        <button class="btn btn-secondary btn-sm" data-del-repo-id="${esc(r.id)}" type="button">移除</button>
-      </div>
-    `
-          )
-          .join('')
-      : `<div style="font-size:13px;color:var(--text-subtle);padding:8px 0 4px">尚未添加本地项目仓库，请填写下方表单添加后即可让 AI 查真代码。</div>`;
-
-    els.detailPane.innerHTML = `
-      <div class="page-scroll">
-        <div class="page-inner settings-page-inner">
-          ${topHeadHtml}
-          ${tabsHtml}
-
-          <div class="settings-workbench-grid">
-            <div class="settings-col-main">
-              <div class="panel-card">
-                <div class="panel-card-head">
-                  <span class="panel-card-title">钉钉 OA 审批接入（只读轮询 / Stream）</span>
-                  <span class="status-pill-plain" id="dtSettingsStatusPill"><span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}</span>
-                </div>
-                <div class="form-grid">
-                  <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(cfg.dingtalk?.clientId || '')}" placeholder="填写企业自建应用 ClientId" /></div>
-                  <div class="field"><label>Client Secret ${cfg.dingtalk?.hasSecret ? `（已保存 ${esc(cfg.dingtalk.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空表示保持原密钥不变" /></div>
-                  <div class="field">
-                    <label>同步方式</label>
-                    <select id="dtSyncMode">
-                      <option value="polling" ${(cfg.dingtalk?.syncMode || 'polling') === 'polling' ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
-                      <option value="stream" ${cfg.dingtalk?.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label>你的钉钉 UserID（用于仅拉流转到你的单）</label>
-                    <div class="field-inline">
-                      <input id="dtApproverUserId" value="${esc(cfg.dingtalk?.approverUserId || '')}" placeholder="例如：员工 UserID" />
-                      <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
-                    </div>
-                  </div>
-                  <div class="field field-span-full" style="grid-column:1 / -1">
-                    <label>OA 审批模板 ProcessCode（多个用逗号分隔）</label>
-                    <div class="field-inline">
-                      <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX" />
-                      <button class="btn btn-secondary btn-sm" id="fetchTplBtn" type="button">拉取模板</button>
-                    </div>
-                  </div>
-                </div>
-                ${state.oaTemplates.length > 0 ? `
-                  <div class="template-picker" id="tplPicker">
-                    ${state.oaTemplates.map((t) => {
-                      const checked = (cfg.dingtalk?.processCodes || []).includes(t.processCode);
-                      return `<div class="template-item">
-                        <label><input type="checkbox" class="tpl-check" value="${esc(t.processCode)}" ${checked ? 'checked' : ''} /> ${esc(t.name)}</label>
-                        <span class="template-code">${esc(t.processCode)}</span>
-                      </div>`;
-                    }).join('')}
-                  </div>
-                ` : ''}
-                <div class="check-row">
-                  <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${cfg.dingtalk?.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单（口径 A）</label>
-                  <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${cfg.dingtalk?.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
-                </div>
-                <div style="margin-top:16px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-                  <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存配置</button>
-                  <button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">${state.dingtalkStatus?.connected ? ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '停止自动轮询' : '断开连接') : ((cfg.dingtalk?.syncMode || 'polling') === 'polling' ? '开启自动轮询' : '连接钉钉')}</button>
-                  <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步 OA</button>
-                  <button class="btn btn-secondary btn-sm" id="exportDtBundleBtn" type="button">导出团队配置</button>
-                  <button class="btn btn-secondary btn-sm" id="importDtBundleBtn" type="button">导入团队配置</button>
-                  ${cfg.dingtalk?.lastSyncAt ? `<span style="font-size:12px;color:var(--text-subtle);margin-left:auto">上次同步：${relTime(cfg.dingtalk.lastSyncAt)}</span>` : ''}
-                </div>
-              </div>
-
-              <div class="panel-card">
-                <div class="panel-card-head"><span class="panel-card-title">本地仓库映射</span></div>
-                ${reposHtml}
-                <div class="form-grid" style="margin-top:12px">
-                  <div class="field"><label>项目显示名</label><input id="newRepoName" placeholder="如：管理后台" /></div>
-                  <div class="field">
-                    <label>本地绝对路径</label>
-                    <div class="field-inline">
-                      <input id="newRepoPath" placeholder="/Users/..." />
-                      <button class="btn btn-secondary btn-sm" id="pickFolderBtn" type="button">选择文件夹</button>
-                    </div>
-                  </div>
-                  <div class="field"><label>目标主干分支</label><input id="newRepoBranch" value="main" /></div>
-                  <div class="field"><label>PR 平台</label><select id="newRepoPlatform"><option value="azure">Azure DevOps (az repos pr create)</option></select></div>
-                  <div class="field field-span-full" style="grid-column:1 / -1"><label>测试命令（可选，开发完成后自动执行；失败或超时将阻断提交与推送）</label><input id="newRepoTestCmd" placeholder="例如：npm test 或 pnpm test（留空则跳过测试并显式标注）" /></div>
-                </div>
-                <div style="margin-top:12px"><button class="btn btn-secondary btn-sm" id="addRepoBtn" type="button">添加仓库</button></div>
+          <div class="mac-row">
+            <div class="mac-left">
+              ${macLogo('folder', 24)}
+              <div class="mac-pair">
+                <strong>${esc(r.name)}${r.isDefault ? '<span class="mac-default-tag">默认</span>' : ''}</strong>
+                <small>${esc(r.path)}${r.baseBranch ? ` · ${esc(r.baseBranch)}` : ''}${r.testCommand ? ` · ${esc(r.testCommand)}` : ''}</small>
               </div>
             </div>
-
-            <div class="settings-col-side">
-              <div class="panel-card" id="azSettingsCard">
-                ${renderAzureSettingsCardInner()}
-              </div>
-
-              <div class="panel-card">
-                <div class="panel-card-head">
-                  <span class="panel-card-title">AI 引擎、模型与并发</span>
-                  <button class="btn btn-secondary btn-sm" id="refreshModelsBtn" type="button">刷新本机模型</button>
-                </div>
-                <div class="form-grid">
-                  <div class="field">
-                    <label>默认执行引擎</label>
-                    <select id="defaultEngineSel">
-                      <option value="agy" ${(cfg.defaultEngine || 'agy') === 'agy' ? 'selected' : ''}>AGY</option>
-                      <option value="codex" ${cfg.defaultEngine === 'codex' ? 'selected' : ''}>Codex</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label>最大并发任务数（1~5，超出自动排队）</label>
-                    <input id="maxConcurrentInput" type="number" min="1" max="5" value="${esc(cfg.maxConcurrentRuns || 2)}" />
-                  </div>
-                  <div class="field field-span-full" style="grid-column:1 / -1">
-                    <label id="defaultAgyModelLabel">AGY 默认模型（${state.engineModels?.agy?.source === 'cli' ? `已探测 ${state.engineModels.agy.models.length} 个` : '兜底列表'}）</label>
-                    <select id="defaultAgyModelSel">${renderModelOptions('agy', cfg.defaultModels?.agy || '', { includeDefaultLabel: false })}</select>
-                  </div>
-                  <div class="field field-span-full" style="grid-column:1 / -1">
-                    <label id="defaultCodexModelLabel">Codex 默认模型（${state.engineModels?.codex?.source === 'cache' ? `已探测 ${state.engineModels.codex.models.length} 个` : '兜底列表'}）</label>
-                    <select id="defaultCodexModelSel">${renderModelOptions('codex', cfg.defaultModels?.codex || '', { includeDefaultLabel: false })}</select>
-                  </div>
-                </div>
-                <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  <button class="btn btn-primary btn-sm" id="saveEngineCfgBtn" type="button">保存引擎配置</button>
-                  <span style="font-size:12px;color:var(--text-subtle)">单个任务可在抽屉底部临时切换模型</span>
-                </div>
-              </div>
-
-              <div class="panel-card" id="aboutSettingsCard">
-                ${renderAboutSettingsCardInner()}
-              </div>
-
-              <div class="panel-card">
-                <div class="panel-card-head"><span class="panel-card-title">系统硬红线（代码层锁死，不可关闭）</span></div>
-                <ul class="redline-list">
-                  ${(cfg.redlines || []).map((r) => `<li>${esc(r)}</li>`).join('')}
-                </ul>
-              </div>
+            <div class="mac-right">
+              <button class="mac-more-btn" data-manage-repo-id="${esc(r.id)}" type="button" aria-label="管理 ${esc(r.name)}">${macIcon('more', 18)}</button>
+            </div>
+          </div>
+        `
+          )
+          .join('')
+      : `
+        <div class="mac-row">
+          <div class="mac-left">
+            ${macLogo('folder', 24)}
+            <div class="mac-pair">
+              <strong>尚未添加本地代码仓库</strong>
+              <small>点击右上角「+ 添加仓库」绑定本地 Git 目录</small>
             </div>
           </div>
         </div>
+      `;
+
+    els.detailPane.innerHTML = `
+      <div class="mac-settings-page">
+        <div class="mac-version-bar" id="settingsTopUpdater">${renderTopUpdaterInner()}</div>
+        <div class="mac-settings-content">
+          <h1 class="mac-settings-title">设置</h1>
+
+          <section class="mac-section">
+            <div class="mac-section-head">
+              <h2>账号与服务</h2>
+            </div>
+            <div class="mac-group">
+              <div class="mac-row">
+                <div class="mac-left">
+                  ${macLogo('azure', 24)}
+                  <div class="mac-pair">
+                    <strong>Azure DevOps</strong>
+                    <small id="macAzRowSub">${azSummary.sub}</small>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <span class="mac-status ${azSummary.statusOff ? 'off' : ''}" id="macAzRowStatus">${azSummary.statusText}</span>
+                  <button class="mac-btn" id="openAzSheetBtn" type="button">配置…</button>
+                </div>
+              </div>
+
+              <div class="mac-row">
+                <div class="mac-left">
+                  ${macLogo('ding', 24)}
+                  <div class="mac-pair">
+                    <strong>钉钉 OA</strong>
+                    <small id="macDtRowSub">${dtSummary.sub}</small>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <span class="mac-status ${dtSummary.statusOff ? 'off' : ''}" id="macDtRowStatus">${dtSummary.statusText}</span>
+                  <button class="mac-btn" id="openDtSheetBtn" type="button">配置…</button>
+                </div>
+              </div>
+
+              <div class="mac-row">
+                <div class="mac-left">
+                  ${macTile('team', 'sky')}
+                  <div class="mac-pair">
+                    <strong>团队配置</strong>
+                    <small>导入或导出审批模板</small>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <button class="mac-btn" id="openTeamSheetBtn" type="button">管理…</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="mac-section">
+            <div class="mac-section-head">
+              <h2>AI 引擎与模型</h2>
+              <button class="mac-plain-btn" id="refreshModelsBtn" type="button" title="重新探测本机 CLI 可用模型">刷新模型</button>
+            </div>
+            <div class="mac-group">
+              <div class="mac-row">
+                <div class="mac-left">
+                  ${macTile('cpu', 'purple')}
+                  <div class="mac-pair">
+                    <strong>默认引擎</strong>
+                    <small>新任务优先使用的引擎</small>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <label class="mac-select">
+                    <span class="mac-select-text" id="defaultEngineText">${curEngine === 'codex' ? 'Codex' : 'AGY'}</span>
+                    <span class="mac-select-chevron">${macIcon('select', 13, 2.4)}</span>
+                    <select id="defaultEngineSel" aria-label="默认引擎">
+                      <option value="agy" ${curEngine === 'agy' ? 'selected' : ''}>AGY</option>
+                      <option value="codex" ${curEngine === 'codex' ? 'selected' : ''}>Codex</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div class="mac-row">
+                <div class="mac-left">
+                  ${macTile('layers', 'orange')}
+                  <div class="mac-pair">
+                    <strong>最大并发</strong>
+                    <small>可同时运行 1–5 个任务</small>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <label class="mac-select">
+                    <span class="mac-select-text" id="maxConcurrentText">${curMaxJobs}</span>
+                    <span class="mac-select-chevron">${macIcon('select', 13, 2.4)}</span>
+                    <select id="maxConcurrentSel" aria-label="最大并发">
+                      ${[1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${n === curMaxJobs ? 'selected' : ''}>${n}</option>`).join('')}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div class="mac-row">
+                <div class="mac-left">
+                  ${macLogo('agy', 24)}
+                  <div class="mac-pair">
+                    <strong>AGY 默认模型</strong>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <label class="mac-select">
+                    <span class="mac-select-text" id="defaultAgyModelText">${esc(getModelDisplayLabel('agy', curAgyModel))}</span>
+                    <span class="mac-select-chevron">${macIcon('select', 13, 2.4)}</span>
+                    <select id="defaultAgyModelSel" aria-label="AGY 默认模型">${renderModelOptions('agy', curAgyModel, { includeDefaultLabel: false })}</select>
+                  </label>
+                </div>
+              </div>
+
+              <div class="mac-row">
+                <div class="mac-left">
+                  ${macLogo('codex', 24)}
+                  <div class="mac-pair">
+                    <strong>Codex 默认模型</strong>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <label class="mac-select">
+                    <span class="mac-select-text" id="defaultCodexModelText">${esc(getModelDisplayLabel('codex', curCodexModel))}</span>
+                    <span class="mac-select-chevron">${macIcon('select', 13, 2.4)}</span>
+                    <select id="defaultCodexModelSel" aria-label="Codex 默认模型">${renderModelOptions('codex', curCodexModel, { includeDefaultLabel: false })}</select>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="mac-section">
+            <div class="mac-section-head">
+              <h2>本地代码仓库</h2>
+              <button class="mac-plain-btn is-action" id="openAddRepoSheetBtn" type="button">${macIcon('plus', 14, 2.2)}添加仓库</button>
+            </div>
+            <div class="mac-group">
+              ${reposRowsHtml}
+            </div>
+          </section>
+
+          <section class="mac-section">
+            <div class="mac-group">
+              <div class="mac-row mac-link-row" id="openArchivedRow" data-stab="archived" role="button" tabindex="0">
+                <div class="mac-left">
+                  ${macTile('archive', 'gray')}
+                  <div class="mac-pair">
+                    <strong>已归档</strong>
+                    <small id="macArchivedSub">${archivedTasks.length > 0 ? `查看已归档的 ${archivedTasks.length} 条任务记录` : '查看已归档的任务记录'}</small>
+                  </div>
+                </div>
+                <div class="mac-right">
+                  <span class="mac-arrow">${macIcon('right', 16, 2.4)}</span>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <div class="mac-sheet-backdrop" id="macSheetBackdrop" hidden>
+        <div class="mac-sheet-card" id="macSheetCard" role="dialog" aria-modal="true"></div>
       </div>
     `;
 
-    els.detailPane.querySelectorAll('[data-stab]').forEach((b) => {
-      b.onclick = () => {
-        state.settingsTab = b.dataset.stab;
-        renderSettingsPage();
-      };
+    bindAboutSettingsCardActions();
+
+    const macSheetBackdrop = document.getElementById('macSheetBackdrop');
+    macSheetBackdrop.addEventListener('click', (e) => {
+      if (e.target === macSheetBackdrop) closeMacSettingsSheet();
     });
 
-    bindAzureSettingsCardActions();
+    document.getElementById('openAzSheetBtn').onclick = () => openMacSettingsSheet('azure');
+    document.getElementById('openDtSheetBtn').onclick = () => openMacSettingsSheet('dingtalk');
+    document.getElementById('openTeamSheetBtn').onclick = () => openMacSettingsSheet('team');
+    document.getElementById('openAddRepoSheetBtn').onclick = () => openMacSettingsSheet('add-repo');
+
+    els.detailPane.querySelectorAll('[data-manage-repo-id]').forEach((btn) => {
+      btn.onclick = () => openMacSettingsSheet(`repo:${btn.dataset.manageRepoId}`);
+    });
+
+    const openArchivedRow = document.getElementById('openArchivedRow');
+    openArchivedRow.onclick = () => {
+      state.settingsTab = 'archived';
+      renderSettingsPage();
+    };
+    openArchivedRow.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        state.settingsTab = 'archived';
+        renderSettingsPage();
+      }
+    };
+
+    const persistEngineSettings = async () => {
+      const defaultEngine = document.getElementById('defaultEngineSel').value;
+      const maxConcurrentRuns = Math.min(5, Math.max(1, Number(document.getElementById('maxConcurrentSel').value) || 2));
+      const defaultModels = {
+        agy: document.getElementById('defaultAgyModelSel').value,
+        codex: document.getElementById('defaultCodexModelSel').value,
+      };
+      document.getElementById('defaultEngineText').textContent = defaultEngine === 'codex' ? 'Codex' : 'AGY';
+      document.getElementById('maxConcurrentText').textContent = String(maxConcurrentRuns);
+      document.getElementById('defaultAgyModelText').textContent = getModelDisplayLabel('agy', defaultModels.agy);
+      document.getElementById('defaultCodexModelText').textContent = getModelDisplayLabel('codex', defaultModels.codex);
+      try {
+        await api('/api/config', {
+          method: 'PUT',
+          body: JSON.stringify({ defaultEngine, maxConcurrentRuns, defaultModels }),
+        });
+        toast('引擎与模型设置已更新');
+        await loadState(true, { forceSettingsRender: true });
+      } catch (err) {
+        toast(err.message, 'error');
+        renderSettingsPage();
+      }
+    };
+
+    ['defaultEngineSel', 'maxConcurrentSel', 'defaultAgyModelSel', 'defaultCodexModelSel'].forEach((id) => {
+      const sel = document.getElementById(id);
+      if (sel) sel.onchange = persistEngineSettings;
+    });
 
     document.getElementById('refreshModelsBtn').onclick = async () => {
       const btn = document.getElementById('refreshModelsBtn');
       btn.disabled = true;
-      btn.textContent = '刷新中';
+      btn.textContent = '刷新中…';
       try {
         const ok = await loadEngineModels(true);
         if (!ok) {
@@ -2921,267 +3537,24 @@
         } else {
           toast(`已刷新模型列表（AGY ${state.engineModels.agy.models.length} / Codex ${state.engineModels.codex.models.length}）`);
         }
-        if (state.settingsDirty) {
-          const agySel = document.getElementById('defaultAgyModelSel');
-          const codexSel = document.getElementById('defaultCodexModelSel');
-          const agyLbl = document.getElementById('defaultAgyModelLabel');
-          const codexLbl = document.getElementById('defaultCodexModelLabel');
-          if (agySel) agySel.innerHTML = renderModelOptions('agy', agySel.value || cfg.defaultModels?.agy || '', { includeDefaultLabel: false });
-          if (codexSel) codexSel.innerHTML = renderModelOptions('codex', codexSel.value || cfg.defaultModels?.codex || '', { includeDefaultLabel: false });
-          if (agyLbl) agyLbl.textContent = `AGY 默认模型（${state.engineModels?.agy?.source === 'cli' ? `已探测 ${state.engineModels.agy.models.length} 个` : '兜底列表'}）`;
-          if (codexLbl) codexLbl.textContent = `Codex 默认模型（${state.engineModels?.codex?.source === 'cache' ? `已探测 ${state.engineModels.codex.models.length} 个` : '兜底列表'}）`;
-        } else {
-          renderDetail();
-        }
+        renderDetail();
       } catch (err) {
         toast(err.message, 'error');
       } finally {
         const latestBtn = document.getElementById('refreshModelsBtn') || btn;
         latestBtn.disabled = false;
-        latestBtn.textContent = '刷新本机模型';
+        latestBtn.textContent = '刷新模型';
       }
     };
 
-    document.getElementById('saveEngineCfgBtn').onclick = async () => {
-      const defaultEngine = document.getElementById('defaultEngineSel').value;
-      const maxConcurrentRuns = Math.min(5, Math.max(1, Number(document.getElementById('maxConcurrentInput').value) || 2));
-      const defaultModels = {
-        agy: document.getElementById('defaultAgyModelSel').value,
-        codex: document.getElementById('defaultCodexModelSel').value,
-      };
-      try {
-        await api('/api/config', {
-          method: 'PUT',
-          body: JSON.stringify({ defaultEngine, maxConcurrentRuns, defaultModels }),
-        });
-        toast('AI 引擎、模型与并发设置已保存');
-        await loadState(true, { forceSettingsRender: true });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    };
-
-    document.getElementById('exportDtBundleBtn').onclick = async () => {
-      try {
-        const r = await api('/api/dingtalk/export-bundle', { method: 'POST' });
-        openModal({
-          title: '导出钉钉团队配置',
-          desc: '警告：该配置串包含企业应用 Secret，仅限团队内部私发，切勿公开发布！已自动剔除你的个人 UserID。点击「复制并关闭」后才会写入剪贴板。',
-          withInput: true,
-          initialValue: r.bundle,
-          readOnly: true,
-          confirmText: '复制并关闭',
-          onConfirm: async (val) => {
-            const copied = await copyText(val);
-            toast(copied ? '已复制团队配置串' : '复制失败，请手动选中后按 ⌘C', copied ? 'info' : 'error');
-          },
-        });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    };
-
-    document.getElementById('importDtBundleBtn').onclick = () => {
-      openModal({
-        title: '导入钉钉团队配置',
-        desc: '粘贴管理员发给你的 DEVDESK-DT1:... 配置串。导入不会覆盖你本机已填的个人 UserID。',
-        withInput: true,
-        placeholder: 'DEVDESK-DT1:...',
-        confirmText: '导入配置',
-        onConfirm: async (bundle) => {
-          try {
-            const r = await api('/api/dingtalk/import-bundle', {
-              method: 'POST',
-              body: JSON.stringify({ bundle }),
-            });
-            toast(
-              r.hasApproverUserId
-                ? '团队配置已导入（保留了你现有的个人 UserID）'
-                : '团队配置已导入，请点击「手机号查 ID」填入你的钉钉 UserID'
-            );
-            await loadState(true, { forceSettingsRender: true });
-          } catch (err) {
-            toast(err.message, 'error');
-          }
-        },
-      });
-    };
-
-    const collectDtPayload = () => {
-      const codesRaw = document.getElementById('dtProcessCodes').value;
-      const processCodes = codesRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-      return {
-        clientId: document.getElementById('dtClientId').value.trim(),
-        clientSecret: document.getElementById('dtClientSecret').value.trim(),
-        syncMode: document.getElementById('dtSyncMode').value,
-        approverUserId: document.getElementById('dtApproverUserId').value.trim(),
-        processCodes,
-        onlyMyPendingTask: document.getElementById('dtOnlyMine').checked,
-        autoConnect: document.getElementById('dtAutoConnect').checked,
-      };
-    };
-
-    els.detailPane.querySelectorAll('.tpl-check').forEach((chk) => {
-      chk.onchange = () => {
-        const input = document.getElementById('dtProcessCodes');
-        const current = new Set(input.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean));
-        if (chk.checked) current.add(chk.value);
-        else current.delete(chk.value);
-        input.value = [...current].join(', ');
-        state.settingsDirty = true;
-      };
-    });
-
-    document.getElementById('saveDtBtn').onclick = async () => {
-      try {
-        await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-        toast('钉钉 OA 配置已保存（本机权限 0600）');
-        await loadState(true, { forceSettingsRender: true });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    };
-
-    document.getElementById('lookupUserBtn').onclick = () => {
-      openModal({
-        title: '用手机号查询钉钉 UserID',
-        desc: '仅调用钉钉只读通讯录接口换取你的 UserID，不会保存手机号到本地。',
-        withInput: true,
-        placeholder: '输入你绑定钉钉的 11 位手机号',
-        confirmText: '查询并回填',
-        onConfirm: async (mobile) => {
-          try {
-            const r = await api('/api/dingtalk/lookup-user', { method: 'POST', body: JSON.stringify({ mobile }) });
-            document.getElementById('dtApproverUserId').value = r.userId;
-            state.settingsDirty = true;
-            toast(`已查到 UserID：${r.userId}`);
-          } catch (err) {
-            toast(err.message, 'error');
-          }
-        },
-      });
-    };
-
-    document.getElementById('fetchTplBtn').onclick = async () => {
-      const btn = document.getElementById('fetchTplBtn');
-      btn.disabled = true;
-      btn.textContent = '拉取中';
-      try {
-        await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-        const r = await api('/api/dingtalk/templates', {
-          method: 'POST',
-          body: JSON.stringify({ userId: document.getElementById('dtApproverUserId').value.trim() }),
-        });
-        state.oaTemplates = r.templates || [];
-        toast(`已拉取 ${state.oaTemplates.length} 个 OA 审批模板`);
-        await loadState(true, { forceSettingsRender: true });
-      } catch (err) {
-        toast(err.message, 'error');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '拉取模板';
-      }
-    };
-
-    document.getElementById('syncOaSettingsBtn').onclick = async () => {
-      try {
-        await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-        const r = await api('/api/dingtalk/sync', { method: 'POST' });
-        toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
-        await loadState(true, { forceSettingsRender: true });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    };
-
-    document.getElementById('connectDtBtn').onclick = async () => {
-      try {
-        const isPolling = (document.getElementById('dtSyncMode')?.value || cfg.dingtalk?.syncMode || 'polling') === 'polling';
-        if (state.dingtalkStatus?.connected) {
-          await api('/api/dingtalk/disconnect', { method: 'POST' });
-          toast(isPolling ? '已停止自动轮询' : '已断开钉钉长连接');
-        } else {
-          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-          await api('/api/dingtalk/connect', { method: 'POST' });
-          toast(isPolling ? '已开启只读定时轮询' : '钉钉 OA Stream 网关已连接');
-        }
-        await loadState(true, { forceSettingsRender: true });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    };
-
-    const nextScrollEl = els.detailPane.querySelector('.page-scroll');
+    const nextScrollEl = els.detailPane.querySelector('.mac-settings-page');
     if (nextScrollEl && savedScrollTop > 0) {
       nextScrollEl.scrollTop = savedScrollTop;
     }
 
-    document.getElementById('pickFolderBtn').onclick = async () => {
-      const btn = document.getElementById('pickFolderBtn');
-      btn.disabled = true;
-      btn.textContent = '打开中';
-      try {
-        const r = await api('/api/system/pick-folder', { method: 'POST' });
-        if (r.ok && r.path) {
-          document.getElementById('newRepoPath').value = r.path;
-          const nameInput = document.getElementById('newRepoName');
-          if (!nameInput.value.trim() && r.suggestedName) {
-            nameInput.value = r.suggestedName;
-          }
-          if (r.baseBranch) {
-            document.getElementById('newRepoBranch').value = r.baseBranch;
-          }
-          state.settingsDirty = true;
-          toast(`已选中目录：${r.suggestedName || r.path}`);
-        }
-      } catch (err) {
-        toast(err.message, 'error');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '选择文件夹';
-      }
-    };
-
-    document.getElementById('addRepoBtn').onclick = async () => {
-      const name = document.getElementById('newRepoName').value.trim();
-      const repoPath = document.getElementById('newRepoPath').value.trim();
-      const baseBranch = document.getElementById('newRepoBranch').value.trim() || 'main';
-      const prPlatform = document.getElementById('newRepoPlatform').value;
-      const testCommand = document.getElementById('newRepoTestCmd')?.value.trim() || '';
-      if (!name || !repoPath) return toast('请填写名称和本地绝对路径', 'error');
-      const curScroll = els.detailPane.querySelector('.page-scroll')?.scrollTop || 0;
-      const latestRepos = state.config?.repos || [];
-      const repos = [...latestRepos, { id: `repo-${Date.now()}`, name, path: repoPath, baseBranch, prPlatform, testCommand, isDefault: latestRepos.length === 0, isSandbox: false }];
-      await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
-      toast('已添加本地仓库');
-      await loadState(true, { forceSettingsRender: true });
-      const scrollAfter = els.detailPane.querySelector('.page-scroll');
-      if (scrollAfter) scrollAfter.scrollTop = curScroll;
-      document.getElementById('newRepoName')?.focus({ preventScroll: true });
-    };
-
-    els.detailPane.querySelectorAll('[data-del-repo-id]').forEach((btn) => {
-      btn.onclick = async () => {
-        const curScroll = els.detailPane.querySelector('.page-scroll')?.scrollTop || 0;
-        const delId = btn.dataset.delRepoId;
-        const repos = (state.config?.repos || []).filter((r) => r.id !== delId);
-        await api('/api/config', { method: 'PUT', body: JSON.stringify({ repos }) });
-        toast('已移除仓库');
-        await loadState(true, { forceSettingsRender: true });
-        const scrollAfter = els.detailPane.querySelector('.page-scroll');
-        if (scrollAfter) scrollAfter.scrollTop = curScroll;
-      };
-    });
-
-    state.settingsDirty = false;
-    bindAboutSettingsCardActions();
-    els.detailPane.querySelectorAll('input, textarea, select').forEach((el) => {
-      const markDirty = () => {
-        state.settingsDirty = true;
-      };
-      el.addEventListener('input', markDirty);
-      el.addEventListener('change', markDirty);
-    });
+    if (state.settingsSheet) {
+      renderMacSettingsSheet();
+    }
   }
 
   function renderDetail() {
@@ -3203,6 +3576,7 @@
       state.tab = 'all';
       if (state.nav !== 'settings') {
         state.settingsDirty = false;
+        state.settingsSheet = null;
       }
       closeDrawer();
       if (state.nav === 'settings') {
@@ -3216,7 +3590,18 @@
     if (e.target === els.drawerBackdrop) closeDrawer();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !els.drawerBackdrop.hidden) closeDrawer();
+    if (e.key !== 'Escape') return;
+    if (!els.modalBackdrop.hidden) {
+      els.modalCancel?.click();
+      return;
+    }
+    if (state.settingsSheet) {
+      closeMacSettingsSheet();
+      return;
+    }
+    if (!els.drawerBackdrop.hidden) {
+      closeDrawer();
+    }
   });
 
   function connectEvents() {
@@ -3262,7 +3647,7 @@
             state.settingsTab === 'general' &&
             els.detailPane.contains(document.activeElement) &&
             ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
-          if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus) {
+          if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus && !state.settingsSheet) {
             renderDetail();
           } else {
             const azCard = document.getElementById('azSettingsCard');
@@ -3270,7 +3655,7 @@
               azCard.innerHTML = renderAzureSettingsCardInner();
               bindAzureSettingsCardActions();
             }
-            updateSettingsStatusStripInPlace();
+            updateMacSettingsRowsInPlace();
           }
         }
       } catch {
@@ -3285,7 +3670,7 @@
             state.settingsTab === 'general' &&
             els.detailPane.contains(document.activeElement) &&
             ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
-          if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus) {
+          if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus && !state.settingsSheet) {
             renderDetail();
           } else {
             const dtPill = document.getElementById('dtSettingsStatusPill');
@@ -3299,7 +3684,7 @@
                 ? (modeVal === 'polling' ? '停止自动轮询' : '断开连接')
                 : (modeVal === 'polling' ? '开启自动轮询' : '连接钉钉');
             }
-            updateSettingsStatusStripInPlace();
+            updateMacSettingsRowsInPlace();
           }
         }
         if (state.nav === 'inbox') {
