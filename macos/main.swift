@@ -17,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private lazy var serverPort: Int = Self.resolveConfiguredPort()
     private var serverURL: URL { URL(string: "http://127.0.0.1:\(serverPort)")! }
     private var healthURL: URL { URL(string: "http://127.0.0.1:\(serverPort)/api/health")! }
-    private let fallbackReleasesURL = URL(string: "https://github.com/zhengyazhao/devdesk-ai/releases")!
+    private var pendingMenuUpdateCheck = false
     private var bundleVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0.0"
@@ -399,7 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         return (host == "127.0.0.1" || host == "localhost") && effectivePort == serverPort
     }
 
-    // 拦截新窗口与非当前工作台实例的外部链接（如打开 PR、Azure 工单、GitHub 仓库），安全交由系统默认浏览器打开
+    // 拦截新窗口与非当前工作台实例的外部链接（如打开 PR、Azure 工单、外部文档），安全交由系统默认浏览器打开
     private func openExternalWebURLIfSafe(_ url: URL?) -> Bool {
         guard let url = url,
               let scheme = url.scheme?.lowercased(),
@@ -446,6 +446,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard pendingMenuUpdateCheck, isInternalServerURL(webView.url) else {
+            return
+        }
+        pendingMenuUpdateCheck = false
+        webView.evaluateJavaScript(
+            "if (typeof window.__devdeskTriggerUpdateCheck === 'function') { window.__devdeskTriggerUpdateCheck(); }",
+            completionHandler: nil
+        )
+    }
+
     @objc private func showMainWindow() {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -453,8 +464,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     @objc private func checkForUpdatesFromMenu() {
         showMainWindow()
-        guard let wv = webView else {
-            NSWorkspace.shared.open(fallbackReleasesURL)
+        guard let wv = webView, isInternalServerURL(wv.url) else {
+            pendingMenuUpdateCheck = true
             return
         }
         wv.evaluateJavaScript(
@@ -463,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             guard let self = self else { return }
             let handled = (result as? Bool) == true && error == nil
             if !handled {
-                NSWorkspace.shared.open(self.fallbackReleasesURL)
+                self.pendingMenuUpdateCheck = true
             }
         }
     }

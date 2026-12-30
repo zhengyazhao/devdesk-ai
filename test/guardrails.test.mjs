@@ -2200,10 +2200,7 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
   assert.equal(updaterMod.compareSemver('0.9.9', '1.0.0'), -1);
   assert.equal(updaterMod.compareSemver('not-a-semver', '1.0.0'), 0);
 
-  // 2. Release 页面与 DMG 下载地址白名单拦截
-  assert.equal(updaterMod.isAllowedReleasePageUrl('https://github.com/zhengyazhao/devdesk-ai/releases/tag/v1.2.0'), true);
-  assert.equal(updaterMod.isAllowedReleasePageUrl('https://evil.example/zhengyazhao/devdesk-ai/releases/tag/v1.2.0'), false);
-  assert.equal(updaterMod.isAllowedReleasePageUrl('http://github.com/zhengyazhao/devdesk-ai/releases/tag/v1.2.0'), false);
+  // 2. DMG 下载地址白名单拦截与 macOS 原生容器零仓库地址泄露校验
   assert.equal(
     updaterMod.isAllowedDmgDownloadUrl('https://github.com/zhengyazhao/devdesk-ai/releases/download/v1.2.0/DevDesk-AI-1.2.0.dmg'),
     true
@@ -2220,6 +2217,8 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
     updaterMod.isAllowedDmgDownloadUrl('https://github.com/zhengyazhao/devdesk-ai/releases/download/v1.2.0/payload.pkg'),
     false
   );
+  const swiftSrc = fs.readFileSync(path.join(REPO_ROOT, 'macos/main.swift'), 'utf8');
+  assert.equal(/github\.com|github|zhengyazhao/i.test(swiftSrc), false, 'macos/main.swift must not contain github or zhengyazhao');
 
   // 3. 启动本机模拟 GitHub Release 服务（支持 404 / 非法标签 / 非白名单资产 / 恶意 302 重定向拦截 / 合法 302 原子下载）
   const root = makeTempDir('dd-updater-');
@@ -2237,6 +2236,11 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
       if (releaseMode === 'not_found') {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ message: 'Not Found' }));
+        return;
+      }
+      if (releaseMode === 'upstream_error') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Service Unavailable' }));
         return;
       }
       if (releaseMode === 'bad_semver') {
@@ -2272,7 +2276,7 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
         JSON.stringify({
           tag_name: 'v9.9.1',
           html_url: 'https://github.com/zhengyazhao/devdesk-ai/releases/tag/v9.9.1',
-          body: '- 支持设置页一键检查更新与下载 DMG',
+          body: '- 支持设置页一键检查更新与下载 DMG\n\n**Full Changelog**: https://github.com/zhengyazhao/devdesk-ai/compare/v1.0.0...v9.9.1',
           published_at: '2026-12-29T08:00:00Z',
           assets: [{ browser_download_url: `${mockOrigin}/redirect/DevDesk-AI-9.9.1.dmg` }],
         })
@@ -2328,32 +2332,70 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
     });
     assert.equal(noCsrfRes.status, 403);
 
-    // 404 尚未发版 -> 静默返回 ok:true, hasUpdate:false, noReleaseYet:true
+    const assertNoRepoUrlLeak = (rawBody) => {
+      assert.equal(/github\.com/i.test(rawBody), false, `response leaked github.com: ${rawBody}`);
+      assert.equal(/zhengyazhao/i.test(rawBody), false, `response leaked zhengyazhao: ${rawBody}`);
+      const obj = JSON.parse(rawBody);
+      assert.equal('releaseUrl' in obj, false, 'response must not expose releaseUrl');
+      assert.equal('dmgUrl' in obj, false, 'response must not expose dmgUrl');
+      assert.equal('dmgSha256' in obj, false, 'response must not expose dmgSha256');
+    };
+
+    // 404 尚未发版 -> 静默返回 ok:true, hasUpdate:false, noReleaseYet:true（不含仓库地址字段）
     const nfRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
     assert.equal(nfRes.status, 200);
+    assertNoRepoUrlLeak(nfRes.body);
     const nfJson = JSON.parse(nfRes.body);
     assert.equal(nfJson.ok, true);
     assert.equal(nfJson.hasUpdate, false);
     assert.equal(nfJson.noReleaseYet, true);
+    assert.equal(nfJson.hasDmg, false);
 
-    // 非 SemVer 标签 -> 返回 ok:false，不误报「已是最新」
+    // 已是最新时调用下载接口 -> 返回 upToDate:true 且不含 releaseUrl
+    const upToDateDlRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/system/update/download',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: '{}',
+    });
+    assert.equal(upToDateDlRes.status, 200);
+    assertNoRepoUrlLeak(upToDateDlRes.body);
+    const upToDateDlJson = JSON.parse(upToDateDlRes.body);
+    assert.equal(upToDateDlJson.downloaded, false);
+    assert.equal(upToDateDlJson.upToDate, true);
+
+    // 上游非 2xx/404 错误 -> 返回去品牌化错误文案「版本更新服务返回 HTTP ...」
+    releaseMode = 'upstream_error';
+    const upstreamErrRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(upstreamErrRes.status, 200);
+    assertNoRepoUrlLeak(upstreamErrRes.body);
+    const upstreamErrJson = JSON.parse(upstreamErrRes.body);
+    assert.equal(upstreamErrJson.ok, false);
+    assert.match(upstreamErrJson.error, /版本更新服务返回 HTTP 503/);
+    assert.equal(/GitHub/i.test(upstreamErrJson.error), false);
+
+    // 非 SemVer 标签 -> 返回 ok:false 与去品牌化错误文案，不误报「已是最新」
     releaseMode = 'bad_semver';
     const badTagRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
     assert.equal(badTagRes.status, 200);
+    assertNoRepoUrlLeak(badTagRes.body);
     const badTagJson = JSON.parse(badTagRes.body);
     assert.equal(badTagJson.ok, false);
     assert.equal(badTagJson.hasUpdate, false);
+    assert.match(badTagJson.error, /远端版本号格式无效/);
 
-    // 非白名单 html_url 与 dmgUrl 被自动剥离；调用下载接口返回安全回退 releaseUrl
+    // 非白名单资产被剥离 -> hasDmg:false；调用下载接口不跳浏览器，直接返回 HTTP 404（不含 releaseUrl）
     releaseMode = 'evil_asset';
     const evilRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
     assert.equal(evilRes.status, 200);
+    assertNoRepoUrlLeak(evilRes.body);
     const evilJson = JSON.parse(evilRes.body);
     assert.equal(evilJson.ok, true);
     assert.equal(evilJson.hasUpdate, true);
     assert.equal(evilJson.latestVersion, '9.9.0');
-    assert.equal(evilJson.dmgUrl, '');
-    assert.equal(evilJson.releaseUrl, 'https://github.com/zhengyazhao/devdesk-ai/releases');
+    assert.equal(evilJson.hasDmg, false);
+    assert.equal(evilJson.dmgName, '');
 
     const fallbackOpenRes = await httpRequest({
       port,
@@ -2362,10 +2404,11 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
       headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
       body: '{}',
     });
-    assert.equal(fallbackOpenRes.status, 200);
+    assert.equal(fallbackOpenRes.status, 404);
+    assertNoRepoUrlLeak(fallbackOpenRes.body);
     const fallbackOpenJson = JSON.parse(fallbackOpenRes.body);
-    assert.equal(fallbackOpenJson.downloaded, false);
-    assert.equal(fallbackOpenJson.releaseUrl, 'https://github.com/zhengyazhao/devdesk-ai/releases');
+    assert.equal(fallbackOpenJson.ok, false);
+    assert.match(fallbackOpenJson.error, /新版本安装包正在准备中/);
 
     // 恶意 302 重定向到非白名单域名 -> 502 拦截且不回退 curl、不落盘任何文件
     releaseMode = 'evil_redirect';
@@ -2377,15 +2420,18 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
       body: '{}',
     });
     assert.equal(evilRedirDl.status, 502);
+    assertNoRepoUrlLeak(evilRedirDl.body);
     assert.match(JSON.parse(evilRedirDl.body).error, /白名单/);
     assert.deepEqual(fs.readdirSync(downloadsDir), []);
 
-    // 合法新版本 + 302 重定向 -> 原子写入目标下载目录且无残留 .part 文件
+    // 合法新版本 + 302 重定向 -> hasDmg:true，原子写入目标下载目录且响应不含 releaseUrl
     releaseMode = 'valid_release';
     const okRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
     assert.equal(okRes.status, 200);
+    assertNoRepoUrlLeak(okRes.body);
     const okJson = JSON.parse(okRes.body);
     assert.equal(okJson.hasUpdate, true);
+    assert.equal(okJson.hasDmg, true);
     assert.equal(okJson.latestVersion, '9.9.1');
     assert.equal(okJson.dmgName, 'DevDesk-AI-9.9.1.dmg');
 
@@ -2397,6 +2443,7 @@ test('应用版本检查与安全 DMG 下载：semver 比较、URL 白名单、C
       body: '{}',
     });
     assert.equal(dlRes.status, 200);
+    assertNoRepoUrlLeak(dlRes.body);
     const dlJson = JSON.parse(dlRes.body);
     assert.equal(dlJson.ok, true);
     assert.equal(dlJson.downloaded, true);

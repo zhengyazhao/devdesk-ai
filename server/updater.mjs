@@ -12,9 +12,8 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_PATH = path.resolve(__dirname, '../package.json');
 
-export const GITHUB_REPO = 'zhengyazhao/devdesk-ai';
-export const DEFAULT_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
-export const FALLBACK_RELEASES_PAGE = `https://github.com/${GITHUB_REPO}/releases`;
+const GITHUB_REPO = 'zhengyazhao/devdesk-ai';
+const DEFAULT_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_DMG_BYTES = 200 * 1024 * 1024;
@@ -88,17 +87,6 @@ export function compareSemver(a, b) {
   return comparePrerelease(pa.prerelease, pb.prerelease);
 }
 
-export function isAllowedReleasePageUrl(rawUrl) {
-  try {
-    const u = new URL(String(rawUrl || '').trim());
-    if (u.protocol !== 'https:' || u.username || u.password) return false;
-    if (u.hostname.toLowerCase() !== 'github.com') return false;
-    return u.pathname === `/${GITHUB_REPO}/releases` || u.pathname.startsWith(`/${GITHUB_REPO}/releases/`);
-  } catch {
-    return false;
-  }
-}
-
 export function isAllowedDmgDownloadUrl(rawUrl, { testLoopbackOrigin = '', expectedTag = '' } = {}) {
   try {
     const u = new URL(String(rawUrl || '').trim());
@@ -166,11 +154,11 @@ async function fetchReleaseJson(apiUrl) {
       return { notFound: true, data: null };
     }
     if (!res.ok) {
-      throw new Error(`GitHub Release 接口返回 HTTP ${res.status}`);
+      throw new Error(`版本更新服务返回 HTTP ${res.status}`);
     }
     return { notFound: false, data: await res.json() };
   } catch (err) {
-    // macOS 本机配置了终端/系统代理而 Node fetch 直连超时时，仅对官方 HTTPS GitHub API 回退系统 curl（读取精确 HTTP 状态码）
+    // macOS 本机配置了终端/系统代理而 Node fetch 直连超时时，仅对默认 HTTPS 更新接口回退系统 curl（读取精确 HTTP 状态码）
     if (process.platform === 'darwin' && apiUrl === DEFAULT_RELEASE_API && fs.existsSync('/usr/bin/curl')) {
       const { stdout } = await execFileAsync(
         '/usr/bin/curl',
@@ -196,7 +184,7 @@ async function fetchReleaseJson(apiUrl) {
         return { notFound: false, data: JSON.parse(body) };
       }
       if (code > 0) {
-        throw new Error(`GitHub Release 接口返回 HTTP ${code}`);
+        throw new Error(`版本更新服务返回 HTTP ${code}`);
       }
     }
     throw err;
@@ -205,13 +193,56 @@ async function fetchReleaseJson(apiUrl) {
   }
 }
 
-export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
+// 脱敏对外展示的更新说明与错误文案，确保不泄露仓库标识或远端地址
+function sanitizePublicNotes(rawBody) {
+  return String(rawBody || '')
+    .replace(/^.*Full Changelog.*https?:\/\/github\.com\/.*$/gim, '')
+    .replace(/https?:\/\/(?:[a-z0-9-]+\.)?github(?:usercontent)?\.com[^\s)>\]"']*/gi, '')
+    .replace(/github\.com/gi, '')
+    .replace(/@?zhengyazhao(?:\/devdesk-ai)?/gi, '')
+    .trim()
+    .slice(0, 2000);
+}
+
+function sanitizePublicError(rawMessage) {
+  const cleaned = String(rawMessage || '网络不可达')
+    .replace(/https?:\/\/(?:[a-z0-9-]+\.)?github(?:usercontent)?\.com[^\s)>\]"']*/gi, '更新服务')
+    .replace(/github\.com/gi, '更新服务')
+    .replace(/GitHub\s*Release\s*接口/gi, '版本更新服务')
+    .replace(/@?zhengyazhao(?:\/devdesk-ai)?/gi, '')
+    .trim();
+  return (cleaned || '网络不可达').slice(0, 140);
+}
+
+function toPublicUpdateInfo(internal) {
+  const out = {
+    ok: Boolean(internal.ok),
+    currentVersion: internal.currentVersion,
+    latestVersion: internal.latestVersion,
+    hasUpdate: Boolean(internal.hasUpdate),
+    noReleaseYet: Boolean(internal.noReleaseYet),
+    hasDmg: Boolean(internal.dmgUrl),
+    dmgName: internal.dmgName || '',
+    dmgSize: Number(internal.dmgSize) > 0 ? Number(internal.dmgSize) : 0,
+    notes: internal.notes || '',
+    publishedAt: internal.publishedAt ?? null,
+    checkedAt: internal.checkedAt,
+    downloading: Boolean(internal.downloading),
+  };
+  if (internal.error) {
+    out.error = internal.error;
+  }
+  return out;
+}
+
+async function inspectLatestReleaseInternal({ force = false, apiUrl = '' } = {}) {
   const currentVersion = getCurrentAppVersion();
   const targetApiUrl = getEffectiveApiUrl(apiUrl);
   const now = Date.now();
 
   if (!force && cachedResult && cachedApiKey === targetApiUrl && now - cachedAt < CACHE_TTL_MS) {
-    return { ...cachedResult, currentVersion, downloading: downloadInFlight };
+    const hasUpdate = cachedResult.noReleaseYet ? false : compareSemver(cachedResult.latestVersion, currentVersion) > 0;
+    return { ...cachedResult, currentVersion, hasUpdate, downloading: downloadInFlight };
   }
 
   const checkedAt = new Date().toISOString();
@@ -226,9 +257,10 @@ export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
         latestVersion: currentVersion,
         hasUpdate: false,
         noReleaseYet: true,
-        releaseUrl: FALLBACK_RELEASES_PAGE,
         dmgUrl: '',
         dmgName: '',
+        dmgSize: 0,
+        dmgSha256: '',
         notes: '',
         publishedAt: null,
         checkedAt,
@@ -246,20 +278,20 @@ export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
         currentVersion,
         latestVersion: currentVersion,
         hasUpdate: false,
-        releaseUrl: FALLBACK_RELEASES_PAGE,
+        noReleaseYet: false,
         dmgUrl: '',
         dmgName: '',
+        dmgSize: 0,
+        dmgSha256: '',
         notes: '',
         publishedAt: null,
         checkedAt,
         downloading: downloadInFlight,
-        error: '检查更新失败：远端 Release 版本号格式无效',
+        error: '检查更新失败：远端版本号格式无效',
       };
     }
     const latestVersion = parsedLatest.normalized;
     const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-    const rawReleaseUrl = String(data.html_url || '').trim();
-    const releaseUrl = isAllowedReleasePageUrl(rawReleaseUrl) ? rawReleaseUrl : FALLBACK_RELEASES_PAGE;
 
     const rawTagName = String(data.tag_name || '').trim();
     const assets = Array.isArray(data.assets) ? data.assets : [];
@@ -291,12 +323,11 @@ export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
       latestVersion,
       hasUpdate,
       noReleaseYet: false,
-      releaseUrl,
       dmgUrl,
       dmgName,
       dmgSize,
       dmgSha256,
-      notes: String(data.body || '').trim().slice(0, 2000),
+      notes: sanitizePublicNotes(data.body),
       publishedAt: data.published_at ? String(data.published_at) : null,
       checkedAt,
     };
@@ -310,16 +341,23 @@ export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
       currentVersion,
       latestVersion: currentVersion,
       hasUpdate: false,
-      releaseUrl: FALLBACK_RELEASES_PAGE,
+      noReleaseYet: false,
       dmgUrl: '',
       dmgName: '',
+      dmgSize: 0,
+      dmgSha256: '',
       notes: '',
       publishedAt: null,
       checkedAt,
       downloading: downloadInFlight,
-      error: `检查更新失败：${String(err?.message || '网络不可达').slice(0, 140)}`,
+      error: `检查更新失败：${sanitizePublicError(err?.message)}`,
     };
   }
+}
+
+export async function checkForAppUpdate({ force = false, apiUrl = '' } = {}) {
+  const internal = await inspectLatestReleaseInternal({ force, apiUrl });
+  return toPublicUpdateInfo(internal);
 }
 
 function policyError(message, statusCode = 502) {
@@ -341,8 +379,10 @@ function validateDownloadHopUrl(rawUrl, { testLoopbackOrigin = '' } = {}) {
   }
   const isTestLoopback = Boolean(testLoopbackOrigin && parsed.origin === testLoopbackOrigin);
   if (!isTestLoopback) {
-    if (parsed.protocol !== 'https:' || !ALLOWED_REDIRECT_HOSTS.has(parsed.hostname.toLowerCase())) {
-      throw policyError(`下载重定向域名不在安全白名单内：${parsed.hostname}`);
+    const hostLower = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || !ALLOWED_REDIRECT_HOSTS.has(hostLower)) {
+      const safeHostLabel = /github|zhengyazhao/i.test(hostLower) ? '非安全协议地址' : parsed.hostname;
+      throw policyError(`下载重定向域名不在安全白名单内：${safeHostLabel}`);
     }
   }
   return parsed;
@@ -518,47 +558,36 @@ export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', 
   try {
     const targetApiUrl = getEffectiveApiUrl(apiUrl);
     const testLoopbackOrigin = resolveLoopbackTestOrigin(targetApiUrl);
-    const info = await checkForAppUpdate({ force: true, apiUrl: targetApiUrl });
-    if (!info.ok) {
-      const err = new Error(info.error || '检查更新失败，无法获取下载地址');
+    const internal = await inspectLatestReleaseInternal({ force: true, apiUrl: targetApiUrl });
+    if (!internal.ok) {
+      const err = new Error(internal.error || '检查更新失败，无法获取安装包');
       err.statusCode = 502;
       throw err;
     }
-    if (!info.hasUpdate) {
+    if (!internal.hasUpdate) {
       return {
         ok: true,
         downloaded: false,
         upToDate: true,
-        currentVersion: info.currentVersion,
-        releaseUrl: info.releaseUrl,
+        currentVersion: internal.currentVersion,
       };
     }
     const cleanExpectedVer = String(expectedVersion || '').trim();
-    if (cleanExpectedVer && compareSemver(info.latestVersion, cleanExpectedVer) !== 0) {
+    if (cleanExpectedVer && compareSemver(internal.latestVersion, cleanExpectedVer) !== 0) {
       const err = new Error(
-        `远端最新版本已变更为 v${info.latestVersion}（你确认的是 v${cleanExpectedVer.replace(/^[vV]/, '')}），请核对更新说明后重新下载`
+        `远端最新版本已变更为 v${internal.latestVersion}（你确认的是 v${cleanExpectedVer.replace(/^[vV]/, '')}），请核对更新说明后重新下载`
       );
       err.statusCode = 409;
       throw err;
     }
     const isRealMacEnv = revealInFinder && process.platform === 'darwin' && !process.env.DEVDESK_TEST_DOWNLOADS_DIR && !downloadsDir;
-    if (!info.dmgUrl || !isAllowedDmgDownloadUrl(info.dmgUrl, { testLoopbackOrigin })) {
-      const safeReleaseUrl = isAllowedReleasePageUrl(info.releaseUrl) ? info.releaseUrl : FALLBACK_RELEASES_PAGE;
-      let openedInBrowser = false;
-      if (isRealMacEnv) {
-        execFile('open', [safeReleaseUrl], () => {});
-        openedInBrowser = true;
-      }
-      return {
-        ok: true,
-        downloaded: false,
-        openedInBrowser,
-        releaseUrl: safeReleaseUrl,
-        latestVersion: info.latestVersion,
-      };
+    if (!internal.dmgUrl || !isAllowedDmgDownloadUrl(internal.dmgUrl, { testLoopbackOrigin })) {
+      const err = new Error('新版本安装包正在准备中，请稍后再试');
+      err.statusCode = 404;
+      throw err;
     }
 
-    const safeFileName = path.posix.basename(new URL(info.dmgUrl).pathname);
+    const safeFileName = path.posix.basename(new URL(internal.dmgUrl).pathname);
     if (!SAFE_DMG_NAME_RE.test(safeFileName) || safeFileName.startsWith('.')) {
       throw policyError('安装包文件名校验未通过');
     }
@@ -568,7 +597,7 @@ export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', 
     partPath = path.join(destDir, `.${safeFileName}.${process.pid}.${Date.now()}.part`);
 
     try {
-      await streamDownloadWithValidatedRedirects(info.dmgUrl, partPath, { testLoopbackOrigin });
+      await streamDownloadWithValidatedRedirects(internal.dmgUrl, partPath, { testLoopbackOrigin });
     } catch (fetchErr) {
       // 仅在底层网络连接失败且非策略拦截时，才回退逐跳白名单校验的 curl
       if (
@@ -577,7 +606,7 @@ export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', 
         !testLoopbackOrigin &&
         fs.existsSync('/usr/bin/curl')
       ) {
-        await curlDownloadWithValidatedRedirects(info.dmgUrl, partPath);
+        await curlDownloadWithValidatedRedirects(internal.dmgUrl, partPath);
       } else {
         throw fetchErr;
       }
@@ -587,12 +616,12 @@ export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', 
     if (!stat.size || stat.size > MAX_DMG_BYTES) {
       throw policyError('下载文件大小校验异常');
     }
-    if (info.dmgSize > 0 && stat.size !== info.dmgSize) {
-      throw policyError(`安装包字节大小与官方清单不一致（预期 ${info.dmgSize}，实际 ${stat.size}），已中止落盘`);
+    if (internal.dmgSize > 0 && stat.size !== internal.dmgSize) {
+      throw policyError(`安装包字节大小与官方清单不一致（预期 ${internal.dmgSize}，实际 ${stat.size}），已中止落盘`);
     }
-    if (info.dmgSha256) {
+    if (internal.dmgSha256) {
       const actualSha256 = await computeFileSha256(partPath);
-      if (actualSha256 !== info.dmgSha256) {
+      if (actualSha256 !== internal.dmgSha256) {
         throw policyError('安装包 SHA-256 完整性摘要校验未通过，已中止落盘');
       }
     }
@@ -606,11 +635,10 @@ export async function downloadLatestUpdateDmg({ apiUrl = '', downloadsDir = '', 
     return {
       ok: true,
       downloaded: true,
-      latestVersion: info.latestVersion,
+      latestVersion: internal.latestVersion,
       fileName: finalName,
       savedPath: finalPath,
       bytes: stat.size,
-      releaseUrl: info.releaseUrl,
     };
   } finally {
     downloadInFlight = false;
