@@ -63,6 +63,16 @@ function defaultColumnByState(azureState) {
 }
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SAFE_ITERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export function validateAzureIterationId(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  if (!SAFE_ITERATION_ID_RE.test(clean) || CONTROL_CHAR_RE.test(clean)) {
+    throw createHttpError('迭代 ID 格式非法', 400);
+  }
+  return clean;
+}
 const AZURE_DEVOPS_RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798';
 const TOKEN_EXPIRED_RE = /AADSTS|Interactive authentication|refresh token has expired/i;
 const TOKEN_EXPIRED_MESSAGE = 'Azure 登录凭证已过期，请点击「浏览器登录 Azure」重新登录';
@@ -684,8 +694,9 @@ export async function triggerAzureLogout() {
   };
 }
 
-// 只读同步 Azure DevOps 当前迭代完整看板（PBI + Task + 父子关系 + 真实自定义列）
-export async function fetchAzureSprintBoard({ team = '', organization = '', project = '' } = {}) {
+// 只读同步 Azure DevOps 指定或当前迭代完整看板（全量时间线 + PBI + Task + 父子关系 + 真实自定义列）
+export async function fetchAzureSprintBoard({ team = '', organization = '', project = '', iterationId = '' } = {}) {
+  const cleanIterationId = validateAzureIterationId(iterationId);
   const cleanExplicitOrg = validateAzureOrganization(String(organization || '').trim());
   const cleanExplicitProj = validateAzureProject(String(project || '').trim());
   const status = await getAzureStatus({ fallbackOrg: cleanExplicitOrg, fallbackProject: cleanExplicitProj });
@@ -725,38 +736,76 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
   }
 
   try {
-    // 1) 获取当前迭代信息（显式传 --organization 与 --project，不依赖本机全局 az devops configure）
+    // 1) 一次性拉取团队全部迭代时间线（含 past / current / future），支持前后迭代切换
     const { stdout: iterOut } = await runAz(
       [
         'boards', 'iteration', 'team', 'list',
         '--organization', effectiveOrg,
         '--project', effectiveProject,
         '--team', effectiveTeam,
-        '--timeframe', 'current',
         '-o', 'json',
       ],
       { timeout: 25_000 }
     );
-    const iters = JSON.parse(iterOut || '[]');
-    const currentIter = Array.isArray(iters) ? iters[0] : null;
-    if (!currentIter?.id) {
+    const parsedIters = JSON.parse(iterOut || '[]');
+    const validIters = (Array.isArray(parsedIters) ? parsedIters : []).filter((it) => it && it.id && it.name);
+    if (validIters.length === 0) {
       return {
         ok: false,
-        error: `项目「${effectiveProject}」团队「${effectiveTeam}」未配置当前迭代`,
+        error: `项目「${effectiveProject}」团队「${effectiveTeam}」未配置迭代`,
         sprint: null,
         items: [],
       };
     }
 
+    const iterations = validIters.map((it) => ({
+      id: String(it.id),
+      name: String(it.name),
+      path: String(it.path || ''),
+      timeFrame: String(it.attributes?.timeFrame || '').toLowerCase(),
+      startDate: it.attributes?.startDate || null,
+      finishDate: it.attributes?.finishDate || null,
+    }));
+
+    let targetIter = null;
+    if (cleanIterationId) {
+      targetIter = validIters.find((it) => String(it.id) === cleanIterationId) || null;
+      if (!targetIter) {
+        return {
+          ok: false,
+          statusCode: 404,
+          error: '未找到所选迭代，请点击「同步」刷新迭代列表后重试',
+          sprint: null,
+          items: [],
+        };
+      }
+    } else {
+      targetIter =
+        validIters.find((it) => String(it.attributes?.timeFrame || '').toLowerCase() === 'current') ||
+        validIters[validIters.length - 1] ||
+        validIters[0];
+    }
+
+    const targetId = String(targetIter.id);
+    const targetIdx = iterations.findIndex((it) => it.id === targetId);
+    const rawTf = String(targetIter.attributes?.timeFrame || '').toLowerCase();
+    const timeFrame = ['past', 'current', 'future'].includes(rawTf) ? rawTf : 'current';
+    const currentIterEntry = iterations.find((it) => it.timeFrame === 'current');
+
     const sprint = {
-      id: currentIter.id,
-      name: currentIter.name,
-      path: currentIter.path,
+      id: targetId,
+      name: targetIter.name,
+      path: targetIter.path,
+      timeFrame,
+      prevIterationId: targetIdx > 0 ? iterations[targetIdx - 1].id : null,
+      nextIterationId: targetIdx >= 0 && targetIdx < iterations.length - 1 ? iterations[targetIdx + 1].id : null,
+      currentIterationId: currentIterEntry ? currentIterEntry.id : targetId,
+      iterations,
       team: effectiveTeam,
       organization: effectiveOrg,
       project: effectiveProject,
-      startDate: currentIter.attributes?.startDate || null,
-      finishDate: currentIter.attributes?.finishDate || null,
+      startDate: targetIter.attributes?.startDate || null,
+      finishDate: targetIter.attributes?.finishDate || null,
       columns: DEFAULT_TASKBOARD_COLUMNS,
       syncedAt: new Date().toISOString(),
     };
@@ -782,7 +831,7 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
           '--organization', effectiveOrg,
           '--area', 'work',
           '--resource', 'taskboardworkitems',
-          '--route-parameters', `project=${effectiveProject}`, `team=${effectiveTeam}`, `iterationId=${currentIter.id}`,
+          '--route-parameters', `project=${effectiveProject}`, `team=${effectiveTeam}`, `iterationId=${targetId}`,
           '--api-version', '6.0-preview',
           '-o', 'json',
         ],
@@ -820,14 +869,14 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
       }
     }
 
-    // 2) 拉取当前迭代工作项 ID 及父子关系
+    // 2) 拉取目标迭代工作项 ID 及父子关系
     const { stdout: relOut } = await runAz(
       [
         'boards', 'iteration', 'team', 'list-work-items',
         '--organization', effectiveOrg,
         '--project', effectiveProject,
         '--team', effectiveTeam,
-        '--id', currentIter.id,
+        '--id', targetId,
         '-o', 'json',
       ],
       { timeout: 25_000, maxBuffer: 5 * 1024 * 1024 }

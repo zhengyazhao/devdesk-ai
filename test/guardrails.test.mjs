@@ -2916,3 +2916,217 @@ exit 0
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Azure 迭代前后切换：时间线默认当前、历史迭代已完成不污染归档、待办隔离与非法 iterationId 拦截', async () => {
+  const root = makeTempDir('dd-sprint-switch-');
+  const homeDir = path.join(root, 'home');
+  const fakeBin = path.join(root, 'bin');
+  const repoDir = path.join(root, 'repo');
+  const azLogFile = path.join(root, 'az-calls.log');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/bin/sh
+echo "$*" >> "${azLogFile}"
+if [ "$1" = "account" ] && [ "$2" = "show" ]; then
+  echo '{"user":{"name":"dev@example.com"}}'
+  exit 0
+fi
+if [ "$1" = "account" ] && [ "$2" = "get-access-token" ]; then
+  exit 1
+fi
+if [ "$1" = "devops" ] && [ "$2" = "configure" ] && [ "$3" = "-l" ]; then
+  echo "organization = https://dev.azure.com/org-sw"
+  echo "project = SwProj"
+  exit 0
+fi
+if [ "$1" = "devops" ] && [ "$2" = "team" ] && [ "$3" = "list" ]; then
+  echo '[{"name":"SwProj Team"}]'
+  exit 0
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list" ]; then
+  cat <<'JSON'
+[
+  {"id":"sp-past-1","name":"Sprint 23","path":"SwProj\\\\Sprint 23","attributes":{"timeFrame":"past","startDate":"2026-12-01T00:00:00Z","finishDate":"2026-12-14T00:00:00Z"}},
+  {"id":"sp-cur-2","name":"Sprint 24","path":"SwProj\\\\Sprint 24","attributes":{"timeFrame":"current","startDate":"2026-12-15T00:00:00Z","finishDate":"2026-12-28T00:00:00Z"}},
+  {"id":"sp-next-3","name":"Sprint 25","path":"SwProj\\\\Sprint 25","attributes":{"timeFrame":"future","startDate":"2026-12-29T00:00:00Z","finishDate":"2027-01-11T00:00:00Z"}}
+]
+JSON
+  exit 0
+fi
+if [ "$1" = "devops" ] && [ "$2" = "invoke" ]; then
+  case "$*" in
+    *"taskboardcolumns"*)
+      echo '{"columns":[{"name":"计划","order":0,"mappings":[{"workItemType":"Task","state":"To Do"}]},{"name":"进行中","order":1,"mappings":[{"workItemType":"Task","state":"In Progress"}]},{"name":"完成","order":2,"mappings":[{"workItemType":"Task","state":"Done"}]}]}'
+      exit 0
+      ;;
+    *"iterationId=sp-past-1"*)
+      echo '{"value":[{"workItemId":101,"column":"完成"},{"workItemId":102,"column":"进行中"}]}'
+      exit 0
+      ;;
+    *"iterationId=sp-cur-2"*)
+      echo '{"value":[{"workItemId":201,"column":"进行中"},{"workItemId":202,"column":"完成"}]}'
+      exit 0
+      ;;
+    *"iterationId=sp-next-3"*)
+      echo '{"value":[{"workItemId":301,"column":"计划"}]}'
+      exit 0
+      ;;
+  esac
+  echo '{"ok":true}'
+  exit 0
+fi
+if [ "$1" = "boards" ] && [ "$2" = "iteration" ] && [ "$3" = "team" ] && [ "$4" = "list-work-items" ]; then
+  case "$*" in
+    *"--id sp-past-1"*)
+      echo '{"workItemRelations":[{"target":{"id":100}},{"source":{"id":100},"target":{"id":101}},{"source":{"id":100},"target":{"id":102}}]}'
+      exit 0
+      ;;
+    *"--id sp-cur-2"*)
+      echo '{"workItemRelations":[{"target":{"id":201}},{"target":{"id":202}}]}'
+      exit 0
+      ;;
+    *"--id sp-next-3"*)
+      echo '{"workItemRelations":[{"target":{"id":301}}]}'
+      exit 0
+      ;;
+  esac
+fi
+if [ "$1" = "boards" ] && [ "$2" = "query" ]; then
+  case "$*" in
+    *"100"*)
+      echo '[{"id":100,"fields":{"System.Title":"上期需求 PBI","System.WorkItemType":"Product Backlog Item","System.State":"Done"}},{"id":101,"fields":{"System.Title":"上期已完成任务","System.WorkItemType":"Task","System.State":"Done"}},{"id":102,"fields":{"System.Title":"上期遗留任务","System.WorkItemType":"Task","System.State":"In Progress"}}]'
+      exit 0
+      ;;
+    *"201"*)
+      echo '[{"id":201,"fields":{"System.Title":"当期活跃任务","System.WorkItemType":"Task","System.State":"In Progress"}},{"id":202,"fields":{"System.Title":"当期完成归档任务","System.WorkItemType":"Task","System.State":"Done"}}]'
+      exit 0
+      ;;
+    *"301"*)
+      echo '[{"id":301,"fields":{"System.Title":"下期规划任务","System.WorkItemType":"Task","System.State":"To Do"}}]'
+      exit 0
+      ;;
+  esac
+fi
+if [ "$1" = "boards" ] && [ "$2" = "work-item" ] && [ "$3" = "update" ]; then
+  echo '{"id":201,"fields":{"System.State":"In Progress"}}'
+  exit 0
+fi
+exit 0
+`
+  );
+
+  const seedState = { tasks: [], logs: [], sprint: null };
+  const seedConfig = {
+    port: 3932,
+    defaultEngine: 'agy',
+    repos: [{ id: 'r-sw', name: 'SwRepo', path: repoDir, baseBranch: 'main', prPlatform: 'azure', isDefault: true }],
+    dingtalk: { clientId: '', clientSecret: '', processCodes: [], approverUserId: '', onlyMyPendingTask: true },
+    azure: { organization: 'https://dev.azure.com/org-sw', project: 'SwProj', team: 'SwProj Team', prMode: 'sandbox' },
+  };
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  const port = 3932;
+  let srv = null;
+  try {
+    srv = await startTempServer({ port, homeDir, seedState, seedConfig });
+    const hdrs = { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token };
+
+    // 1. 非法 iterationId 防参数注入（400）与不存在的 iterationId（404）
+    const badIterRes = await httpRequest({ port, reqPath: '/api/azure/sprint?iterationId=--malicious-flag' });
+    assert.equal(badIterRes.status, 400);
+    const missingIterRes = await httpRequest({ port, reqPath: '/api/azure/sprint?iterationId=sp-not-exist' });
+    assert.equal(missingIterRes.status, 404);
+
+    // 2. 默认同步自动命中 current（Sprint 24），返回完整时间线与前后指针，且当期 Done 任务自动归档
+    const curRes = await httpRequest({ port, reqPath: '/api/azure/sprint' });
+    assert.equal(curRes.status, 200);
+    const curBody = JSON.parse(curRes.body);
+    assert.equal(curBody.ok, true);
+    assert.equal(curBody.sprint.id, 'sp-cur-2');
+    assert.equal(curBody.sprint.timeFrame, 'current');
+    assert.equal(curBody.sprint.prevIterationId, 'sp-past-1');
+    assert.equal(curBody.sprint.nextIterationId, 'sp-next-3');
+    assert.equal(curBody.sprint.iterations.length, 3);
+    assert.equal(curBody.archivedCount, 1);
+
+    // 将当期活跃任务 AZ-201 加入待办，验证后续切换上下迭代绝不丢失待办
+    const addInboxRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/AZ-201/inbox',
+      headers: hdrs,
+      body: JSON.stringify({ inInbox: true }),
+    });
+    assert.equal(addInboxRes.status, 200);
+
+    // 3. 切换到上一迭代（sp-past-1）：已完成任务 AZ-100 / AZ-101 保留在看板（azureCompleted=true），绝不污染 archived 列表
+    const pastRes = await httpRequest({ port, reqPath: '/api/azure/sprint?iterationId=sp-past-1' });
+    assert.equal(pastRes.status, 200);
+    const pastBody = JSON.parse(pastRes.body);
+    assert.equal(pastBody.sprint.id, 'sp-past-1');
+    assert.equal(pastBody.sprint.timeFrame, 'past');
+    assert.equal(pastBody.sprint.prevIterationId, null);
+    assert.equal(pastBody.sprint.nextIterationId, 'sp-cur-2');
+    assert.equal(pastBody.archivedCount, 0);
+
+    const stPast = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const archivedTasksInPast = stPast.tasks.filter((t) => t.status === 'archived');
+    // 已归档列表依然只有当期归档的那 1 条 AZ-202，上期的 AZ-100 / AZ-101 未污染归档
+    assert.deepEqual(archivedTasksInPast.map((t) => t.id), ['AZ-202']);
+    const az101 = stPast.tasks.find((t) => t.id === 'AZ-101');
+    assert.equal(az101.azureCompleted, true);
+    assert.equal(az101.status, 'not_started');
+    assert.equal(az101.sprintId, 'sp-past-1');
+    // 当期已加入待办的 AZ-201 依然完好保留在待办中
+    const az201InPast = stPast.tasks.find((t) => t.id === 'AZ-201');
+    assert.equal(az201InPast.inInbox, true);
+    assert.equal(az201InPast.sprintId, 'sp-cur-2');
+
+    // 4. 切换到下一迭代（sp-next-3）：上一迭代仅浏览未入待办的临时卡（AZ-100/101/102）自动清理，防 state.json 膨胀
+    const nextRes = await httpRequest({ port, reqPath: '/api/azure/sprint?iterationId=sp-next-3' });
+    assert.equal(nextRes.status, 200);
+    const nextBody = JSON.parse(nextRes.body);
+    assert.equal(nextBody.sprint.id, 'sp-next-3');
+    assert.equal(nextBody.sprint.timeFrame, 'future');
+    assert.equal(nextBody.sprint.prevIterationId, 'sp-cur-2');
+    assert.equal(nextBody.sprint.nextIterationId, null);
+
+    const stNext = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    assert.equal(stNext.tasks.some((t) => t.id === 'AZ-101'), false);
+    assert.equal(stNext.tasks.some((t) => t.id === 'AZ-301'), true);
+    assert.equal(stNext.tasks.find((t) => t.id === 'AZ-201')?.inInbox, true);
+
+    // 5. 当前看板停留在 sp-next-3 时，对属于 sp-cur-2 的待办卡片 AZ-201 更新列状态，必须向 Azure 传 task 自身的 sp-cur-2
+    const crossIterMove = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/azure/work-items/AZ-201/state',
+      headers: hdrs,
+      body: JSON.stringify({ column: '进行中' }),
+    });
+    assert.equal(crossIterMove.status, 200);
+    const azCalls = fs.readFileSync(azLogFile, 'utf8');
+    assert.match(azCalls, /PATCH[\s\S]*iterationId=sp-cur-2[\s\S]*workItemId=201/);
+
+    // 6. 切换 Azure 项目或登出时自动清空旧 state.sprint，防止跨项目残留旧 iterationId 陷入 404 死锁
+    const switchProjRes = await httpRequest({
+      port,
+      method: 'PUT',
+      reqPath: '/api/config',
+      headers: hdrs,
+      body: JSON.stringify({ azure: { organization: 'https://dev.azure.com/org-sw', project: 'AnotherProj', team: 'AnotherTeam' } }),
+    });
+    assert.equal(switchProjRes.status, 200);
+    const stAfterProjChange = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    assert.equal(stAfterProjChange.sprint, null);
+  } finally {
+    if (srv) await srv.stop();
+    process.env.PATH = prevPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

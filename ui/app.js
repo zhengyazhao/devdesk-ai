@@ -17,6 +17,7 @@
     sprintAssignee: 'all',
     sprintType: 'all', // all | PBI | Task
     sprintSearch: '',
+    sprintSwitching: false,
     settingsTab: 'general', // general | archived
     settingsSheet: null, // null | 'azure' | 'dingtalk' | 'team' | 'add-repo' | `repo:${id}`
     settingsDirty: false,
@@ -148,8 +149,29 @@
     return 'planned';
   }
 
+  function getActiveSprint() {
+    const sp = state.sprint;
+    if (!sp) return null;
+    const cfgAz = state.config?.azure || {};
+    const cfgOrg = String(cfgAz.organization || '').trim().replace(/\/+$/, '').toLowerCase();
+    const cfgProj = String(cfgAz.project || '').trim().toLowerCase();
+    const cfgTeam = String(cfgAz.team || '').trim().toLowerCase();
+    const spOrg = String(sp.organization || '').trim().replace(/\/+$/, '').toLowerCase();
+    const spProj = String(sp.project || '').trim().toLowerCase();
+    const spTeam = String(sp.team || '').trim().toLowerCase();
+    if (
+      (cfgOrg && spOrg && cfgOrg !== spOrg) ||
+      (cfgProj && spProj && cfgProj !== spProj) ||
+      (!cfgOrg && !cfgProj && (spOrg || spProj)) ||
+      (cfgTeam && spTeam && cfgTeam !== spTeam)
+    ) {
+      return null;
+    }
+    return sp;
+  }
+
   function getAzureColumns() {
-    const cols = state.sprint?.columns;
+    const cols = getActiveSprint()?.columns;
     if (Array.isArray(cols) && cols.length > 0) {
       return cols.map((c) => ({
         name: String(c.name || '').trim(),
@@ -356,7 +378,9 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `请求失败（${res.status}）`);
+      const err = new Error(data.error || `请求失败（${res.status}）`);
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
@@ -1859,8 +1883,9 @@
     }
     els.drawerPanel.classList.remove('drawer-wide');
     const isPbi = task.shortType === 'PBI';
+    const isViewingPastSprint = state.nav === 'sprint' && String(getActiveSprint()?.timeFrame || '').toLowerCase() === 'past';
     const childTasks = isPbi
-      ? state.tasks.filter((t) => t.parentId === task.id && t.status !== 'archived')
+      ? state.tasks.filter((t) => t.parentId === task.id && (isViewingPastSprint || t.status !== 'archived'))
       : [];
     const curCol = resolveAzureColumn(task);
     const allowedPbiStates = /user story/i.test(task.workItemType || '')
@@ -2050,15 +2075,17 @@
     }
     renderSprintBoard();
 
+    const activeSprint = getActiveSprint();
     const isDone = (targetColumn && colKeyFromName(targetColumn) === 'done') || targetState === 'Done';
+    const isPastSprint = String(activeSprint?.timeFrame || '').toLowerCase() === 'past';
     const label = targetColumn || targetState;
     try {
       await api(`/api/azure/work-items/${encodeURIComponent(taskId)}/state`, {
         method: 'POST',
         body: JSON.stringify(targetColumn ? { column: targetColumn } : { state: targetState }),
       });
-      toast(isDone ? `已同步 Azure 为「${label}」并归档` : `已同步 Azure 进度：${label}`);
-      if (isDone && state.drawerTaskId === taskId) closeDrawer();
+      toast(isDone ? (isPastSprint ? `已同步 Azure 为「${label}」` : `已同步 Azure 为「${label}」并归档`) : `已同步 Azure 进度：${label}`);
+      if (isDone && !isPastSprint && state.drawerTaskId === taskId) closeDrawer();
       await loadState(true);
     } catch (err) {
       // 回滚乐观状态，并主动从 Azure 拉回真实状态（绝不假装成功）
@@ -2069,22 +2096,80 @@
       renderSprintBoard();
       if (state.drawerTaskId === taskId) renderDrawer();
       toast(`同步 Azure 失败：${err.message}`, 'error');
-      await api('/api/azure/sprint').catch(() => {});
+      const curSp = getActiveSprint();
+      const syncUrl = curSp?.id
+        ? `/api/azure/sprint?iterationId=${encodeURIComponent(curSp.id)}`
+        : '/api/azure/sprint';
+      await api(syncUrl).catch(() => api('/api/azure/sprint').catch(() => {}));
       await loadState(true).catch(() => {});
     }
   }
 
+  async function syncSprintIteration(targetIterationId = '', { silent = false } = {}) {
+    if (state.sprintSwitching) return;
+    state.sprintSwitching = true;
+    if (state.nav === 'sprint') renderSprintBoard();
+    try {
+      const qs = targetIterationId ? `?iterationId=${encodeURIComponent(targetIterationId)}` : '';
+      let r;
+      let fellBackToCurrent = false;
+      try {
+        r = await api(`/api/azure/sprint${qs}`);
+      } catch (err) {
+        // 所选迭代已被远端移除或项目上下文刚切换导致 404 时，自动回退拉取默认当前迭代自愈，防 404 死锁
+        if (targetIterationId && err?.status === 404) {
+          r = await api('/api/azure/sprint');
+          fellBackToCurrent = true;
+        } else {
+          throw err;
+        }
+      }
+      if (r.ok) {
+        if (!silent) {
+          const isPast = String(r.sprint?.timeFrame || '').toLowerCase() === 'past';
+          if (fellBackToCurrent) {
+            toast(`原选迭代已不存在，已自动切换至 ${r.sprint?.name || '当前迭代'}`);
+          } else {
+            toast(
+              isPast
+                ? `已切换至 ${r.sprint?.name || '历史迭代'}：共 ${r.total} 张（含已完成卡片）`
+                : `已同步 ${r.sprint?.name || '迭代'}：共 ${r.total} 张${r.archivedCount ? `，已归档 ${r.archivedCount} 张` : ''}`
+            );
+          }
+        }
+        await loadState(true);
+      } else if (!silent) {
+        toast(`同步失败：${r.error}`, 'error');
+      }
+    } catch (err) {
+      if (!silent) toast(err.message, 'error');
+    } finally {
+      state.sprintSwitching = false;
+      if (state.nav === 'sprint') renderSprintBoard();
+    }
+  }
+
   function renderSprintBoard() {
-    const curSprintOrg = String(state.sprint?.organization || state.config?.azure?.organization || '')
+    const activeSprint = getActiveSprint();
+    const curSprintOrg = String(activeSprint?.organization || state.config?.azure?.organization || '')
       .trim()
       .replace(/\/+$/, '')
       .toLowerCase();
-    const curSprintProj = String(state.sprint?.project || state.config?.azure?.project || '')
+    const curSprintProj = String(activeSprint?.project || state.config?.azure?.project || '')
       .trim()
       .toLowerCase();
+    const curSprintId = String(activeSprint?.id || '').trim();
+    const isPastSprint = String(activeSprint?.timeFrame || '').toLowerCase() === 'past';
     const liveItems = state.tasks.filter((t) => {
-      if (t.source !== 'azure' || t.status === 'archived') return false;
-      if (t.inCurrentSprint === false) return false;
+      if (t.source !== 'azure') return false;
+      // 当前/未来迭代保持「已完成即归档隐藏」；历史迭代（上一迭代）保留已完成卡片在「完成」列供复盘查看
+      if (!isPastSprint && (t.status === 'archived' || t.azureCompleted)) return false;
+      if (!activeSprint && t.sprintId) return false;
+      if (curSprintId && t.sprintId) {
+        if (String(t.sprintId).trim() !== curSprintId) return false;
+      } else if (t.inCurrentSprint === false) {
+        return false;
+      }
       const tOrg = String(t.organization || '').trim().replace(/\/+$/, '').toLowerCase();
       if (curSprintOrg && tOrg && tOrg !== curSprintOrg) return false;
       const tProj = String(t.project || '').trim().toLowerCase();
@@ -2187,23 +2272,44 @@
             <div class="az-card-meta"><span>共 ${tasks.length} 项</span></div>
           </div>`;
       const zonesHtml = boardCols.map((c) => {
-        if (c.key === 'done') {
-          return `<div class="swim-dropzone done-zone" data-drop-col="${esc(c.name)}"><span class="swim-done-hint">拖入即完成归档</span></div>`;
+        if (c.key === 'done' && !isPastSprint) {
+          const unarchivedDone = byCol(c.name);
+          return `<div class="swim-dropzone done-zone" data-drop-col="${esc(c.name)}">${unarchivedDone.map(taskCardHtml).join('')}<span class="swim-done-hint">拖入即完成归档</span></div>`;
         }
-        return `<div class="swim-dropzone" data-drop-col="${esc(c.name)}">${byCol(c.name).map(taskCardHtml).join('')}</div>`;
+        return `<div class="swim-dropzone${c.key === 'done' ? ' done-zone' : ''}" data-drop-col="${esc(c.name)}">${byCol(c.name).map(taskCardHtml).join('')}</div>`;
       }).join('');
       return `<div class="swimlane-row">${pbiCell}${zonesHtml}</div>`;
     };
 
-    const sprintName = state.sprint?.name || '当前迭代';
+    const sprintName = activeSprint?.name || '当前迭代';
+    const iterations = Array.isArray(activeSprint?.iterations) ? activeSprint.iterations : [];
+    const prevIterId = activeSprint?.prevIterationId || '';
+    const nextIterId = activeSprint?.nextIterationId || '';
+    const prevIterName = prevIterId ? (iterations.find((it) => it.id === prevIterId)?.name || '上一迭代') : '';
+    const nextIterName = nextIterId ? (iterations.find((it) => it.id === nextIterId)?.name || '下一迭代') : '';
+
+    const switcherHtml = iterations.length > 0
+      ? `
+        <div class="sprint-switcher">
+          <button class="sprint-step-btn" id="prevSprintBtn" type="button" ${(!prevIterId || state.sprintSwitching) ? 'disabled' : ''} title="${prevIterName ? `上一迭代：${esc(prevIterName)}` : '已是第一个迭代'}" aria-label="上一迭代">‹</button>
+          <div class="sprint-iter-select-wrap">
+            <select class="sprint-iter-select" id="sprintIterSelect" aria-label="选择迭代" ${state.sprintSwitching ? 'disabled' : ''}>
+              ${iterations.map((it) => `<option value="${esc(it.id)}" ${it.id === curSprintId ? 'selected' : ''}>${esc(it.name)}${it.timeFrame === 'current' ? '（当前）' : ''}</option>`).join('')}
+            </select>
+            <span class="sprint-iter-chevron" aria-hidden="true">▾</span>
+          </div>
+          <button class="sprint-step-btn" id="nextSprintBtn" type="button" ${(!nextIterId || state.sprintSwitching) ? 'disabled' : ''} title="${nextIterName ? `下一迭代：${esc(nextIterName)}` : '已是最后一个迭代'}" aria-label="下一迭代">›</button>
+        </div>
+      `
+      : `<h1 class="board-title">${esc(sprintName)}</h1>`;
 
     els.detailPane.innerHTML = `
       <div class="board-page">
         <div class="board-header">
           <div class="board-title-group">
-            <h1 class="board-title">${esc(sprintName)}</h1>
-            <span class="board-count">${liveItems.length} 张活跃（可拖动改进度）</span>
-            <button class="mini-action" id="syncBoardBtn" type="button">同步</button>
+            ${switcherHtml}
+            <span class="board-count">${isPastSprint ? `${liveItems.length} 张卡片（历史迭代 · 含已完成）` : `${liveItems.length} 张活跃（可拖动改进度）`}</span>
+            <button class="mini-action" id="syncBoardBtn" type="button" ${state.sprintSwitching ? 'disabled' : ''}>${state.sprintSwitching ? '同步中' : '同步'}</button>
           </div>
           <div class="board-controls">
             <div class="type-seg" id="typeSeg">
@@ -2224,35 +2330,40 @@
               <div class="swim-col-label"><span>需求 PBI</span><span class="board-col-count">${pbiList.length}</span></div>
               ${boardCols.map((c) => {
                 const cls = c.key === 'done' ? ' done-col' : (c.key === 'bug_confirm' ? ' bug-col' : '');
-                const cnt = c.key === 'done' ? '归档' : countByCol(c.name);
+                const cnt = (c.key === 'done' && !isPastSprint) ? '归档' : countByCol(c.name);
                 return `<div class="swim-col-label${cls}"><span>${esc(c.name)}</span><span class="board-col-count">${cnt}</span></div>`;
               }).join('')}
             </div>
-            ${lanes.length ? lanes.map(laneHtml).join('') : '<div class="board-empty" style="padding:48px">当前筛选下没有活跃卡片</div>'}
+            ${lanes.length ? lanes.map(laneHtml).join('') : `<div class="board-empty" style="padding:48px">${isPastSprint ? '该历史迭代下没有匹配的卡片' : '当前筛选下没有活跃卡片'}</div>`}
           </div>
         </div>
       </div>
     `;
 
-    document.getElementById('syncBoardBtn').onclick = async () => {
-      const btn = document.getElementById('syncBoardBtn');
-      btn.disabled = true;
-      btn.textContent = '同步中';
-      try {
-        const r = await api('/api/azure/sprint');
-        if (r.ok) {
-          toast(`已同步 ${r.sprint?.name || '当前迭代'}：共 ${r.total} 张，已归档 ${r.archivedCount} 张`);
-          await loadState(true);
-        } else {
-          toast(`同步失败：${r.error}`, 'error');
-        }
-      } catch (err) {
-        toast(err.message, 'error');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '同步';
-      }
+    document.getElementById('syncBoardBtn').onclick = () => {
+      syncSprintIteration(curSprintId || '', { silent: false });
     };
+    const prevSprintBtn = document.getElementById('prevSprintBtn');
+    if (prevSprintBtn) {
+      prevSprintBtn.onclick = () => {
+        if (prevIterId) syncSprintIteration(prevIterId, { silent: false });
+      };
+    }
+    const nextSprintBtn = document.getElementById('nextSprintBtn');
+    if (nextSprintBtn) {
+      nextSprintBtn.onclick = () => {
+        if (nextIterId) syncSprintIteration(nextIterId, { silent: false });
+      };
+    }
+    const sprintIterSelect = document.getElementById('sprintIterSelect');
+    if (sprintIterSelect) {
+      sprintIterSelect.onchange = (e) => {
+        const nextId = e.target.value;
+        if (nextId && nextId !== curSprintId) {
+          syncSprintIteration(nextId, { silent: false });
+        }
+      };
+    }
 
     document.querySelectorAll('#typeSeg button').forEach((btn) => {
       btn.onclick = () => {
@@ -3581,6 +3692,11 @@
       closeDrawer();
       if (state.nav === 'settings') {
         loadAzureStatus();
+      } else if (state.nav === 'sprint') {
+        const curSp = getActiveSprint();
+        if (!Array.isArray(curSp?.iterations) || curSp.iterations.length === 0) {
+          syncSprintIteration(curSp?.id || '', { silent: true });
+        }
       }
       render();
     };
