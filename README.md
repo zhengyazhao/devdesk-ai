@@ -163,8 +163,8 @@ open "DevDesk AI.app"
 <details>
 <summary><strong>📨 钉钉 OA 审批接入（可选）</strong></summary>
 
-1. 在钉钉开放平台自建应用开通 `Workflow.Form.Read`、`Workflow.Instance.Read` 只读权限。
-2. 在「设置 → 常规配置 → 钉钉 OA 审批接入」填入 `Client ID (AppKey)`、`Client Secret`、你的 `UserID` 以及需监听的审批模板 `ProcessCode`（支持点「拉取模板」勾选）。
+1. 在钉钉开放平台自建应用仅开通 `Workflow.Instance.Read`（审批实例只读）权限，并将应用权限范围限制为**指定部门**（无需开通 `Workflow.Form.Read` 全企业表单模板权限及任何审批写权限）。
+2. 在「设置 → 钉钉 OA → 配置…」填入 `Client ID (AppKey)`、`Client Secret`、你的 `UserID`，以及指定工单表单后台地址栏中的 `ProcessCode`（如 `PROC-XXXX`，系统仅同步显式配置在白名单内的模板）。
 3. **同步与团队共享**：
    - 复用公司线上已发布应用：务必选择 **「仅只读定时轮询」**（避免与线上服务抢占 Stream 事件）。
    - 新建专用应用：可启用 **「Stream 实时长连接 + 轮询」**。

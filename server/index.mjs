@@ -645,7 +645,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, ...result });
     }
 
-    // 钉钉 Stream 连接 / 断开 / OA 同步 / 模板查询 / 手机号查 userId / 团队配置导入导出
+    // 钉钉 Stream 连接 / 断开 / OA 同步 / 手机号查 userId / 团队配置导入导出（仅按显式配置的 ProcessCode 白名单拉单，不扫描全企业模板目录）
     if (method === 'POST' && pathname === '/api/dingtalk/connect') {
       const r = await dingtalkClient.connect();
       return json(res, r.ok ? 200 : 400, r);
@@ -661,11 +661,6 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         return json(res, 400, { ok: false, error: err.message || '钉钉同步失败', errors: [err.message || '钉钉同步失败'] });
       }
-    }
-    if (method === 'POST' && pathname === '/api/dingtalk/templates') {
-      const body = await readBody(req);
-      const templates = await dingtalkClient.listTemplates(body.userId || '');
-      return json(res, 200, { ok: true, templates });
     }
     if (method === 'POST' && pathname === '/api/dingtalk/lookup-user') {
       const body = await readBody(req);
@@ -726,6 +721,32 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    const clearSprintIfAzureContextChanged = ({ force = false } = {}) => {
+      if (!state.sprint) return false;
+      if (force) {
+        state.sprint = null;
+        persist();
+        return true;
+      }
+      const spOrg = String(state.sprint.organization || '').trim().replace(/\/+$/, '').toLowerCase();
+      const cfgOrg = String(config.azure?.organization || '').trim().replace(/\/+$/, '').toLowerCase();
+      const spProj = String(state.sprint.project || '').trim().toLowerCase();
+      const cfgProj = String(config.azure?.project || '').trim().toLowerCase();
+      const spTeam = String(state.sprint.team || '').trim().toLowerCase();
+      const cfgTeam = String(config.azure?.team || '').trim().toLowerCase();
+      const mismatched =
+        (cfgOrg && spOrg && cfgOrg !== spOrg) ||
+        (cfgProj && spProj && cfgProj !== spProj) ||
+        (!cfgOrg && !cfgProj && (spOrg || spProj)) ||
+        (cfgTeam && spTeam && cfgTeam !== spTeam);
+      if (mismatched) {
+        state.sprint = null;
+        persist();
+        return true;
+      }
+      return false;
+    };
+
     const syncAzureStatusToConfig = async () => {
       const status = await getAzureStatus({
         fallbackOrg: config.azure?.organization || '',
@@ -738,6 +759,9 @@ const server = http.createServer(async (req, res) => {
           config.azure.organization = nextOrg;
           config.azure.project = nextProj;
           saveConfig(config);
+          if (clearSprintIfAzureContextChanged()) {
+            emit('state:changed', { reason: 'azure-context-changed' });
+          }
         }
       }
       return status;
@@ -777,6 +801,7 @@ const server = http.createServer(async (req, res) => {
           config.azure.team = '';
         }
         saveConfig(config);
+        clearSprintIfAzureContextChanged();
         emit('state:changed', { reason: 'config' });
         emit('azure:status', status);
         return json(res, 200, { ok: true, status, config: getSafeConfig(config) });
@@ -804,6 +829,7 @@ const server = http.createServer(async (req, res) => {
         config.azure.project = '';
         config.azure.team = '';
         saveConfig(config);
+        clearSprintIfAzureContextChanged({ force: true });
         emit('state:changed', { reason: 'config' });
         emit('azure:status', r.status);
         return json(res, 200, { ok: true, status: r.status, config: getSafeConfig(config) });
@@ -813,17 +839,27 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && pathname === '/api/azure/sprint') {
       const team = config.azure?.team || '';
-      const result = await fetchAzureSprintBoard({
-        team,
-        organization: config.azure?.organization || '',
-        project: config.azure?.project || '',
-      });
+      const requestedIterationId = String(url.searchParams.get('iterationId') || '').trim();
+      let result;
+      try {
+        result = await fetchAzureSprintBoard({
+          team,
+          organization: config.azure?.organization || '',
+          project: config.azure?.project || '',
+          iterationId: requestedIterationId,
+        });
+      } catch (err) {
+        return json(res, err.statusCode || 400, { ok: false, error: err.message || '同步 Azure 迭代失败' });
+      }
       if (result.ok) {
         const syncedOrg = String(result.sprint?.organization || result.organization || config.azure?.organization || '')
           .trim()
           .replace(/\/+$/, '');
         const syncedProj = String(result.sprint?.project || result.project || config.azure?.project || '').trim();
         const syncedSprintId = String(result.sprint?.id || '').trim();
+        const sprintTf = String(result.sprint?.timeFrame || '').toLowerCase();
+        const isPastSprint = sprintTf === 'past';
+        const isCurrentSprint = !['past', 'future'].includes(sprintTf);
         state.sprint = {
           ...result.sprint,
           organization: syncedOrg,
@@ -836,11 +872,20 @@ const server = http.createServer(async (req, res) => {
           );
         }
         const syncedIdSet = new Set(result.items.map((it) => it.id));
-        for (const t of state.tasks) {
-          if (t.source === 'azure' && !syncedIdSet.has(t.id)) {
-            t.inCurrentSprint = false;
-          }
-        }
+        // 清理其他迭代仅用于浏览、未入待办且无 AI 记录的临时卡片，防翻看多期历史迭代造成 state.json 膨胀；已入待办/运行中/已归档记录完整保留
+        state.tasks = state.tasks.filter((t) => {
+          if (t.source !== 'azure' || syncedIdSet.has(t.id)) return true;
+          const isUntouchedBrowseCard =
+            !t.inInbox &&
+            !t.analysisReady &&
+            !t.pr &&
+            !t.activeRunId &&
+            (t.status === 'not_started' || t.status === 'pending_analysis') &&
+            (!Array.isArray(t.authorizations) || t.authorizations.length === 0);
+          if (isUntouchedBrowseCard) return false;
+          t.inCurrentSprint = false;
+          return true;
+        });
         let added = 0;
         let updated = 0;
         let archivedCount = 0;
@@ -887,15 +932,17 @@ const server = http.createServer(async (req, res) => {
               existing.inInbox = false;
               existing.repoId = defaultRepo?.id || '';
               existing.summary = item.summary || '';
-              existing.status = item.isArchived ? 'archived' : 'not_started';
-              existing.archivedAt = item.isArchived ? now : null;
-              existing.archiveReason = item.isArchived ? `Azure 状态：${item.azureState}` : null;
+              const shouldCrossArchive = Boolean(item.isArchived && isCurrentSprint);
+              existing.status = shouldCrossArchive ? 'archived' : 'not_started';
+              existing.archivedAt = shouldCrossArchive ? now : null;
+              existing.archiveReason = shouldCrossArchive ? `Azure 状态：${item.azureState}` : null;
             }
 
             existing.title = item.title;
             existing.workItemType = item.workItemType;
             existing.shortType = item.shortType;
             existing.azureState = item.azureState;
+            existing.azureCompleted = Boolean(item.isArchived);
             existing.taskboardColumn = item.taskboardColumn;
             existing.boardColumn = item.boardColumn;
             existing.assignee = item.assignee;
@@ -912,7 +959,8 @@ const server = http.createServer(async (req, res) => {
               existing.summary = item.summary;
             }
             await recomputeTaskRisk(existing, `${item.title || ''}\n${item.summary || ''}`);
-            if (item.isArchived && existing.status !== 'archived' && existing.status !== 'running' && existing.status !== 'queued') {
+            // 仅当前迭代自动将已完成卡片归档；浏览历史（past）或未来（future）迭代绝不污染「设置 → 已归档」
+            if (isCurrentSprint && item.isArchived && existing.status !== 'archived' && existing.status !== 'running' && existing.status !== 'queued') {
               existing.status = 'archived';
               existing.inInbox = false;
               existing.archivedAt = now;
@@ -929,8 +977,10 @@ const server = http.createServer(async (req, res) => {
           }
 
           const risks = detectHighRisk(`${item.title}\n${item.summary}`);
+          const shouldArchive = Boolean(item.isArchived && isCurrentSprint);
           state.tasks.push({
             ...item,
+            azureCompleted: Boolean(item.isArchived),
             organization: syncedOrg,
             project: syncedProj,
             sprintId: syncedSprintId,
@@ -938,10 +988,10 @@ const server = http.createServer(async (req, res) => {
             source: 'azure',
             sourceLabel: item.shortType || 'Azure',
             type: 'develop',
-            status: item.isArchived ? 'archived' : 'not_started',
+            status: shouldArchive ? 'archived' : 'not_started',
             inInbox: false,
-            archivedAt: item.isArchived ? now : null,
-            archiveReason: item.isArchived ? `Azure 状态：${item.azureState}` : null,
+            archivedAt: shouldArchive ? now : null,
+            archiveReason: shouldArchive ? `Azure 状态：${item.azureState}` : null,
             repoId: defaultRepo?.id || 'sandbox-demo',
             plan: [],
             analysisReady: false,
@@ -965,7 +1015,7 @@ const server = http.createServer(async (req, res) => {
             updatedAt: now,
           });
           added += 1;
-          if (item.isArchived) archivedCount += 1;
+          if (shouldArchive) archivedCount += 1;
         }
         persist();
         emit('state:changed', { reason: 'azure-sync' });
@@ -978,7 +1028,7 @@ const server = http.createServer(async (req, res) => {
           archivedCount,
         });
       }
-      return json(res, 200, result);
+      return json(res, result.statusCode || 200, result);
     }
 
     // 保存设置（仓库、钉钉凭证、默认引擎/模型、并发数、Azure 配置）
@@ -1063,6 +1113,12 @@ const server = http.createServer(async (req, res) => {
         config.azure.team = body.azure.team.trim();
       }
       saveConfig(config);
+      if (body.dingtalk && dingtalkClient.getStatus().connected && (config.dingtalk.processCodes || []).length === 0) {
+        dingtalkClient.disconnect();
+      }
+      if (body.azure) {
+        clearSprintIfAzureContextChanged();
+      }
       if (config.maxConcurrentRuns > prevMaxConcurrent) {
         drainQueue(() => config);
       }
@@ -1096,14 +1152,19 @@ const server = http.createServer(async (req, res) => {
           state: targetState,
           column: targetColumn,
           team: state.sprint?.team || config.azure?.team || '',
-          iterationId: state.sprint?.id || '',
+          iterationId: task.sprintId || state.sprint?.id || '',
           columns: state.sprint?.columns || [],
           organization: taskOrg || currentOrg,
-          project: state.sprint?.project || config.azure?.project || '',
+          project: task.project || state.sprint?.project || config.azure?.project || '',
         });
         const now = new Date().toISOString();
         const prevLabel = task.taskboardColumn || task.azureState || '未知';
+        const isPastTaskSprint = Boolean(
+          String(state.sprint?.timeFrame || '').toLowerCase() === 'past' &&
+          (!task.sprintId || String(task.sprintId) === String(state.sprint?.id || ''))
+        );
         task.azureState = resAz.azureState;
+        task.azureCompleted = Boolean(resAz.isArchived);
         task.taskboardColumn = resAz.taskboardColumn;
         task.boardColumn = resAz.boardColumn;
         task.updatedAt = now;
@@ -1111,12 +1172,14 @@ const server = http.createServer(async (req, res) => {
           if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
             await stopTaskRun(task.id, () => state, persist, emit, () => config);
           }
-          task.status = 'archived';
           task.activeRunId = null;
           task.runStage = null;
           task.inInbox = false;
-          task.archivedAt = now;
-          task.archiveReason = `Azure 状态：${resAz.azureState}`;
+          if (!isPastTaskSprint) {
+            task.status = 'archived';
+            task.archivedAt = now;
+            task.archiveReason = `Azure 状态：${resAz.azureState}`;
+          }
         } else if (task.status === 'archived') {
           task.status = task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'not_started');
           task.archivedAt = null;
@@ -1128,7 +1191,7 @@ const server = http.createServer(async (req, res) => {
           taskTitle: task.title,
           actor: '负责人',
           action: '更新 Azure 状态',
-          summary: `${prevLabel} → ${resAz.taskboardColumn || resAz.azureState}${resAz.isArchived ? '（已自动归档）' : ''}`,
+          summary: `${prevLabel} → ${resAz.taskboardColumn || resAz.azureState}${resAz.isArchived && !isPastTaskSprint ? '（已自动归档）' : ''}`,
           level: 'success',
           createdAt: now,
         });
@@ -1194,8 +1257,10 @@ const server = http.createServer(async (req, res) => {
           return json(res, 409, { ok: false, error: '任务正在执行或排队中，请先中止后再移出待办' });
         }
         task.inInbox = add;
-        if (add && task.status === 'not_started') {
+        if (add && (task.status === 'not_started' || task.status === 'archived')) {
           task.status = task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'pending_analysis');
+          task.archivedAt = null;
+          task.archiveReason = null;
         }
         task.updatedAt = new Date().toISOString();
         state.logs.unshift({
@@ -1307,6 +1372,10 @@ const server = http.createServer(async (req, res) => {
         }
         if (cleanedPlan && cleanedPlan.length > 0) {
           task.plan = cleanedPlan;
+        }
+        if (task.status === 'archived') {
+          task.archivedAt = null;
+          task.archiveReason = null;
         }
         const engine = (body.engine === 'agy' || body.engine === 'codex')
           ? body.engine
@@ -1454,6 +1523,7 @@ const server = http.createServer(async (req, res) => {
           : (task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'pending_analysis'));
         task.archivedAt = null;
         task.archiveReason = null;
+        task.azureCompleted = false;
         task.externalNotice = null;
         task.externalState = null;
         task.updatedAt = new Date().toISOString();

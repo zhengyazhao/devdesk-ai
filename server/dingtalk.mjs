@@ -321,74 +321,6 @@ export class DingTalkStreamClient {
     }
   }
 
-  async listTemplates(userId = '') {
-    const token = await this.getAccessToken();
-    const effectiveUserId = String(userId || this.getConfig().dingtalk?.approverUserId || '').trim();
-
-    const normalize = (list) => {
-      const seen = new Set();
-      return (Array.isArray(list) ? list : [])
-        .map((t) => ({
-          name: String(t.name || t.title || t.processCode || '').trim(),
-          processCode: String(t.processCode || '').trim(),
-        }))
-        .filter((t) => t.processCode && !seen.has(t.processCode) && seen.add(t.processCode));
-    };
-
-    const collected = [];
-    let nextToken = 0;
-    let firstRes = null;
-    for (let page = 0; page < 10; page += 1) {
-      const params = new URLSearchParams({ maxResults: '100', nextToken: String(nextToken) });
-      if (effectiveUserId) params.set('userId', effectiveUserId);
-
-      const res = await fetch(
-        `${this.apiBase}/v1.0/workflow/processes/userVisibilities/templates?${params.toString()}`,
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            'x-acs-dingtalk-access-token': token,
-          },
-        }
-      );
-      if (page === 0) firstRes = res;
-      if (!res.ok) {
-        if (page === 0) break;
-        break;
-      }
-      const data = await res.json();
-      const list = data.result?.processList || data.result || data.processList || [];
-      if (Array.isArray(list)) collected.push(...list);
-      const next = data.result?.nextToken;
-      if (!next || list.length === 0) break;
-      nextToken = next;
-    }
-
-    if (collected.length > 0) {
-      return normalize(collected);
-    }
-
-    // 回退到管理员可管理模板接口
-    if (effectiveUserId) {
-      const fallbackRes = await fetch(
-        `${this.apiBase}/v1.0/workflow/processes/managements/templates?userId=${encodeURIComponent(effectiveUserId)}`,
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            'x-acs-dingtalk-access-token': token,
-          },
-        }
-      );
-      if (fallbackRes.ok) {
-        const fbData = await fallbackRes.json();
-        return normalize(fbData.result || fbData.processList);
-      }
-    }
-
-    const errText = firstRes ? await firstRes.text().catch(() => '') : '';
-    throw new Error(`拉取 OA 审批模板失败（${firstRes?.status || 'network'}）：${errText.slice(0, 160)}`);
-  }
-
   async queryInstanceIds(processCode, lookbackDays = 7) {
     const token = await this.getAccessToken();
     const days = Math.min(120, Math.max(1, Number(lookbackDays || 7)));
@@ -509,23 +441,36 @@ export class DingTalkStreamClient {
     };
   }
 
-  async syncInstanceById(processInstanceId) {
+  async syncInstanceById(processInstanceId, { expectedProcessCode = '' } = {}) {
     const id = String(processInstanceId || '').trim();
     if (!id) return { action: 'skipped', reason: 'empty_id' };
 
     const cfg = this.getConfig();
+    const allowedCodes = (cfg.dingtalk?.processCodes || []).map((s) => String(s).trim()).filter(Boolean);
     const onlyMyPendingTask = cfg.dingtalk?.onlyMyPendingTask !== false;
     const approverUserId = String(cfg.dingtalk?.approverUserId || '').trim();
     if (onlyMyPendingTask && !approverUserId) {
       throw new Error('已勾选「仅拉流转到我的工单」，请先在设置中填写你的钉钉 UserID');
     }
 
-    const detail = await this.fetchInstanceDetail(id);
     const existing = this.getTasks().find((t) => t.externalId === id);
+    // 新入单必须在发起详情查询前后严格受限于显式配置的 ProcessCode 白名单
+    if (!existing && allowedCodes.length === 0) {
+      return { action: 'skipped', reason: 'no_process_code_configured' };
+    }
+
+    const detail = await this.fetchInstanceDetail(id);
 
     // 已归档工单不再被后续轮询改写状态
     if (existing && existing.status === 'archived') {
       return { action: 'skipped', reason: 'already_archived' };
+    }
+
+    if (!existing) {
+      const effectiveCode = String(detail.processCode || expectedProcessCode || '').trim();
+      if (!effectiveCode || !allowedCodes.includes(effectiveCode)) {
+        return { action: 'skipped', reason: 'process_code_not_allowed' };
+      }
     }
 
     // 钉钉原单已撤销：不在待办且未在运行/待审时直接自动归档；待办中或运行/待审中则中止并提示
@@ -641,11 +586,13 @@ export class DingTalkStreamClient {
     this.syncing = true;
     const summary = { ok: true, synced: 0, updated: 0, archived: 0, skipped: 0, canceled: 0, errors: [] };
     try {
-      const idSet = new Set();
+      const idCodeMap = new Map();
       for (const code of processCodes) {
         try {
           const ids = await this.queryInstanceIds(code, cfg.dingtalk?.lookbackDays || 7);
-          for (const id of ids) idSet.add(id);
+          for (const id of ids) {
+            if (!idCodeMap.has(id)) idCodeMap.set(id, code);
+          }
         } catch (err) {
           summary.errors.push(err.message || String(err));
         }
@@ -654,13 +601,13 @@ export class DingTalkStreamClient {
       // 同时复查本机尚未归档的真实 OA 工单，感知办结、离岗、撤销、标题变更或新评论
       for (const t of this.getTasks()) {
         if (t.externalId && ['pending_analysis', 'plan_ready', 'queued', 'running', 'pending_review', 'stopped', 'failed'].includes(t.status)) {
-          idSet.add(t.externalId);
+          if (!idCodeMap.has(t.externalId)) idCodeMap.set(t.externalId, t.processCode || '');
         }
       }
 
-      for (const id of idSet) {
+      for (const [id, expectedCode] of idCodeMap.entries()) {
         try {
-          const res = await this.syncInstanceById(id);
+          const res = await this.syncInstanceById(id, { expectedProcessCode: expectedCode });
           if (res.action === 'synced') summary.synced += 1;
           else if (res.action === 'updated') summary.updated += 1;
           else if (res.action === 'archived') summary.archived += 1;
@@ -741,8 +688,8 @@ export class DingTalkStreamClient {
       return { ok: false, error: '请先填写钉钉 ClientId 与 ClientSecret' };
     }
     if (!Array.isArray(processCodes) || processCodes.length === 0) {
-      this.setStatus('未配置', '请先勾选至少一个 OA 审批模板');
-      return { ok: false, error: '请先勾选至少一个 OA 审批模板' };
+      this.setStatus('未配置', '请先填写指定工单模板 ProcessCode');
+      return { ok: false, error: '请先在「设置 → 钉钉 OA」填写指定工单模板的 ProcessCode' };
     }
     this.startPolling();
     this.setStatus('只读轮询中');
@@ -759,10 +706,15 @@ export class DingTalkStreamClient {
     if (mode === 'polling') {
       return this.startPollingOnly();
     }
-    const { clientId, clientSecret } = cfg.dingtalk || {};
+    const { clientId, clientSecret, processCodes } = cfg.dingtalk || {};
     if (!clientId || !clientSecret) {
       this.setStatus('未配置', '请先在「设置」填写 ClientId 与 ClientSecret');
       return { ok: false, error: '请先填写钉钉 ClientId 与 ClientSecret' };
+    }
+    const cleanCodes = (Array.isArray(processCodes) ? processCodes : []).map((s) => String(s).trim()).filter(Boolean);
+    if (cleanCodes.length === 0) {
+      this.setStatus('未配置', '请先填写指定工单模板 ProcessCode');
+      return { ok: false, error: '请先在「设置 → 钉钉 OA」填写指定工单模板的 ProcessCode' };
     }
 
     this.setStatus('连接中');
@@ -778,7 +730,6 @@ export class DingTalkStreamClient {
           clientId,
           clientSecret,
           subscriptions: [
-            { type: 'CALLBACK', topic: '/v1.0/im/bot/messages/get' },
             { type: 'EVENT', topic: '*' },
           ],
           ua: 'devdesk-ai/1.0',
@@ -879,32 +830,14 @@ export class DingTalkStreamClient {
       inner = payload.data;
     }
 
-    // 1) OA 审批事件实时触发
+    // 仅处理已显式配置在 ProcessCode 白名单内的 OA 审批事件，非白名单模板一律丢弃
     if (eventType === 'bpms_task_change' || eventType === 'bpms_instance_change') {
       const instanceId = inner.processInstanceId || payload.processInstanceId;
-      const processCode = String(inner.processCode || payload.processCode || '');
+      const processCode = String(inner.processCode || payload.processCode || '').trim();
       const allowedCodes = (this.getConfig().dingtalk?.processCodes || []).map((s) => String(s).trim()).filter(Boolean);
-      if (!instanceId) return;
-      if (allowedCodes.length > 0 && processCode && !allowedCodes.includes(processCode)) return;
+      if (!instanceId || allowedCodes.length === 0) return;
+      if (processCode && !allowedCodes.includes(processCode)) return;
       await this.syncInstanceById(instanceId).catch(() => {});
-      return;
     }
-
-    // 2) 兼容普通机器人消息回调
-    const content =
-      payload.text?.content?.trim() ||
-      payload.content?.trim() ||
-      '';
-    if (!content) return;
-    const submitter = payload.senderNick || payload.originatorName || '钉钉成员';
-    const title = content.split('\n')[0].slice(0, 36);
-    this.onIncomingOaTask({
-      externalId: '',
-      title,
-      submitter,
-      summary: content,
-      type: /排查|异常|原因|定位/.test(content) ? 'investigate' : 'develop',
-      riskReasons: detectHighRisk(content),
-    });
   }
 }
