@@ -15,7 +15,6 @@
     dtTab: 'all', // all | pending | in_inbox
     dtSearch: '',
     sprintAssignee: 'all',
-    sprintType: 'all', // all | PBI | Task
     sprintSearch: '',
     sprintSwitching: false,
     settingsTab: 'general', // general | archived
@@ -34,7 +33,6 @@
       agy: { defaultModel: '', source: 'fallback', models: [], families: [] },
       codex: { defaultModel: '', defaultReasoningEffort: 'medium', source: 'fallback', models: [], families: [] },
     },
-    oaTemplates: [],
     expandedDiffIds: new Set(),
     constraintDrafts: {},
     planDrafts: {},
@@ -2215,13 +2213,8 @@
       }
     }
 
-    const lanes = state.sprintType === 'PBI'
-      ? [...pbiMap.values()].map((l) => ({ pbi: l.pbi, tasks: [] }))
-      : state.sprintType === 'Task'
-        ? [...pbiMap.values()].filter((l) => l.tasks.length > 0)
-        : [...pbiMap.values()];
-
-    if (state.sprintType !== 'PBI' && orphanTasks.length > 0) {
+    const lanes = [...pbiMap.values()];
+    if (orphanTasks.length > 0) {
       lanes.push({ pbi: null, tasks: orphanTasks });
     }
 
@@ -2283,22 +2276,14 @@
 
     const sprintName = activeSprint?.name || '当前迭代';
     const iterations = Array.isArray(activeSprint?.iterations) ? activeSprint.iterations : [];
-    const prevIterId = activeSprint?.prevIterationId || '';
-    const nextIterId = activeSprint?.nextIterationId || '';
-    const prevIterName = prevIterId ? (iterations.find((it) => it.id === prevIterId)?.name || '上一迭代') : '';
-    const nextIterName = nextIterId ? (iterations.find((it) => it.id === nextIterId)?.name || '下一迭代') : '';
 
     const switcherHtml = iterations.length > 0
       ? `
-        <div class="sprint-switcher">
-          <button class="sprint-step-btn" id="prevSprintBtn" type="button" ${(!prevIterId || state.sprintSwitching) ? 'disabled' : ''} title="${prevIterName ? `上一迭代：${esc(prevIterName)}` : '已是第一个迭代'}" aria-label="上一迭代">‹</button>
-          <div class="sprint-iter-select-wrap">
-            <select class="sprint-iter-select" id="sprintIterSelect" aria-label="选择迭代" ${state.sprintSwitching ? 'disabled' : ''}>
-              ${iterations.map((it) => `<option value="${esc(it.id)}" ${it.id === curSprintId ? 'selected' : ''}>${esc(it.name)}${it.timeFrame === 'current' ? '（当前）' : ''}</option>`).join('')}
-            </select>
-            <span class="sprint-iter-chevron" aria-hidden="true">▾</span>
-          </div>
-          <button class="sprint-step-btn" id="nextSprintBtn" type="button" ${(!nextIterId || state.sprintSwitching) ? 'disabled' : ''} title="${nextIterName ? `下一迭代：${esc(nextIterName)}` : '已是最后一个迭代'}" aria-label="下一迭代">›</button>
+        <div class="sprint-iter-select-wrap">
+          <select class="sprint-iter-select" id="sprintIterSelect" aria-label="选择迭代" ${state.sprintSwitching ? 'disabled' : ''}>
+            ${iterations.map((it) => `<option value="${esc(it.id)}" ${it.id === curSprintId ? 'selected' : ''}>${esc(it.name)}${it.timeFrame === 'current' ? '（当前）' : ''}</option>`).join('')}
+          </select>
+          <span class="sprint-iter-chevron" aria-hidden="true">▾</span>
         </div>
       `
       : `<h1 class="board-title">${esc(sprintName)}</h1>`;
@@ -2312,16 +2297,11 @@
             <button class="mini-action" id="syncBoardBtn" type="button" ${state.sprintSwitching ? 'disabled' : ''}>${state.sprintSwitching ? '同步中' : '同步'}</button>
           </div>
           <div class="board-controls">
-            <div class="type-seg" id="typeSeg">
-              <button type="button" data-type="all" class="${state.sprintType === 'all' ? 'active' : ''}">全部</button>
-              <button type="button" data-type="PBI" class="${state.sprintType === 'PBI' ? 'active' : ''}">PBI</button>
-              <button type="button" data-type="Task" class="${state.sprintType === 'Task' ? 'active' : ''}">Task</button>
-            </div>
+            <input class="board-search" id="boardSearch" value="${esc(state.sprintSearch)}" placeholder="搜索卡片或需求..." />
             <select class="board-select" id="assigneeFilter" aria-label="按负责人筛选">
               <option value="all">全部负责人</option>
               ${assignees.map((name) => `<option value="${esc(name)}" ${state.sprintAssignee === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
             </select>
-            <input class="board-search" id="boardSearch" value="${esc(state.sprintSearch)}" placeholder="搜索卡片或需求..." />
           </div>
         </div>
         <div class="swimlane-wrap">
@@ -2343,18 +2323,6 @@
     document.getElementById('syncBoardBtn').onclick = () => {
       syncSprintIteration(curSprintId || '', { silent: false });
     };
-    const prevSprintBtn = document.getElementById('prevSprintBtn');
-    if (prevSprintBtn) {
-      prevSprintBtn.onclick = () => {
-        if (prevIterId) syncSprintIteration(prevIterId, { silent: false });
-      };
-    }
-    const nextSprintBtn = document.getElementById('nextSprintBtn');
-    if (nextSprintBtn) {
-      nextSprintBtn.onclick = () => {
-        if (nextIterId) syncSprintIteration(nextIterId, { silent: false });
-      };
-    }
     const sprintIterSelect = document.getElementById('sprintIterSelect');
     if (sprintIterSelect) {
       sprintIterSelect.onchange = (e) => {
@@ -2365,12 +2333,6 @@
       };
     }
 
-    document.querySelectorAll('#typeSeg button').forEach((btn) => {
-      btn.onclick = () => {
-        state.sprintType = btn.dataset.type;
-        renderSprintBoard();
-      };
-    });
     document.getElementById('assigneeFilter').onchange = (e) => {
       state.sprintAssignee = e.target.value;
       renderSprintBoard();
@@ -2534,23 +2496,22 @@
     }
   }
 
-  // 渲染右上角版本与按需更新按钮（无新版本仅显示 v1.0.1 · 检查更新；有新版本才显示立即更新按钮）
+  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.2 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
   function renderTopUpdaterInner() {
     const u = state.updateInfo;
-    const currentVer = u?.currentVersion || state.appVersion || '1.0.1';
+    const currentVer = u?.currentVersion || state.appVersion || '1.0.2';
     if (u?.hasUpdate) {
       const notesBtn = u.notes
-        ? '<button class="mac-plain-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
+        ? '<button class="mac-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
         : '';
       const dlBtn = u.hasDmg === false
         ? '<button class="mac-btn" id="downloadUpdateBtn" type="button" disabled>安装包准备中</button>'
         : `<button class="mac-update-primary-btn" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${macIcon('download', 14, 2)}${state.updateDownloading ? '下载中…' : `立即更新 v${esc(u.latestVersion)}`}</button>`;
-      return `${notesBtn}${dlBtn}`;
+      return `<span class="mac-ver-tag">当前 v${esc(currentVer)}</span>${notesBtn}${dlBtn}`;
     }
     return `
-      <span>v${esc(currentVer)}</span>
-      <i>·</i>
-      <button class="mac-plain-btn" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${state.updateChecking ? '检查中…' : '检查更新'}</button>
+      <span class="mac-ver-tag">当前 v${esc(currentVer)}</span>
+      <button class="mac-check-update-btn ${state.updateChecking ? 'is-checking' : ''}" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${macIcon('sync', 13, 2.1)}${state.updateChecking ? '检查中…' : '检查更新'}</button>
     `;
   }
 
@@ -2577,7 +2538,7 @@
         toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
       } else if (r.upToDate) {
         if (state.updateInfo) state.updateInfo.hasUpdate = false;
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.1'}`);
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.2'}`);
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
@@ -2609,9 +2570,9 @@
               : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
           );
         } else if (info.noReleaseYet) {
-          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.1'}`);
+          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.2'}`);
         } else {
-          toast(`v${info.currentVersion || state.appVersion || '1.0.1'} 已是最新版本`);
+          toast(`v${info.currentVersion || state.appVersion || '1.0.2'} 已是最新版本`);
         }
       }
     } catch (err) {
@@ -2880,24 +2841,11 @@
             </div>
           </div>
           <div class="field" style="grid-column:1 / -1">
-            <label>OA 审批模板 ProcessCode（多个用逗号分隔）</label>
-            <div class="field-inline">
-              <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX" />
-              <button class="btn btn-secondary btn-sm" id="fetchTplBtn" type="button">拉取模板</button>
-            </div>
+            <label>指定工单模板 ProcessCode（必填白名单，多个用逗号分隔）</label>
+            <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX-XXXX" />
+            <div style="margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--text-subtle)">在钉钉管理后台打开目标售后工单表单页，复制浏览器地址栏中的 <code style="font-family:var(--mono)">PROC-XXXX</code> 填入；仅同步此处配置的模板，无需开通全公司模板列表权限。</div>
           </div>
         </div>
-        ${state.oaTemplates.length > 0 ? `
-          <div class="template-picker" id="tplPicker">
-            ${state.oaTemplates.map((t) => {
-              const checked = (cfg.dingtalk?.processCodes || []).includes(t.processCode);
-              return `<div class="template-item">
-                <label><input type="checkbox" class="tpl-check" value="${esc(t.processCode)}" ${checked ? 'checked' : ''} /> ${esc(t.name)}</label>
-                <span class="template-code">${esc(t.processCode)}</span>
-              </div>`;
-            }).join('')}
-          </div>
-        ` : ''}
         <div class="check-row">
           <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${cfg.dingtalk?.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单</label>
           <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${cfg.dingtalk?.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
@@ -2931,17 +2879,6 @@
         };
       };
 
-      card.querySelectorAll('.tpl-check').forEach((chk) => {
-        chk.onchange = () => {
-          const input = document.getElementById('dtProcessCodes');
-          const current = new Set(input.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean));
-          if (chk.checked) current.add(chk.value);
-          else current.delete(chk.value);
-          input.value = [...current].join(', ');
-          state.settingsDirty = true;
-        };
-      });
-
       document.getElementById('saveDtBtn').onclick = async () => {
         try {
           await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
@@ -2973,30 +2910,6 @@
             }
           },
         });
-      };
-
-      document.getElementById('fetchTplBtn').onclick = async () => {
-        const btn = document.getElementById('fetchTplBtn');
-        btn.disabled = true;
-        btn.textContent = '拉取中';
-        try {
-          const draftPayload = collectDtPayload();
-          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: draftPayload }) });
-          const r = await api('/api/dingtalk/templates', {
-            method: 'POST',
-            body: JSON.stringify({ userId: draftPayload.approverUserId }),
-          });
-          state.oaTemplates = r.templates || [];
-          state.settingsDirty = false;
-          toast(`已拉取 ${state.oaTemplates.length} 个 OA 审批模板`);
-          await loadState(true, { forceSettingsRender: true });
-        } catch (err) {
-          toast(err.message, 'error');
-        } finally {
-          const latestBtn = document.getElementById('fetchTplBtn') || btn;
-          latestBtn.disabled = false;
-          latestBtn.textContent = '拉取模板';
-        }
       };
 
       document.getElementById('syncOaSettingsBtn').onclick = async () => {

@@ -3130,3 +3130,172 @@ exit 0
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('钉钉 ProcessCode 强制白名单与移除全企业模板目录接口：无模板拒绝连接、非白名单工单硬拦截', async () => {
+  const dtMod = await import(moduleUrl('server/dingtalk.mjs'));
+  assert.equal(typeof dtMod.DingTalkStreamClient.prototype.listTemplates, 'undefined');
+
+  const detailMap = {
+    'inst-hr-leave': {
+      title: '张三提交的请假审批',
+      processCode: 'PROC-HR-LEAVE',
+      status: 'RUNNING',
+      formComponentValues: [{ name: '事由', value: '年假申请' }],
+      tasks: [{ status: 'RUNNING', userId: 'u-after-sale' }],
+      operationRecords: [],
+    },
+    'inst-after-sale': {
+      title: '客服提交的售后工单',
+      processCode: 'PROC-AFTER-SALE',
+      status: 'RUNNING',
+      formComponentValues: [{ name: '问题简述', value: '学员订单课程未开通' }],
+      tasks: [{ status: 'RUNNING', userId: 'u-after-sale' }],
+      operationRecords: [],
+    },
+  };
+
+  const mockServer = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'POST' && u.pathname === '/v1.0/oauth2/accessToken') {
+      res.end(JSON.stringify({ accessToken: 'fake-token', expireIn: 7200 }));
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/v1.0/workflow/processInstances') {
+      const id = u.searchParams.get('processInstanceId');
+      const d = detailMap[id];
+      if (!d) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ message: 'not found' }));
+        return;
+      }
+      res.end(JSON.stringify({ result: d }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const mockPort = mockServer.address().port;
+
+  const root = makeTempDir('dd-dt-whitelist-');
+  const homeDir = path.join(root, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
+  let srv = null;
+  const port = 3934;
+
+  try {
+    // 1. 验证 HTTP 层 /api/dingtalk/templates 已彻底移除（404），且未配置 processCodes 时 connect 返回 400
+    srv = await startTempServer({
+      port,
+      homeDir,
+      seedState: { tasks: [], logs: [], sprint: null },
+      seedConfig: {
+        port,
+        defaultEngine: 'agy',
+        repos: [],
+        dingtalk: {
+          clientId: 'cid-1',
+          clientSecret: 'csec-1',
+          syncMode: 'stream',
+          processCodes: [],
+          approverUserId: 'u-after-sale',
+          onlyMyPendingTask: true,
+        },
+        azure: { organization: '', project: '', team: '', prMode: 'sandbox' },
+      },
+    });
+    const hdrs = { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token };
+    const tplRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/templates',
+      headers: hdrs,
+      body: '{}',
+    });
+    assert.equal(tplRes.status, 404);
+
+    const streamNoCodeRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/dingtalk/connect',
+      headers: hdrs,
+      body: '{}',
+    });
+    assert.equal(streamNoCodeRes.status, 400);
+    assert.match(JSON.parse(streamNoCodeRes.body).error, /ProcessCode/);
+
+    // 2. 验证 DingTalkStreamClient 双通道白名单拦截（即使 Stream 事件外层未带 processCode，详情复核也会拦截非售后模板）
+    const syncedTasks = [];
+    const cfgObj = {
+      dingtalk: {
+        clientId: 'cid-1',
+        clientSecret: 'csec-1',
+        syncMode: 'stream',
+        processCodes: [],
+        approverUserId: 'u-after-sale',
+        onlyMyPendingTask: true,
+      },
+    };
+    const client = new dtMod.DingTalkStreamClient({
+      getConfig: () => cfgObj,
+      saveConfig: () => {},
+      getTasks: () => syncedTasks,
+      onIncomingOaTask: (parsed) => {
+        syncedTasks.push(parsed);
+        return parsed;
+      },
+      apiBase: `http://127.0.0.1:${mockPort}`,
+      oapiBase: `http://127.0.0.1:${mockPort}`,
+    });
+
+    // 2a. 未配 processCodes 时直接跳过，不拉入任何单
+    const noCfgSync = await client.syncInstanceById('inst-after-sale');
+    assert.equal(noCfgSync.reason, 'no_process_code_configured');
+    assert.equal(syncedTasks.length, 0);
+
+    // 2b. 配置仅允许售后工单 PROC-AFTER-SALE 后：人事请假单即使在详情或无 processCode 的 Stream 事件中也必被拦截
+    cfgObj.dingtalk.processCodes = ['PROC-AFTER-SALE'];
+    const hrSync = await client.syncInstanceById('inst-hr-leave');
+    assert.equal(hrSync.action, 'skipped');
+    assert.equal(hrSync.reason, 'process_code_not_allowed');
+    assert.equal(syncedTasks.length, 0);
+
+    await client.handleMessage(
+      { send: () => {} },
+      JSON.stringify({
+        type: 'EVENT',
+        headers: { messageId: 'm-hr', eventType: 'bpms_instance_change' },
+        data: JSON.stringify({ processInstanceId: 'inst-hr-leave' }),
+      })
+    );
+    assert.equal(syncedTasks.length, 0);
+
+    // 2c. 普通机器人文本消息也不再无过滤建单
+    await client.handleMessage(
+      { send: () => {} },
+      JSON.stringify({
+        type: 'CALLBACK',
+        headers: { messageId: 'm-bot' },
+        data: JSON.stringify({ text: { content: '随便发句话不能变成工单' }, senderNick: '路人' }),
+      })
+    );
+    assert.equal(syncedTasks.length, 0);
+
+    // 2d. 匹配白名单 PROC-AFTER-SALE 的售后工单正常放行入库
+    await client.handleMessage(
+      { send: () => {} },
+      JSON.stringify({
+        type: 'EVENT',
+        headers: { messageId: 'm-ok', eventType: 'bpms_instance_change' },
+        data: JSON.stringify({ processInstanceId: 'inst-after-sale' }),
+      })
+    );
+    assert.equal(syncedTasks.length, 1);
+    assert.equal(syncedTasks[0].processCode, 'PROC-AFTER-SALE');
+  } finally {
+    if (srv) await srv.stop();
+    await new Promise((r) => mockServer.close(r));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

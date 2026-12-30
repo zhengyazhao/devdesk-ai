@@ -645,7 +645,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, ...result });
     }
 
-    // 钉钉 Stream 连接 / 断开 / OA 同步 / 模板查询 / 手机号查 userId / 团队配置导入导出
+    // 钉钉 Stream 连接 / 断开 / OA 同步 / 手机号查 userId / 团队配置导入导出（仅按显式配置的 ProcessCode 白名单拉单，不扫描全企业模板目录）
     if (method === 'POST' && pathname === '/api/dingtalk/connect') {
       const r = await dingtalkClient.connect();
       return json(res, r.ok ? 200 : 400, r);
@@ -661,11 +661,6 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         return json(res, 400, { ok: false, error: err.message || '钉钉同步失败', errors: [err.message || '钉钉同步失败'] });
       }
-    }
-    if (method === 'POST' && pathname === '/api/dingtalk/templates') {
-      const body = await readBody(req);
-      const templates = await dingtalkClient.listTemplates(body.userId || '');
-      return json(res, 200, { ok: true, templates });
     }
     if (method === 'POST' && pathname === '/api/dingtalk/lookup-user') {
       const body = await readBody(req);
@@ -1118,6 +1113,9 @@ const server = http.createServer(async (req, res) => {
         config.azure.team = body.azure.team.trim();
       }
       saveConfig(config);
+      if (body.dingtalk && dingtalkClient.getStatus().connected && (config.dingtalk.processCodes || []).length === 0) {
+        dingtalkClient.disconnect();
+      }
       if (body.azure) {
         clearSprintIfAzureContextChanged();
       }
