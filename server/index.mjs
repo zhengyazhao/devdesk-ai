@@ -33,7 +33,7 @@ import {
 } from './azure.mjs';
 import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
 import { isModelCompatibleWithEngine, isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
-import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
+import { getRunnerConcurrencyState, cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
 import { checkForAppUpdate, downloadLatestUpdateDmg, getCurrentAppVersion } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -580,7 +580,8 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     if (method === 'GET' && pathname === '/api/health') {
-      return json(res, 200, { ok: true, pid: process.pid, port: PORT, version: getCurrentAppVersion() });
+      const { activeCount, queuedCount } = getRunnerConcurrencyState();
+      return json(res, 200, { ok: true, pid: process.pid, port: PORT, version: getCurrentAppVersion(), busy: activeCount + queuedCount > 0 });
     }
 
     // 钉钉 OAuth2 浏览器扫码回调（由浏览器跨站顶层导航触发，强制通过单次加密 state 令牌防重放与防登录 CSRF）
@@ -1833,3 +1834,9 @@ function gracefulShutdown(signal) {
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+// Sparkle requests shutdown only after staging the update. Never interrupt a run.
+process.on('SIGUSR2', () => {
+  const { activeCount, queuedCount } = getRunnerConcurrencyState();
+  if (!activeCount && !queuedCount) gracefulShutdown('SIGUSR2');
+});

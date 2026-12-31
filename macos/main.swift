@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private enum ServerHealth {
         case healthyMatching
         case staleDevDesk(pid: Int32, version: String)
@@ -18,7 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private lazy var serverPort: Int = Self.resolveConfiguredPort()
     private var serverURL: URL { URL(string: "http://127.0.0.1:\(serverPort)")! }
     private var healthURL: URL { URL(string: "http://127.0.0.1:\(serverPort)/api/health")! }
-    private var pendingMenuUpdateCheck = false
+    private var update: DesktopUpdate?
+    private var checking = false
+    private var restart = false
+    private var installing = false
     private var bundleVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0.0"
@@ -48,6 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         setupStatusBar()
         setupWindow()
         ensureServerAndLoad()
+        checkUpdates(manual: false)
+        Timer.scheduledTimer(withTimeInterval: 43200, repeats: true) { [weak self] _ in
+            self?.checkUpdates(manual: false)
+        }
     }
 
     // 注册标准 macOS 菜单栏，修复 WKWebView 内 ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z 失效
@@ -152,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
+        config.userContentController.add(self, name: "checkForUpdates")
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.uiDelegate = self
         wv.navigationDelegate = self
@@ -251,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         return nil
     }
 
-    private func checkServerHealth(allowAnyVersion: Bool = false, completion: @escaping (ServerHealth) -> Void) {
+    private func checkServerHealth(completion: @escaping (ServerHealth) -> Void) {
         var req = URLRequest(url: healthURL)
         req.timeoutInterval = 1.0
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
@@ -272,7 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                 return
             }
             let runningVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if allowAnyVersion || runningVer == self.bundleVersion {
+            if runningVer == self.bundleVersion {
                 if self.serverProcess == nil && pid > 1 {
                     self.adoptedServerPid = Int32(pid)
                 }
@@ -377,6 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
               请按以下步骤排查：<br/>
               1. 确认本机已安装 <strong>Node.js 20+</strong>（终端执行 <code>node -v</code> 检查）；<br/>
               2. 若未安装，可用 Homebrew 安装：<code>brew install node</code>；<br/>
+              更新后无法启动时，可从 ~/Library/Application Support/DevDesk AI/Recovery 恢复上个版本。<br/>
               3. 确认本机 <code>\(serverPort)</code> 端口未被其他程序占用。
             </div>
             <button onclick="window.location.href='http://127.0.0.1:\(serverPort)'">重新连接</button>
@@ -394,7 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             showStartupErrorPage(reason: "后台 Node.js 服务未能成功启动或响应超时（端口 \(serverPort)）。")
             return
         }
-        checkServerHealth(allowAnyVersion: true) { [weak self] status in
+        checkServerHealth() { [weak self] status in
             guard let self = self else { return }
             switch status {
             case .healthyMatching:
@@ -470,35 +479,191 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         decisionHandler(.allow)
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard pendingMenuUpdateCheck, isInternalServerURL(webView.url) else {
-            return
-        }
-        pendingMenuUpdateCheck = false
-        webView.evaluateJavaScript(
-            "if (typeof window.__devdeskTriggerUpdateCheck === 'function') { window.__devdeskTriggerUpdateCheck(); }",
-            completionHandler: nil
-        )
-    }
-
     @objc private func showMainWindow() {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "checkForUpdates", message.frameInfo.isMainFrame,
+              isInternalServerURL(message.frameInfo.request.url) else { return }
+        checkForUpdatesFromMenu()
+    }
+
     @objc private func checkForUpdatesFromMenu() {
         showMainWindow()
-        guard let wv = webView, isInternalServerURL(wv.url) else {
-            pendingMenuUpdateCheck = true
+        checkUpdates(manual: true)
+    }
+
+    private func notice(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.runModal()
+    }
+
+    private func checkUpdates(manual: Bool) {
+        if installing { return }
+        if let update = update {
+            if manual { promptToInstall(update) }
             return
         }
-        wv.evaluateJavaScript(
-            "typeof window.__devdeskTriggerUpdateCheck === 'function' ? (window.__devdeskTriggerUpdateCheck(), true) : false"
-        ) { [weak self] result, error in
-            guard let self = self else { return }
-            let handled = (result as? Bool) == true && error == nil
-            if !handled {
-                self.pendingMenuUpdateCheck = true
+        if checking {
+            if manual { notice("正在检查、下载并验证更新，请稍后再试。") }
+            return
+        }
+        checking = true
+        let current = bundleVersion
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result<DesktopUpdate?, Error> {
+                let candidate = try DesktopUpdate()
+                return try candidate.download(after: current) ? candidate : nil
+            }
+            DispatchQueue.main.async {
+                self.checking = false
+                switch result {
+                case .success(let candidate?):
+                    self.update = candidate
+                    self.promptToInstall(candidate)
+                case .success(nil):
+                    if manual { self.notice("当前已是最新版本 v\(current)") }
+                case .failure:
+                    if manual { self.notice("未能下载或验证更新，已保留当前版本。请稍后再试。") }
+                }
+            }
+        }
+    }
+
+    private func promptToInstall(_ candidate: DesktopUpdate) {
+        guard let window = window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "DevDesk AI v\(candidate.version) 已准备就绪"
+        alert.informativeText = "请先保存编辑内容。选择稍后，将在下次正常退出时安装。"
+        alert.addButton(withTitle: "重启并更新")
+        alert.addButton(withTitle: "稍后")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn {
+                self.beginInstallation(restart: true)
+            }
+        }
+    }
+
+    private func cancelUpdate(_ message: String) {
+        restart = false
+        window?.ignoresMouseEvents = false
+        webView?.isHidden = false
+        window?.title = "DevDesk AI"
+        installing = false
+        showMainWindow()
+        let alert = NSAlert()
+        alert.messageText = "已暂缓更新"
+        alert.informativeText = message
+        alert.runModal()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard update != nil else { return .terminateNow }
+        beginInstallation(restart: false)
+        return .terminateCancel
+    }
+
+    // Never enter NSApplication's nested termination loop from a sheet callback.
+    private func beginInstallation(restart: Bool) {
+        guard !installing else { return }
+        installing = true
+        self.restart = restart
+        DispatchQueue.main.async {
+            self.webView?.evaluateJavaScript("Boolean(window.__devdeskHasEdits?.())") { value, error in
+                if error != nil || value as? Bool != false {
+                    let alert = NSAlert()
+                    alert.messageText = "可能有未保存的内容，仍要退出并更新吗？"
+                    alert.addButton(withTitle: "返回检查")
+                    alert.addButton(withTitle: "继续更新")
+                    if alert.runModal() != .alertSecondButtonReturn {
+                        self.restart = false
+                        self.installing = false
+                        return
+                    }
+                }
+                self.prepareForUpdate()
+            }
+        }
+    }
+
+    private func prepareForUpdate() {
+        guard let update = update else { cancelUpdate("更新已失效，请重新检查。"); return }
+        if adoptedServerPid > 1 {
+            cancelUpdate("请先退出正在共享本地服务的其他实例，再重试。")
+            return
+        }
+        window?.ignoresMouseEvents = true
+        webView?.isHidden = true
+        window?.title = "正在验证并安装更新…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try update.stage()
+                DispatchQueue.main.async { self.stopForUpdate() }
+            } catch {
+                DispatchQueue.main.async {
+                    self.update = nil
+                    self.cancelUpdate("安装准备失败，已保留当前版本。请确认应用已移至可写的应用程序目录，且磁盘空间充足。")
+                }
+            }
+        }
+    }
+
+    private func stopForUpdate() {
+        guard let process = serverProcess, process.isRunning else { finishUpdate(); return }
+        guard kill(process.processIdentifier, SIGUSR2) == 0 else {
+            cancelUpdate("无法通知本地服务安全退出。")
+            return
+        }
+        waitForShutdown(process, attempts: 30)
+    }
+
+    private func finishUpdate() {
+        guard let update = update else { return }
+        do {
+            try update.swap()
+        } catch {
+            ensureServerAndLoad()
+            cancelUpdate("应用替换失败，已保留当前版本。")
+            return
+        }
+        if !restart {
+            update.cleanup()
+            self.update = nil
+            NSApp.terminate(nil)
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { app, _ in
+            DispatchQueue.main.async {
+                if app == nil {
+                    do {
+                        try update.swap()
+                        self.ensureServerAndLoad()
+                        self.cancelUpdate("新版无法启动，已恢复原版本。")
+                    } catch {
+                        self.cancelUpdate("无法启动，请从 ~/Library/Application Support/DevDesk AI/Recovery 恢复旧版。")
+                    }
+                } else {
+                    update.cleanup()
+                    self.update = nil
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    private func waitForShutdown(_ process: Process, attempts: Int) {
+        if !process.isRunning {
+            finishUpdate()
+        } else if attempts == 0 {
+            cancelUpdate("本地服务仍在运行。请等待 AI 任务和排队任务完成后，再从菜单检查更新。")
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                self.waitForShutdown(process, attempts: attempts - 1)
             }
         }
     }
@@ -508,11 +673,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     @objc private func quitApp() {
-        if let proc = serverProcess, proc.isRunning {
-            proc.terminate()
-        } else if adoptedServerPid > 1 {
-            _ = kill(adoptedServerPid, SIGTERM)
-        }
         NSApp.terminate(nil)
     }
 }

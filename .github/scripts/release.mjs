@@ -7,6 +7,8 @@ const { version } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const tag = `v${version}`;
 const dmgName = `DevDesk-AI-${version}.dmg`;
 const dmg = `dist/${dmgName}`;
+const feed = 'dist/update.json';
+const proof = 'dist/provenance.json';
 const notes = 'dist/release-notes.md';
 const stableTag = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const read = (cmd, ...args) => execFileSync(cmd, args, { encoding: 'utf8' }).trim();
@@ -25,8 +27,8 @@ function shouldRelease() {
     const release = JSON.parse(line);
     const existing = release.tag_name;
     if (existing === tag) {
-      if (release.draft || release.prerelease || !release.assets.includes(dmgName)) {
-        throw new Error(`${tag} 已存在但不是完整正式版，请检查发布状态及 DMG`);
+      if (release.draft || release.prerelease || !release.assets.includes(dmgName) || !release.assets.includes('update.json') || !release.assets.includes('provenance.json')) {
+        throw new Error(`${tag} 已存在但不是完整正式版，请检查发布状态、DMG 和构建证明`);
       }
       return false;
     }
@@ -73,11 +75,12 @@ switch (process.argv[2]) {
     run('lipo', 'DevDesk AI.app/Contents/MacOS/DevDeskAI', '-verify_arch', 'arm64', 'x86_64');
     run('hdiutil', 'verify', dmg);
     fs.writeFileSync(notes, releaseNotes());
+    fs.writeFileSync(feed, JSON.stringify({ version }));
     break;
   case 'publish':
     // 构建期间可能已有其他人发布，上传前复查版本与本次提交。
     if (shouldRelease()) {
-      run('gh', 'release', 'create', tag, dmg, '--repo', GITHUB_REPOSITORY, '--target', GITHUB_SHA,
+      run('gh', 'release', 'create', tag, dmg, feed, proof, '--repo', GITHUB_REPOSITORY, '--target', GITHUB_SHA,
         '--title', `DevDesk AI ${tag}`, '--notes-file', notes, '--latest');
     }
     break;

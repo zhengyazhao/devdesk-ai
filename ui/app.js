@@ -3738,7 +3738,19 @@
     }
   }
 
+  window.__devdeskHasEdits = () => Boolean(
+    state.settingsDirty || state.settingsSheet ||
+    Object.values(state.convInputDrafts).some(Boolean) ||
+    Object.keys(state.constraintDrafts).length || Object.keys(state.planDrafts).length ||
+    document.querySelector('dialog[open], [contenteditable="true"]:focus')
+  );
+
   async function checkAppUpdate(manual = false) {
+    const native = window.webkit?.messageHandlers?.checkForUpdates;
+    if (native) {
+      if (manual) native.postMessage(null);
+      return;
+    }
     if (state.updateChecking) {
       if (manual) state.pendingManualUpdateToast = true;
       return;
