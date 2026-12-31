@@ -2091,7 +2091,7 @@
     const colDone = filtered.filter((t) => t.status === 'plan_ready' || t.status === 'pending_review');
 
     const dtConnected = Boolean(state.dingtalkStatus?.connected);
-    const syncText = dtConnected ? (state.config?.dingtalk?.syncMode === 'polling' ? '已同步 · 轮询中' : '已同步') : '未连接钉钉';
+    const syncText = state.dingtalkStatus?.loggedIn && state.config?.dingtalk?.syncMode === 'manual' ? '已登录 · 手动同步' : dtConnected ? (state.config?.dingtalk?.syncMode === 'polling' ? '已同步 · 轮询中' : '已同步') : '未连接钉钉';
     const syncDot = dtConnected ? 'dot-green' : 'dot-gray';
 
     const cardHtml = (t, colKey) => {
@@ -2923,6 +2923,23 @@
     return `<span class="dt-tag-new">${task.inboxArchive ? '待办已结束' : '新单'}</span>`;
   }
 
+  function usageText(usage, full = false) {
+    if (!usage || usage.error) return usage?.error || '读取本机用量中';
+    const {used, limit, remaining, counts, month} = usage;
+    const label = '今日 API ' + used + '/' + limit + (remaining ? ' · 余 ' + remaining : ' · 零点恢复');
+    if (!full) return label;
+    return label + ' · 本月 ' + month + ' 次 · 今日列表 ' + (counts.list || 0) + '，详情 ' + (counts.detail || 0)
+      + '，登录 ' + (counts.auth || 0) + '，通讯录 ' + (counts.contact || 0) + '，连接 ' + (counts.stream || 0);
+  }
+
+  function showUsage(usage) {
+    state.dingtalkStatus.usage = usage;
+    document.querySelectorAll('[data-dt-usage]').forEach(el => {
+      el.textContent = usageText(usage, el.dataset.dtUsage === 'full');
+      el.classList.toggle('low', usage.remaining <= 5);
+    });
+  }
+
   function renderDingTalkPage() {
     const verifying = state.tasks.filter(t => t.source === 'dingtalk' && t.verifyOA).length;
     const allDt = state.tasks.filter(t => t.source === 'dingtalk' && !t.verifyOA &&
@@ -2965,6 +2982,7 @@
             </div>
           </div>
           <div class="dt-row-actions">
+            ${t.externalId && state.dingtalkStatus.loggedIn ? '<button class="kanban-btn" data-dt-refresh="' + esc(t.id) + '" type="button">刷新</button>' : ''}
             ${t.inInbox
               ? `<button class="kanban-btn" data-dt-go="${esc(t.id)}" type="button">去待办 →</button>`
               : `<button class="kanban-btn primary" data-dt-add="${esc(t.id)}" type="button">+ 加入待办</button>`}
@@ -3040,13 +3058,14 @@
           <div class="inbox-header-left">
             <h1 class="inbox-header-title">钉钉收件箱</h1>
             <span class="inbox-header-sep">|</span>
-            <span class="inbox-header-sub">${allDt.length} 条未归档工单（只读浏览，需处理的点「加入待办」）</span>
+            <span class="inbox-header-sub">${allDt.length} 条未归档工单${dtSt.lastSyncAt ? ' · 上次同步 ' + esc(relTime(dtSt.lastSyncAt)) : ''}</span>
           </div>
           <div class="inbox-header-right" style="display:inline-flex;align-items:center;gap:10px">
             <button class="dt-login-status-chip ${isDtLoggedIn ? 'is-ok' : 'is-off'}" id="dtHeaderAccountBtn" type="button" title="点击打开钉钉账号与接入设置">
               <span class="status-dot ${isDtLoggedIn ? 'dot-green' : 'dot-gray'}"></span>
               <span>${isDtLoggedIn ? `已登录：${esc(dtCfg.approverUserName || dtCfg.approverUserId)}` : (hasTeamCreds ? '待登录个人账号' : '未登录钉钉')}</span>
             </button>
+            <span class="dt-usage ${dtSt.usage?.remaining <= 5 ? 'low' : ''}" data-dt-usage title="本机发出的钉钉 API 请求，按北京时间重置">${esc(usageText(dtSt.usage))}</span>
             <button class="mini-action" id="syncDtPageBtn" type="button" ${!isDtLoggedIn ? 'disabled title="请先完成钉钉登录验证"' : ''}>同步 OA</button>
           </div>
         </header>
@@ -3150,7 +3169,7 @@
       syncBtn.textContent = '同步中';
       try {
         const r = await api('/api/dingtalk/sync', { method: 'POST' });
-        toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
+        toast(r.message || `OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
         await loadState(true);
       } catch (err) {
         toast(err.message, 'error');
@@ -3173,6 +3192,7 @@
       const id = row.dataset.dtRow;
       row.addEventListener('click', () => openDrawer(id, 'dingtalk'));
       row.addEventListener('keydown', (e) => {
+        if (e.target !== row) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           openDrawer(id, 'dingtalk');
@@ -3180,6 +3200,18 @@
       });
     });
 
+    els.detailPane.querySelectorAll('[data-dt-refresh]').forEach(btn => {
+      btn.onclick = async e => {
+        e.stopPropagation();
+        btn.disabled = true;
+        try {
+          await api('/api/dingtalk/sync', {method:'POST', body:JSON.stringify({taskId:btn.dataset.dtRefresh})});
+          await loadState(true);
+          toast('已复查此工单');
+        } catch (err) { toast(err.message, 'error'); }
+        finally { btn.disabled = false; }
+      };
+    });
     els.detailPane.querySelectorAll('[data-dt-add]').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
@@ -4084,7 +4116,7 @@
     const dt = cfg.dingtalk || {};
     const st = state.dingtalkStatus || {};
     const connected = Boolean(st.connected);
-    const isPolling = (dt.syncMode || 'polling') === 'polling';
+    const isPolling = dt.syncMode === 'polling';
     const hasTeamCreds = Boolean(
       st.hasTeamCredentials ||
       (dt.clientId && dt.hasSecret && Array.isArray(dt.processCodes) && dt.processCodes.length > 0)
@@ -4095,7 +4127,7 @@
       const syncPart = dt.lastSyncAt ? `<span class="mac-sep">·</span>上次同步 ${esc(relTime(dt.lastSyncAt))}` : '';
       return {
         sub: `${esc(who)}${syncPart}`,
-        statusText: connected ? (isPolling ? '已登录 · 轮询中' : '已登录') : '已登录',
+        statusText: dt.syncMode === 'manual' ? '节省模式 · 手动同步' : connected ? (isPolling ? '已登录 · 轮询中' : '已登录') : '已登录',
         statusOff: false,
       };
     }
@@ -4456,7 +4488,7 @@
     const cfg = state.config || { dingtalk: {} };
     const dt = cfg.dingtalk || {};
     const st = state.dingtalkStatus || {};
-    const isPolling = (dt.syncMode || 'polling') === 'polling';
+    const isPolling = dt.syncMode === 'polling';
     const hasTeamCreds = Boolean(
       st.hasTeamCredentials ||
       (dt.clientId && dt.hasSecret && Array.isArray(dt.processCodes) && dt.processCodes.length > 0)
@@ -4466,7 +4498,7 @@
       ? `${dt.approverUserName}（${dt.approverUserId}）`
       : (dt.approverUserId || '');
     const statusLabel = isLoggedIn
-      ? `已登录：${whoLabel}${st.connected ? (isPolling ? ' · 轮询中' : ' · Stream 纯推送已连接（0 轮询）') : ' · 已暂停同步'}`
+      ? `已登录：${whoLabel}${dt.syncMode === 'manual' ? ' · 手动同步' : st.connected ? (isPolling ? ' · 轮询中' : ' · Stream 纯推送已连接（0 轮询）') : ' · 已暂停同步'}`
       : (st.oauthInProgress
         ? '等待浏览器完成钉钉扫码授权…'
         : (hasTeamCreds ? '团队凭证已就绪，请绑定你的钉钉账号' : '尚未登录（请先粘贴团队接入码）'));
@@ -4485,7 +4517,7 @@
             <span class="status-pill-text">${esc(statusLabel)}</span>
           </span>
           <div class="mac-auth-actions">
-            ${!st.connected ? `<button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">恢复轮询</button>` : ''}
+            ${!st.connected && dt.syncMode !== 'manual' ? `<button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">恢复同步</button>` : ''}
             <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步</button>
             <button class="btn btn-danger btn-sm" id="dtLogoutBtn" type="button">退出</button>
           </div>
@@ -4532,7 +4564,31 @@
         </div>
       `}
 
-      <details class="dt-admin-details" id="dtAdminDetails" ${state.dtAdminOpen ? 'open' : ''}>
+      <section class="dt-budget">
+        <strong>同步与本机用量</strong>
+        <span class="dt-usage">节省模式只在手动同步时查找新单，已有工单可单独刷新。定时轮询和 Stream 保存后自动启用。</span>
+        <div class="dt-usage ${st.usage?.remaining <= 5 ? 'low' : ''}" data-dt-usage="full">${esc(usageText(st.usage,true))}</div>
+        <div class="form-grid">
+          <label class="field">同步方式
+            <select id="dtSyncMode">
+              <option value="manual" ${dt.syncMode === 'manual' ? 'selected' : ''}>节省模式 · 仅手动同步</option>
+              <option value="polling" ${isPolling ? 'selected' : ''}>自定义 · 定时轮询</option>
+              <option value="stream" ${dt.syncMode === 'stream' ? 'selected' : ''}>Stream · 仅限专用应用</option>
+            </select>
+          </label>
+          <label class="field">每天最多请求次数
+            <input type="number" min="1" max="10000" id="dtDailyLimit" value="${Number(dt.dailyLimit || 50)}" />
+          </label>
+          <label class="field" id="dtIntervalField">轮询间隔（秒）
+            <input type="number" min="30" max="86400" id="dtPollSeconds" value="${Number(dt.pollIntervalSec || 1800)}" />
+          </label>
+        </div>
+        <div class="dt-budget-foot">
+          <span>北京时间零点恢复。含登录和失败请求，与钉钉付费统计可能不同。</span>
+          <button class="btn btn-secondary btn-sm" id="saveDtBudget" type="button">保存同步设置</button>
+        </div>
+      </section>
+      <details class="dt-admin-details" id="dtAdminDetails"  ${state.dtAdminOpen ? 'open' : ''}>
         <summary>管理员：手动配置企业应用凭证 / 导出团队接入码</summary>
         <div class="dt-admin-body">
           <div class="form-grid">
@@ -4542,13 +4598,6 @@
               <label>指定工单模板 ProcessCode（必填白名单，多个用逗号分隔）</label>
               <input id="dtProcessCodes" value="${esc((dt.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX-XXXX" />
               <div style="margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--text-subtle)">在钉钉管理后台打开目标售后工单表单页，复制地址栏中的 <code style="font-family:var(--mono)">PROC-XXXX</code> 填入；仅同步此处配置的模板。</div>
-            </div>
-            <div class="field" style="grid-column:1 / -1">
-              <label>同步方式</label>
-              <select id="dtSyncMode">
-                <option value="polling" ${isPolling ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
-                <option value="stream" ${dt.syncMode === 'stream' ? 'selected' : ''}>Stream 纯实时推送（0 定时轮询 · 省 99% API 额度，仅限新建专用应用）</option>
-              </select>
             </div>
             <div class="field" style="grid-column:1 / -1">
               <label>你的个人钉钉 UserID（管理员自用可选）</label>
@@ -4563,7 +4612,6 @@
           </div>
           <div class="check-row">
             <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${dt.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单</label>
-            <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${dt.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
           </div>
           <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <button class="btn btn-secondary btn-sm" id="dtInlineExportBtn" type="button">复制团队接入码</button>
@@ -4580,6 +4628,32 @@
     const cfg = state.config || { dingtalk: {} };
 
     card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
+    const mode = card.querySelector('#dtSyncMode');
+    const limit = card.querySelector('#dtDailyLimit');
+    const interval = card.querySelector('#dtPollSeconds');
+    const applyMode = () => {
+      limit.disabled = mode.value === 'manual';
+      if (limit.disabled) limit.value = 50;
+      card.querySelector('#dtIntervalField').style.display = mode.value === 'polling' ? '' : 'none';
+    };
+    mode.onchange = applyMode;
+    applyMode();
+    const saveBudget = card.querySelector('#saveDtBudget');
+    saveBudget.onclick = async () => {
+      if (!limit.value || !limit.reportValidity() || (mode.value === 'polling' && (!interval.value || !interval.reportValidity()))) {
+        return toast('请检查每日额度和同步间隔', 'error');
+      }
+      saveBudget.disabled = true;
+      try {
+        const dingtalk = {syncMode:mode.value, dailyLimit:Number(limit.value), autoConnect:mode.value !== 'manual'};
+        if (mode.value === 'polling') dingtalk.pollIntervalSec = Number(interval.value);
+        await api('/api/config', {method:'PUT', body:JSON.stringify({dingtalk})});
+        state.settingsDirty = false;
+        await loadState(true, {forceSettingsRender:true});
+        toast('已保存同步设置，今日用量保持不变');
+      } catch (err) { toast(err.message,'error'); }
+      finally { saveBudget.disabled = false; }
+    };
     const adminDetails = document.getElementById('dtAdminDetails');
     if (adminDetails) {
       adminDetails.addEventListener('toggle', () => {
@@ -4680,11 +4754,9 @@
       return {
         clientId: document.getElementById('dtClientId')?.value.trim() || '',
         clientSecret: document.getElementById('dtClientSecret')?.value.trim() || '',
-        syncMode: document.getElementById('dtSyncMode')?.value || 'polling',
         approverUserId: document.getElementById('dtApproverUserId')?.value.trim() || '',
         processCodes,
         onlyMyPendingTask: document.getElementById('dtOnlyMine') ? document.getElementById('dtOnlyMine').checked : true,
-        autoConnect: document.getElementById('dtAutoConnect') ? document.getElementById('dtAutoConnect').checked : false,
       };
     };
 
@@ -4781,7 +4853,7 @@
         syncBtn.textContent = '同步中';
         try {
           const r = await api('/api/dingtalk/sync', { method: 'POST' });
-          toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
+          toast(r.message || `OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
           await loadState(true, { forceSettingsRender: true });
         } catch (err) {
           toast(err.message, 'error');
@@ -4798,7 +4870,7 @@
       connectBtn.onclick = async () => {
         try {
           await api('/api/dingtalk/connect', { method: 'POST' });
-          toast('已恢复只读定时轮询');
+          toast('已恢复同步');
           await loadState(true, { forceSettingsRender: true });
         } catch (err) {
           toast(err.message, 'error');
@@ -5688,12 +5760,15 @@
         // ignore
       }
     });
+    es.addEventListener('dingtalk:usage', e => showUsage(JSON.parse(e.data)));
     es.addEventListener('dingtalk:status', (e) => {
       try {
         const nextDt = JSON.parse(e.data);
         const wasLoggedIn = Boolean(state.dingtalkStatus?.loggedIn);
         const wasOauthPending = Boolean(state.dingtalkStatus?.oauthInProgress);
         state.dingtalkStatus = nextDt;
+        if (nextDt.usage) showUsage(nextDt.usage);
+        if (state.config?.dingtalk) state.config.dingtalk.lastSyncAt = nextDt.lastSyncAt;
         if (state.config?.dingtalk) {
           if (nextDt.approverUserId !== undefined) state.config.dingtalk.approverUserId = nextDt.approverUserId;
           if (nextDt.approverUserName !== undefined) state.config.dingtalk.approverUserName = nextDt.approverUserName;
@@ -5742,7 +5817,7 @@
           const pill = els.detailPane.querySelector('.sync-pill');
           if (pill) {
             const dtConnected = Boolean(state.dingtalkStatus?.connected);
-            const syncText = dtConnected ? (state.config?.dingtalk?.syncMode === 'polling' ? '已同步 · 轮询中' : '已同步') : '未连接钉钉';
+            const syncText = state.dingtalkStatus?.loggedIn && state.config?.dingtalk?.syncMode === 'manual' ? '已登录 · 手动同步' : dtConnected ? (state.config?.dingtalk?.syncMode === 'polling' ? '已同步 · 轮询中' : '已同步') : '未连接钉钉';
             pill.innerHTML = `<span class="status-dot ${dtConnected ? 'dot-green' : 'dot-gray'}"></span>${esc(syncText)}`;
           }
         }

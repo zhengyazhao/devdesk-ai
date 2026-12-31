@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { detectHighRisk } from './store.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { RequestBudget } from './dingtalk-budget.mjs';
+import { atomicWriteJson, detectHighRisk } from './store.mjs';
 import { notifyMacOS } from './runner.mjs';
 
 function formatFieldValue(val) {
@@ -176,6 +179,8 @@ export function decodeTeamBundle(raw) {
 export class DingTalkStreamClient {
   constructor({
     getConfig,
+    dataDir,
+    now = Date.now,
     saveConfig,
     getTasks,
     onIncomingOaTask,
@@ -190,6 +195,10 @@ export class DingTalkStreamClient {
     loginBase = 'https://login.dingtalk.com',
   }) {
     this.getConfig = getConfig;
+    this.now = now;
+    this.budget = new RequestBudget(dataDir, () => getConfig().dingtalk, now);
+    this.progressFile = dataDir && path.join(dataDir, 'dingtalk-progress.json');
+    this.inflight = new Map();
     this.saveConfig = saveConfig;
     this.getTasks = getTasks || (() => []);
     this.onIncomingOaTask = onIncomingOaTask || onIncomingTicket;
@@ -217,19 +226,18 @@ export class DingTalkStreamClient {
     this.tokenCache = { token: '', expiresAt: 0, key: '' };
     this.userNameCache = new Map();
     this.activeConnToken = null;
-    this.approverUidCacheKey = '';
-    this.nonMineSkipUntil = new Map();
   }
 
   // 作废任何在途扫码或握手校验请求，并按需断开现有轮询/长连接
   invalidateAuthSession({ disconnect = true } = {}) {
     this.authEpoch += 1;
     this.oauthPending = null;
+    this.userNameCache.clear();
     const hasActiveConn = Boolean(
       this.pollTimer ||
       this.reconnectTimer ||
       this.ws ||
-      ['只读轮询中', '已连接', '连接中', '重连中'].includes(this.status)
+      ['手动同步', '只读轮询中', '已连接', '连接中', '重连中'].includes(this.status)
     );
     if (disconnect && hasActiveConn) {
       this.disconnect();
@@ -241,14 +249,14 @@ export class DingTalkStreamClient {
   getStatus() {
     const cfg = this.getConfig();
     const dt = cfg.dingtalk || {};
-    const mode = dt.syncMode === 'stream' ? 'stream' : 'polling';
+    const mode = dt.syncMode || 'manual';
     const hasTeamCredentials = Boolean(
       dt.clientId &&
       dt.clientSecret &&
       Array.isArray(dt.processCodes) &&
       dt.processCodes.some((s) => String(s || '').trim())
     );
-    const connected = this.status === '已连接' || this.status === '只读轮询中';
+    const connected = this.status === '手动同步' || this.status === '已连接' || this.status === '只读轮询中';
     const loggedIn = Boolean(hasTeamCredentials && dt.approverUserId && dt.verifiedAt);
     const oauthInProgress = Boolean(this.oauthPending && Date.now() < this.oauthPending.expiresAt);
     return {
@@ -262,6 +270,7 @@ export class DingTalkStreamClient {
       verifiedAt: dt.verifiedAt || null,
       verifyError: dt.verifyError || '',
       oauthInProgress,
+      usage: this.budget.status(),
       pollingActive: Boolean(this.pollTimer),
       syncing: this.syncing,
       lastError: this.lastError,
@@ -276,6 +285,12 @@ export class DingTalkStreamClient {
     cfg.dingtalk.lastStatus = err ? `${status}：${err}` : status;
     this.saveConfig(cfg);
     this.emit('dingtalk:status', this.getStatus());
+  }
+
+  async request(url, options) {
+    this.budget.reserve(url);
+    this.emit('dingtalk:usage', this.budget.status());
+    return fetch(url, { ...options, redirect:'error' });
   }
 
   async getAccessToken(forceRefresh = false) {
@@ -294,7 +309,7 @@ export class DingTalkStreamClient {
       return this.tokenCache.token;
     }
 
-    const res = await fetch(`${this.apiBase}/v1.0/oauth2/accessToken`, {
+    const res = await this.request(`${this.apiBase}/v1.0/oauth2/accessToken`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ appKey: clientId, appSecret: clientSecret }),
@@ -320,7 +335,7 @@ export class DingTalkStreamClient {
     const clean = String(mobile || '').trim();
     if (!clean) throw new Error('请输入手机号');
     const token = await this.getAccessToken();
-    const res = await fetch(
+    const res = await this.request(
       `${this.oapiBase}/topapi/v2/user/getbymobile?access_token=${encodeURIComponent(token)}`,
       {
         method: 'POST',
@@ -346,7 +361,7 @@ export class DingTalkStreamClient {
     const id = String(userId || '').trim();
     if (!id) throw new Error('请先填写你的钉钉 UserID');
     const token = await this.getAccessToken();
-    const res = await fetch(
+    const res = await this.request(
       `${this.oapiBase}/topapi/v2/user/get?access_token=${encodeURIComponent(token)}`,
       {
         method: 'POST',
@@ -388,12 +403,20 @@ export class DingTalkStreamClient {
   }
 
   // 三步真实握手自检：① 企业应用凭证 → ② 个人账号绑定（支持手机号或 UserID）→ ③ 逐项探测全部指定工单模板只读权限；通过后原子落盘并开启同步
+  checkLoginBudget() {
+    const usage = this.budget.status();
+    if (!usage.remaining) throw Object.assign(
+      new Error(usage.error || '今日钉钉 API 额度已用完，北京时间零点恢复。'),
+      {statusCode:usage.error ? 503 : 429});
+  }
+
   async verifyAndActivate({
     identityInput = '',
     candidateUserId = '',
     candidateUserName = '',
     expectedEpoch = null,
   } = {}) {
+    this.checkLoginBudget();
     let myEpoch;
     if (expectedEpoch !== null) {
       if (this.authEpoch !== expectedEpoch) {
@@ -422,8 +445,9 @@ export class DingTalkStreamClient {
     const snapCodes = (Array.isArray(dt.processCodes) ? dt.processCodes : []).map((s) => String(s).trim()).filter(Boolean);
 
     const recordFail = (message, statusCode = 400) => {
+      if (statusCode === 429 || statusCode === 503) throw Object.assign(new Error(message), {statusCode});
       if (this.authEpoch === myEpoch) {
-        if (this.pollTimer || this.reconnectTimer || this.ws || ['只读轮询中', '已连接', '连接中', '重连中'].includes(this.status)) {
+        if (this.pollTimer || this.reconnectTimer || this.ws || ['手动同步', '只读轮询中', '已连接', '连接中', '重连中'].includes(this.status)) {
           this.disconnect();
         }
         const latestCfg = this.getConfig();
@@ -452,7 +476,7 @@ export class DingTalkStreamClient {
       await this.getAccessToken(true);
     } catch (err) {
       ensureCurrentEpoch();
-      recordFail(`企业应用凭证验证失败：${err.message || '请核对 ClientId 与 ClientSecret'}`, 400);
+      recordFail(`企业应用凭证验证失败：${err.message || '请核对 ClientId 与 ClientSecret'}`, err.statusCode || 400);
     }
     ensureCurrentEpoch();
 
@@ -507,6 +531,7 @@ export class DingTalkStreamClient {
         await this.queryInstanceIds(code, 1);
       } catch (err) {
         ensureCurrentEpoch();
+        if (err.statusCode === 429 || err.statusCode === 503) throw err;
         const rawMsg = String(err.message || '');
         if (/AccessDenied|60011|permission|权限/i.test(rawMsg)) {
           recordFail(`钉钉应用缺少审批实例只读权限（Workflow.Instance.Read，模板 ${code}），请管理员在钉钉后台开通后重试`, 403);
@@ -526,31 +551,23 @@ export class DingTalkStreamClient {
         ensureCurrentEpoch();
       }
       if (!connRes?.ok) {
-        recordFail(connRes?.error || '启动钉钉同步失败', 400);
-      }
-      if (this.approverUidCacheKey !== resolvedUid) {
-        this.nonMineSkipUntil.clear();
-        this.approverUidCacheKey = resolvedUid;
+        recordFail(connRes?.error || '启动钉钉同步失败', connRes?.statusCode || 400);
       }
       const latestCfg = this.getConfig();
       latestCfg.dingtalk.approverUserId = resolvedUid;
       latestCfg.dingtalk.approverUserName = resolvedName;
       latestCfg.dingtalk.verifiedAt = new Date().toISOString();
       latestCfg.dingtalk.verifyError = '';
-      latestCfg.dingtalk.autoConnect = true;
+      latestCfg.dingtalk.autoConnect = latestCfg.dingtalk.syncMode !== 'manual';
       this.saveConfig(latestCfg);
     } else {
       ensureCurrentEpoch();
-      if (this.approverUidCacheKey !== resolvedUid) {
-        this.nonMineSkipUntil.clear();
-        this.approverUidCacheKey = resolvedUid;
-      }
       const latestCfg = this.getConfig();
       latestCfg.dingtalk.approverUserId = resolvedUid;
       latestCfg.dingtalk.approverUserName = resolvedName;
       latestCfg.dingtalk.verifiedAt = new Date().toISOString();
       latestCfg.dingtalk.verifyError = '';
-      latestCfg.dingtalk.autoConnect = true;
+      latestCfg.dingtalk.autoConnect = latestCfg.dingtalk.syncMode !== 'manual';
       this.saveConfig(latestCfg);
       const connRes = await this.connect();
       if (this.authEpoch !== myEpoch) {
@@ -560,7 +577,7 @@ export class DingTalkStreamClient {
         ensureCurrentEpoch();
       }
       if (!connRes?.ok) {
-        recordFail(connRes?.error || '启动钉钉同步失败', 400);
+        recordFail(connRes?.error || '启动钉钉同步失败', connRes?.statusCode || 400);
       }
     }
 
@@ -578,6 +595,7 @@ export class DingTalkStreamClient {
 
   // 启动钉钉官方 OAuth2 浏览器扫码登录（单次 state 防重放，回调至本机 127.0.0.1）
   startOAuthLogin({ redirectUri, openBrowser = true } = {}) {
+    this.checkLoginBudget();
     const cfg = this.getConfig();
     const dt = cfg.dingtalk || {};
     if (!dt.clientId || !dt.clientSecret) {
@@ -670,7 +688,7 @@ export class DingTalkStreamClient {
       const snapClientId = dt.clientId;
       const snapSecret = dt.clientSecret;
 
-      const tokenRes = await fetch(`${this.apiBase}/v1.0/oauth2/userAccessToken`, {
+      const tokenRes = await this.request(`${this.apiBase}/v1.0/oauth2/userAccessToken`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -695,7 +713,7 @@ export class DingTalkStreamClient {
         throw err;
       }
 
-      const meRes = await fetch(`${this.apiBase}/v1.0/contact/users/me`, {
+      const meRes = await this.request(`${this.apiBase}/v1.0/contact/users/me`, {
         headers: {
           'Content-Type': 'application/json',
           'x-acs-dingtalk-access-token': userAccessToken,
@@ -719,7 +737,7 @@ export class DingTalkStreamClient {
 
       const appToken = await this.getAccessToken();
       ensureCallbackEpoch();
-      const uidRes = await fetch(
+      const uidRes = await this.request(
         `${this.oapiBase}/topapi/user/getbyunionid?access_token=${encodeURIComponent(appToken)}`,
         {
           method: 'POST',
@@ -772,7 +790,6 @@ export class DingTalkStreamClient {
     }
     this.status = '未连接';
     this.lastError = '';
-    this.nonMineSkipUntil.clear();
     this.emit('dingtalk:status', this.getStatus());
     return { ok: true, status: this.getStatus() };
   }
@@ -783,7 +800,7 @@ export class DingTalkStreamClient {
     if (this.userNameCache.has(id)) return this.userNameCache.get(id);
     try {
       const token = await this.getAccessToken();
-      const res = await fetch(
+      const res = await this.request(
         `${this.oapiBase}/topapi/v2/user/get?access_token=${encodeURIComponent(token)}`,
         {
           method: 'POST',
@@ -801,57 +818,52 @@ export class DingTalkStreamClient {
   }
 
   async queryInstanceIds(processCode, lookbackDays = 7) {
+    // Login only needs one successful page per template to verify read access.
+    return (await this.instancePage(processCode, this.now() - lookbackDays * 86400000, 0)).ids;
+  }
+
+  async instancePage(processCode, startTime, nextToken) {
     const token = await this.getAccessToken();
-    const days = Math.min(120, Math.max(1, Number(lookbackDays || 7)));
-    const startTime = Date.now() - days * 86_400_000;
-    const allIds = new Set();
-    let nextToken = 0;
-
-    for (let page = 0; page < 3; page += 1) {
-      const res = await fetch(`${this.apiBase}/v1.0/workflow/processes/instanceIds/query`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-acs-dingtalk-access-token': token,
-        },
-        body: JSON.stringify({
-          processCode,
-          startTime,
-          maxResults: 20,
-          nextToken,
-          statuses: ['RUNNING'],
-        }),
-      });
-      const text = await res.text();
-      if (!res.ok) {
-        throw new Error(`查询模板 ${processCode} 实例失败（${res.status}）：${text.slice(0, 160)}`);
-      }
-      let data;
-      try {
-        data = JSON.parse(text || '{}');
-      } catch {
-        throw new Error(`查询模板 ${processCode} 实例返回非合法 JSON：${text.slice(0, 160)}`);
-      }
-      if (!data || typeof data !== 'object' || !Array.isArray(data.result?.list)) {
-        const errHint = data?.code || data?.message ? `${data.code || ''} ${data.message || ''}`.trim() : text.slice(0, 160);
-        throw new Error(`查询模板 ${processCode} 实例返回异常响应：${errHint || '缺少 result.list'}`);
-      }
-      const ids = data.result.list;
-      for (const id of ids) {
-        if (id) allIds.add(String(id));
-      }
-      const next = data.result?.nextToken;
-      if (!next || ids.length < 20) break;
-      nextToken = Number(next);
+    const res = await this.request(`${this.apiBase}/v1.0/workflow/processes/instanceIds/query`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-acs-dingtalk-access-token': token,
+      },
+      body: JSON.stringify({
+        processCode,
+        startTime,
+        maxResults: 20,
+        nextToken,
+        statuses: ['RUNNING'],
+      }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`查询模板 ${processCode} 实例失败（${res.status}）：${text.slice(0, 160)}`);
     }
-
-    return [...allIds];
+    let data;
+    try {
+      data = JSON.parse(text || '{}');
+    } catch {
+      throw new Error(`查询模板 ${processCode} 实例返回非合法 JSON：${text.slice(0, 160)}`);
+    }
+    if (!data || typeof data !== 'object' || !Array.isArray(data.result?.list)) {
+      const errHint = data?.code || data?.message ? `${data.code || ''} ${data.message || ''}`.trim() : text.slice(0, 160);
+      throw new Error(`查询模板 ${processCode} 实例返回异常响应：${errHint || '缺少 result.list'}`);
+    }
+    const ids = data.result.list.filter(Boolean).map(String);
+    const next = Number(data.result.nextToken || 0);
+    if (!Number.isSafeInteger(next) || next < 0 || (next && next === nextToken)) {
+      throw new Error('钉钉列表分页游标异常');
+    }
+    return { ids, next };
   }
 
   async fetchInstanceDetail(processInstanceId) {
     const token = await this.getAccessToken();
     const url = `${this.apiBase}/v1.0/workflow/processInstances?processInstanceId=${encodeURIComponent(processInstanceId)}`;
-    const res = await fetch(url, {
+    const res = await this.request(url, {
       headers: {
         'Content-Type': 'application/json',
         'x-acs-dingtalk-access-token': token,
@@ -931,7 +943,15 @@ export class DingTalkStreamClient {
     };
   }
 
-  async syncInstanceById(processInstanceId, { expectedProcessCode = '', expectedEpoch = null } = {}) {
+  async syncInstanceById(id, options = {}) {
+    const key = this.authEpoch + ':' + id;
+    if (this.inflight.has(key)) return this.inflight.get(key);
+    const work = this.readInstance(id, options).finally(() => this.inflight.delete(key));
+    this.inflight.set(key, work);
+    return work;
+  }
+
+  async readInstance(processInstanceId, { expectedProcessCode = '', expectedEpoch = null } = {}) {
     const id = String(processInstanceId || '').trim();
     if (!id) return { action: 'skipped', reason: 'empty_id' };
 
@@ -954,6 +974,7 @@ export class DingTalkStreamClient {
       return { action: 'skipped', reason: 'process_code_not_allowed' };
     }
 
+    if (existing?.status === 'archived') return { action:'skipped', reason:'already_archived' };
     const detail = await this.fetchInstanceDetail(id);
     if (!isSessionValid()) {
       return { action: 'skipped', reason: 'session_changed' };
@@ -975,7 +996,6 @@ export class DingTalkStreamClient {
 
     // 钉钉原单已撤销：不在待办且未在运行/待审时直接自动归档；待办中或运行/待审中则中止并提示
     if (String(detail.status || '').toUpperCase() === 'TERMINATED') {
-      this.nonMineSkipUntil.delete(id);
       if (!existing) {
         return { action: 'skipped', reason: 'terminated' };
       }
@@ -1068,114 +1088,138 @@ export class DingTalkStreamClient {
 
     // 口径 A：仅当当前审批节点流转到研发负责人（我）才拉入工作台；非本人待办缓存 15 分钟免重复查详情耗额度
     if (parsed.oaStatus !== 'RUNNING' || !parsed.isMyPendingTask) {
-      this.nonMineSkipUntil.set(id, Date.now() + 15 * 60_000);
       return { action: 'skipped', reason: 'not_my_pending_task' };
     }
-    this.nonMineSkipUntil.delete(id);
 
     const created = this.onIncomingOaTask(parsed);
     return { action: 'synced', externalId: id, task: created };
   }
 
+  progress() {
+    const dt = this.getConfig().dingtalk;
+    const scope = crypto.createHash('sha256').update(JSON.stringify([dt.clientId, dt.approverUserId,
+      dt.processCodes, dt.onlyMyPendingTask, dt.lookbackDays])).digest('hex');
+    if (this.checkpoint?.scope === scope) return this.checkpoint;
+    if (this.progressFile && fs.existsSync(this.progressFile)) {
+      const saved = JSON.parse(fs.readFileSync(this.progressFile, 'utf8'));
+      if (saved.scope === scope) return this.checkpoint = saved;
+    }
+    return this.checkpoint = {scope, expires:{}, events:{}, work:null};
+  }
+
+  saveProgress(progress) {
+    if (this.progressFile && this.checkpoint === progress) atomicWriteJson(this.progressFile, progress);
+  }
+
   async syncAllTemplates({ skipCachedNonMine = false } = {}) {
-    if (this.syncing) {
-      return { ok: true, skipped: 0, synced: 0, updated: 0, archived: 0, canceled: 0, errors: [], message: '正在同步中' };
+    const summary = {ok:true, synced:0, updated:0, archived:0, skipped:0, canceled:0, errors:[]};
+    if (this.syncing) return {...summary, message:'正在同步中'};
+    const usage = this.budget.status();
+    if (usage.error) throw new Error(usage.error);
+    if (!usage.remaining) return {...summary, limited:true, message:'今日额度已用完，北京时间零点后可继续同步。'};
+    const epoch = this.authEpoch;
+    const dt = this.getConfig().dingtalk;
+    if (dt.onlyMyPendingTask !== false && !dt.approverUserId?.trim()) {
+      throw new Error('请先在设置中填写你的钉钉 UserID');
     }
-    const startEpoch = this.authEpoch;
-    const cfg = this.getConfig();
-    const onlyMyPendingTask = cfg.dingtalk?.onlyMyPendingTask !== false;
-    const approverUserId = String(cfg.dingtalk?.approverUserId || '').trim();
-    if (onlyMyPendingTask && !approverUserId) {
-      throw new Error('已勾选「仅拉流转到我的工单」，请先在设置中填写你的钉钉 UserID');
-    }
-    const processCodes = (cfg.dingtalk?.processCodes || []).map((s) => String(s).trim()).filter(Boolean);
-    if (processCodes.length === 0) {
-      return {
-        ok: false,
-        synced: 0,
-        updated: 0,
-        archived: 0,
-        skipped: 0,
-        canceled: 0,
-        errors: ['请先在「设置」填写或勾选至少一个 OA 审批模板（processCode）'],
-      };
-    }
-
+    const codes = [...new Set((dt.processCodes || []).map(s => s.trim()).filter(Boolean))];
+    if (!codes.length) throw new Error('请先配置 OA 审批模板');
+    const progress = this.progress();
+    const now = this.now();
+    const saving = (dt.syncMode || 'manual') === 'manual';
+    const valid = () => epoch === this.authEpoch && progress === this.progress();
+    const existing = new Map(this.getTasks().filter(t => t.externalId).map(t => [t.externalId, t]));
+    for (const [id, until] of Object.entries(progress.expires)) if (until <= now) delete progress.expires[id];
+    const work = progress.work ||= {
+      start:now - Math.min(120, Math.max(1, Number(dt.lookbackDays || 7))) * 86400000,
+      pages:codes.map(code => ({code, cursor:0})), ids:[], queue:null,
+    };
     this.syncing = true;
-    const summary = { ok: true, synced: 0, updated: 0, archived: 0, skipped: 0, canceled: 0, errors: [] };
     try {
-      const idCodeMap = new Map();
-      const nowMs = Date.now();
-      const existingByExtId = new Map(
-        this.getTasks()
-          .filter((t) => t.externalId)
-          .map((t) => [t.externalId, t])
-      );
-      for (const code of processCodes) {
-        if (this.authEpoch !== startEpoch || this.manualDisconnect) break;
+      // Persist each cursor and its IDs together. A spent budget cannot lose a page.
+      while (work.pages.length && valid()) {
+        const page = work.pages[0];
+        let result;
         try {
-          const ids = await this.queryInstanceIds(code, cfg.dingtalk?.lookbackDays || 7);
-          for (const id of ids) {
-            if (
-              skipCachedNonMine &&
-              !existingByExtId.has(id) &&
-              (this.nonMineSkipUntil.get(id) || 0) > nowMs
-            ) {
-              summary.skipped += 1;
-              continue;
-            }
-            if (!idCodeMap.has(id)) idCodeMap.set(id, code);
-          }
+          result = await this.instancePage(page.code, work.start, page.cursor);
         } catch (err) {
-          summary.errors.push(err.message || String(err));
+          if (err.statusCode === 429 || err.statusCode === 503) throw err;
+          // A missing permission or stale cursor must not starve the other templates.
+          if (!valid()) break;
+          summary.errors.push(err.message);
+          work.pageFailed = true;
+          work.pages.shift();
+          this.saveProgress(progress);
+          continue;
         }
+        const { ids, next } = result;
+        if (!valid()) break;
+        work.ids.push(...ids.map(id => [id, page.code]));
+        work.pages.shift();
+        if (next && page.seen?.includes(next)) {
+          work.pageFailed = true;
+          summary.errors.push('钉钉列表分页游标循环');
+        } else if (next) work.pages.push({code:page.code, cursor:next, seen:[...(page.seen || []),page.cursor]});
+        this.saveProgress(progress);
       }
-
-      // 仅复查当前仍在允许模板白名单内的未归档本地 OA 工单（兼容旧版无 processCode 历史单）
-      for (const t of this.getTasks()) {
-        if (
-          t.externalId &&
-          (!t.processCode || processCodes.includes(String(t.processCode).trim())) &&
-          ['pending_analysis', 'plan_ready', 'queued', 'running', 'pending_review', 'stopped', 'failed'].includes(t.status)
-        ) {
-          if (!idCodeMap.has(t.externalId)) idCodeMap.set(t.externalId, t.processCode || '');
+      if (!valid()) return {...summary, aborted:true};
+      if (!work.queue) {
+        const found = new Map(work.ids);
+        const ordered = new Map(Object.entries(progress.events));
+        for (const [id,code] of found) {
+          if (existing.get(id)?.status === 'archived') continue;
+          if (!existing.has(id) && (saving || skipCachedNonMine) && progress.expires[id] > now) continue;
+          if (!saving || !existing.has(id)) ordered.set(id,code);
         }
+        for (const [id,t] of existing) {
+          if (t.processCode && !codes.includes(t.processCode)) continue;
+          if (!['pending_analysis','plan_ready','queued','running','pending_review','stopped','failed'].includes(t.status)) continue;
+          // A previously listed running ID disappearing is a reason to verify immediately.
+          if (saving && !t.verifyOA && progress.expires[id] > now && (found.has(id) || !progress.listed?.includes(id))) continue;
+          if (!ordered.has(id)) ordered.set(id,found.get(id) || t.processCode || '');
+        }
+        if (!work.pageFailed) progress.listed = [...found.keys()];
+        work.queue = [...ordered];
+        work.ids = [];
+        this.saveProgress(progress);
       }
-
-      for (const [id, expectedCode] of idCodeMap.entries()) {
-        if (this.authEpoch !== startEpoch) break;
+      while (work.queue.length && valid()) {
+        const [id, expectedProcessCode] = work.queue[0];
         try {
-          const res = await this.syncInstanceById(id, {
-            expectedProcessCode: expectedCode,
-            expectedEpoch: startEpoch,
-          });
-          if (res.action === 'synced') summary.synced += 1;
-          else if (res.action === 'updated') summary.updated += 1;
-          else if (res.action === 'archived') summary.archived += 1;
-          else if (res.action === 'canceled') summary.canceled += 1;
-          else summary.skipped += 1;
+          const res = await this.syncInstanceById(id, {expectedProcessCode, expectedEpoch:epoch});
+          if (!valid()) break;
+          summary[res.action] = (summary[res.action] || 0) + 1;
+          if (res.reason === 'not_my_pending_task') progress.expires[id] = this.now() + 15 * 60000;
+          else if (saving) progress.expires[id] = this.now() + 6 * 3600000;
+          delete progress.events[id];
         } catch (err) {
-          summary.errors.push(`${id}: ${err.message || String(err)}`);
+          if (err.statusCode === 429 || err.statusCode === 503) throw err;
+          if (!valid()) break;
+          summary.errors.push(err.message);
+          progress.events[id] = expectedProcessCode;
         }
+        work.queue.shift();
+        this.saveProgress(progress);
       }
-
-      if (this.authEpoch === startEpoch) {
-        const latestCfg = this.getConfig();
-        if (latestCfg.dingtalk) {
-          latestCfg.dingtalk.lastSyncAt = new Date().toISOString();
-          this.saveConfig(latestCfg);
-        }
-        this.emit('dingtalk:status', this.getStatus());
-      } else {
-        summary.aborted = true;
-      }
-      if (summary.errors.length > 0 && summary.synced === 0 && summary.updated === 0 && summary.archived === 0) {
-        summary.ok = false;
-      }
-      return summary;
+      if (!valid()) return {...summary, aborted:true};
+      progress.work = null;
+      this.saveProgress(progress);
+      if (!work.pageFailed && !summary.errors.length && !Object.keys(progress.events).length) {
+        const cfg = this.getConfig();
+        cfg.dingtalk.lastSyncAt = new Date(this.now()).toISOString();
+        this.saveConfig(cfg);
+      } else summary.message = '部分模板或工单读取失败，请稍后重新同步';
+    } catch (err) {
+      if (!valid()) return {...summary, aborted:true};
+      if (err.statusCode !== 429) throw err;
+      this.saveProgress(progress);
+      summary.limited = true;
+      summary.message = '今日额度已用完，进度已保存。北京时间零点后可继续同步。';
     } finally {
       this.syncing = false;
+      this.emit('dingtalk:status', this.getStatus());
     }
+    return summary;
   }
 
   startPolling() {
@@ -1183,7 +1227,7 @@ export class DingTalkStreamClient {
     const sec = Math.max(30, Number(this.getConfig().dingtalk?.pollIntervalSec || 300));
     this.pollTimer = setInterval(() => {
       const codes = this.getConfig().dingtalk?.processCodes || [];
-      if (codes.length > 0) {
+      if (codes.length > 0 && this.budget.status().remaining > 0) {
         this.syncAllTemplates({ skipCachedNonMine: true }).catch(() => {});
       }
     }, sec * 1000);
@@ -1254,7 +1298,14 @@ export class DingTalkStreamClient {
     this.activeConnToken = connToken;
     const connectEpoch = this.authEpoch;
     const cfg = this.getConfig();
-    const mode = cfg.dingtalk?.syncMode === 'stream' ? 'stream' : 'polling';
+    const mode = cfg.dingtalk?.syncMode || 'manual';
+    if (mode === 'manual') {
+      if (!cfg.dingtalk?.clientId || !cfg.dingtalk.clientSecret || !cfg.dingtalk.processCodes?.length)
+        return {ok:false, error:'请先配置钉钉应用和审批模板 ProcessCode'};
+      this.activeConnToken = connToken;
+      this.setStatus('手动同步');
+      return {ok:true, connToken, status:this.getStatus()};
+    }
     // 复用线上已发布应用时，默认绝不连 Stream WebSocket，避免抢线上事件
     if (mode === 'polling') {
       return this.startPollingOnly(connToken);
@@ -1276,7 +1327,7 @@ export class DingTalkStreamClient {
       if (this.activeConnToken !== connToken || this.authEpoch !== connectEpoch) {
         return { ok: false, connToken, error: '连接会话已变更' };
       }
-      const openRes = await fetch(`${this.apiBase}/v1.0/gateway/connections/open`, {
+      const openRes = await this.request(`${this.apiBase}/v1.0/gateway/connections/open`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1348,7 +1399,7 @@ export class DingTalkStreamClient {
       if (this.activeConnToken === connToken) {
         this.setStatus('连接失败', err.message || String(err));
       }
-      return { ok: false, connToken, error: err.message || String(err) };
+      return { ok: false, connToken, statusCode:err.statusCode, error: err.message || String(err) };
     }
   }
 
@@ -1417,8 +1468,15 @@ export class DingTalkStreamClient {
       ) {
         return;
       }
-      this.nonMineSkipUntil.delete(instanceId);
-      await this.syncInstanceById(instanceId, { expectedProcessCode: processCode }).catch(() => {});
+      delete this.progress().expires[instanceId];
+      const epoch = this.authEpoch;
+      await this.syncInstanceById(instanceId, { expectedProcessCode: processCode }).catch(() => {
+        if (this.authEpoch === epoch && this.budget.status().remaining === 0) {
+          const progress = this.progress();
+          progress.events[instanceId] = processCode;
+          this.saveProgress(progress);
+        }
+      });
     }
   }
 }
