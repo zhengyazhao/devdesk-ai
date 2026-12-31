@@ -3804,6 +3804,14 @@ if (args[0] === 'extension' && args[1] === 'show') {
   console.log('{"name":"azure-devops"}');
   process.exit(0);
 }
+if (args[0] === 'repos' && args[2] === 'list') {
+  const src = args[args.indexOf('--source-branch') + 1];
+  console.log(JSON.stringify([{
+    targetRefName: src === 'feat/old' ? 'refs/heads/main' : 'refs/heads/test',
+    autoCompleteSetBy: src === 'feat/auto' ? { id: 'user' } : null
+  }]));
+  process.exit(0);
+}
 if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'create') {
   fs.appendFileSync(${JSON.stringify(azArgsLog)}, JSON.stringify(args) + '\\n');
   if (!args.includes('--repository')) {
@@ -3816,6 +3824,7 @@ if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'create') {
   }
   console.log(JSON.stringify({
     pullRequestId: 77,
+    targetRefName: 'refs/heads/test',
     title: 'AZ-901: 修复导出超时',
     repository: {
       webUrl: 'https://dev.azure.com/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83-%E5%89%8D%E7%AB%AF%E5%B7%A5%E7%A8%8B/_git/DemoActive-Web'
@@ -3833,6 +3842,17 @@ process.exit(0);
   process.env.DEVDESK_HOME = tempHome;
   try {
     const azMod = await import(moduleUrl('server/azure.mjs'));
+
+    const remote = 'https://dev.azure.com/acme-org/project/_git/demo';
+    await azMod.checkAiPrDestination(worktreeDir, remote, 'feat/ok');
+    for (const src of ['feat/old', 'feat/auto']) {
+      await assert.rejects(azMod.checkAiPrDestination(worktreeDir, remote, src), /已停止推送/);
+    }
+    for (const src of ['test', 'main', 'master']) {
+      await assert.rejects(azMod.createAzurePullRequest({
+        repoPath: worktreeDir, sourceBranch: src, targetBranch: 'test',
+      }), /仅允许/);
+    }
 
     // 1. 四种主流 Azure Git Remote 格式解析校验 + 非法/跨平台远端拒绝
     assert.deepEqual(
@@ -3877,12 +3897,16 @@ process.exit(0);
       repoPath: worktreeDir,
       fallbackOrganization: 'https://dev.azure.com/other-fallback',
       sourceBranch: 'feat/az-901',
-      targetBranch: 'main',
+      targetBranch: 'test',
       title: 'AZ-901: 修复导出超时',
       description: '- 自动修复导出连接池超时\n- 补齐回归测试',
       workItemId: 901,
     });
     assert.equal(pr.number, 77);
+    assert.equal(pr.baseBranch, 'test');
+    await assert.rejects(azMod.createAzurePullRequest({
+      repoPath: worktreeDir, sourceBranch: 'feat/az-901', targetBranch: 'main',
+    }), /仅允许/);
     assert.equal(pr.status, 'Open');
     assert.match(pr.url, /\/pullrequest\/77$/);
 
@@ -3891,7 +3915,7 @@ process.exit(0);
         azMod.createAzurePullRequest({
           repoPath: worktreeDir,
           sourceBranch: '--upload-pack=evil',
-          targetBranch: 'main',
+          targetBranch: 'test',
           title: 'bad',
           description: 'bad',
         }),
@@ -3906,6 +3930,10 @@ process.exit(0);
     assert.equal(recordedCalls.length, 2);
 
     const [firstCall, secondCall] = recordedCalls;
+    for (const call of recordedCalls) {
+      assert.equal(call[call.indexOf('--target-branch') + 1], 'test');
+      assert.equal(call[call.indexOf('--auto-complete') + 1], 'false');
+    }
     assert.equal(firstCall[firstCall.indexOf('--organization') + 1], 'https://dev.azure.com/acme-org');
     assert.equal(firstCall[firstCall.indexOf('--project') + 1], '研发中心-前端工程');
     assert.equal(firstCall[firstCall.indexOf('--repository') + 1], 'DemoActive-Web');
@@ -4223,6 +4251,7 @@ if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'create') {
 if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'list') {
   console.log(JSON.stringify([{
     pullRequestId: 88,
+    targetRefName: 'refs/heads/test',
     status: 'active',
     repository: { webUrl: 'https://dev.azure.com/org-b/ProjB/_git/RepoB' }
   }]));
@@ -4349,7 +4378,7 @@ process.exit(0);
     const reusedPr = await azMod.createAzurePullRequest({
       repoPath: repoDir,
       sourceBranch: 'feat/az-77',
-      targetBranch: 'main',
+      targetBranch: 'test',
       title: 'AZ-77: 二次修订',
       description: '更新 PR 内容',
       workItemId: 77,

@@ -565,6 +565,7 @@ function serveStatic(req, res, pathname) {
   fs.createReadStream(realPath).pipe(res);
 }
 
+const pendingAzureMoves = new Set();
 const server = http.createServer(async (req, res) => {
   if (!isAllowedHost(req.headers.host)) {
     return json(res, 403, { ok: false, error: '拒绝非本机 Host 访问' });
@@ -1127,6 +1128,19 @@ const server = http.createServer(async (req, res) => {
             existing.azureCompleted = Boolean(item.isArchived);
             existing.taskboardColumn = item.taskboardColumn;
             existing.boardColumn = item.boardColumn;
+            const sameTeam = existing.sprintTeam === result.sprint.team &&
+              existing.organization === syncedOrg && existing.project === syncedProj;
+            if (result.sprint.stylesAvailable || !sameTeam || !item.assigneeId || existing.assigneeId !== item.assigneeId) {
+              existing.assigneeColor = item.assigneeColor;
+            }
+            if (result.sprint.orderAvailable || !sameTeam || existing.sprintId !== syncedSprintId || existing.sprintOrder == null) {
+              existing.sprintOrder = item.sprintOrder;
+            }
+            existing.sprintTeam = result.sprint.team;
+            existing.assigneeId = item.assigneeId;
+            existing.effort = item.effort;
+            existing.remainingWork = item.remainingWork;
+            existing.hasDescription = item.hasDescription;
             existing.assignee = item.assignee;
             existing.submitter = item.submitter;
             existing.sprintId = syncedSprintId;
@@ -1177,6 +1191,7 @@ const server = http.createServer(async (req, res) => {
           const shouldArchive = Boolean(item.isArchived && isCurrentSprint);
           state.tasks.push({
             ...item,
+            sprintTeam: result.sprint.team,
             azureCompleted: Boolean(item.isArchived),
             organization: syncedOrg,
             project: syncedProj,
@@ -1359,6 +1374,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const targetState = String(body.state || '').trim();
       const targetColumn = String(body.column || '').trim();
+      if (pendingAzureMoves.has(task.id)) return json(res, 409, { ok: false, error: '该工作项正在同步' });
+      pendingAzureMoves.add(task.id);
       try {
         const taskOrg = String(task.organization || '').replace(/\/+$/, '');
         const currentOrg = String(config.azure?.organization || '').replace(/\/+$/, '');
@@ -1422,6 +1439,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, task, result: resAz });
       } catch (err) {
         return json(res, err.statusCode || 400, { ok: false, error: err.message || '更新 Azure 状态失败' });
+      } finally {
+        pendingAzureMoves.delete(task.id);
       }
     }
 

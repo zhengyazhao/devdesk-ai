@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WORKTREES_DIR, appendTaskConversation } from './store.mjs';
-import { createAzurePullRequest, parseAzureGitRemoteUrl } from './azure.mjs';
+import { checkAiPrDestination, createAzurePullRequest, parseAzureGitRemoteUrl } from './azure.mjs';
 import { isModelCompatibleWithEngine } from './models.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -301,6 +301,15 @@ function waitForChildExit(child, timeoutMs = 2500) {
     child.once('close', done);
     child.once('exit', done);
   });
+}
+
+export async function verifyTestBranch(cwd) {
+  const remote = await runGit(cwd, ['remote', 'get-url', '--push', 'origin']);
+  const refs = await runGit(cwd, ['ls-remote', '--heads', '--', remote, 'refs/heads/test'], 20_000)
+    .catch(() => { throw new Error('无法核对远端 test 分支，已停止推送'); });
+  if (!/^[0-9a-f]+\s+refs\/heads\/test$/.test(refs)) {
+    throw new Error('远端缺少 test 分支，已停止推送。请人工建立 test 分支后重试');
+  }
 }
 
 function runGit(cwd, args, timeout = 20_000, onRegister = null) {
@@ -1172,8 +1181,8 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
 
       const branch = buildBranchName(task);
       const baseBranch = jobRepo.baseBranch || 'main';
-      if (branch === 'main' || branch === 'master') {
-        throw new Error('安全红线拦截：禁止直接操作 main/master 主干分支');
+      if (/^(?:refs\/heads\/)?(?:main|master|test)$/i.test(branch) || branch === baseBranch) {
+        throw new Error('安全红线拦截：禁止直接操作 main/master/test 或开发基线分支');
       }
 
       const worktreePath = path.join(WORKTREES_DIR, `${slugifyId(task.id)}-${runId}`);
@@ -1210,7 +1219,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       const files = await listRepoFiles(worktreePath);
       const prompt = [
         `你正在一个独立的 git worktree 隔离分支（${branch}）内开发任务。`,
-        `严格禁止：派发子代理（invoke_subagent / run_workflow / swarm）、合并主干、执行 git push/git commit/git reset、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
+        `严格禁止：派发子代理（invoke_subagent / run_workflow / swarm）、创建或合并 PR、执行 git merge/git push/git commit/git reset、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
         files.length ? `仓库文件清单：\n${files.join('\n')}` : '',
         `任务标题：${authSnapshot.title}`,
         `需求描述：${authSnapshot.summary}`,
@@ -1250,8 +1259,8 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       }
 
       const currentBranch = await runGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
-      if (currentBranch === 'main' || currentBranch === 'master') {
-        throw new Error('安全红线拦截：检测到当前位于主干分支，中止提交');
+      if (currentBranch !== branch) {
+        throw new Error('安全红线拦截：检测到当前分支已改变，中止提交');
       }
 
       setStage('运行自动测试…');
@@ -1308,45 +1317,33 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       const shouldPushAndPr = authSnapshot.prPlatform === 'azure' && authSnapshot.prMode !== 'sandbox' && isAzureOrigin;
       if (!isStillActive()) return;
 
+      const targetBranch = 'test';
       let pr;
       if (shouldPushAndPr) {
+        if (pushUrlList.length !== 1) throw new Error('存在多个推送地址，已停止，请核对仓库配置');
+        if (task.pr && !task.pr.isSimulated && task.pr.branch === postTestBranch && task.pr.baseBranch !== targetBranch) {
+          throw new Error('旧 PR 目标不是 test，请人工处理后再继续');
+        }
+        setStage('核对远端 test 分支和已有 PR…');
+        await verifyTestBranch(worktreePath);
+        await checkAiPrDestination(worktreePath, pushUrlList[0], postTestBranch);
+        if (!isStillActive()) return;
         setStage('推送分支并提 PR…');
         appendLiveLog(task, `推送开发分支 ${postTestBranch} 到远端...`, emit);
-        await runGit(worktreePath, ['push', '-u', 'origin', postTestBranch], 30_000, (c) => (job.child = c));
+        await runGit(worktreePath, ['push', '-u', 'origin', `refs/heads/${postTestBranch}:refs/heads/${postTestBranch}`], 30_000, (c) => (job.child = c));
         if (!isStillActive()) return;
         job.hasPushed = true;
-        const canReuseKnownPr = Boolean(
-          task.pr &&
-          !task.pr.isSimulated &&
-          task.pr.number &&
-          task.pr.branch === postTestBranch &&
-          task.pr.baseBranch === baseBranch
-        );
-        if (canReuseKnownPr) {
-          appendLiveLog(task, `已将修订提交推送至既有 Azure PR #${task.pr.number}（${postTestBranch} → ${baseBranch}）。`, emit);
-          pr = {
-            number: task.pr.number,
-            title: task.pr.title || commitMsg,
-            status: 'Open',
-            baseBranch,
-            branch: postTestBranch,
-            url: task.pr.url || '',
-            isSimulated: false,
-            reusedExisting: true,
-          };
-        } else {
-          appendLiveLog(task, '调用 az repos pr create 自动创建 Azure PR（禁用自动合并）...', emit);
-          pr = await createAzurePullRequest({
-            repoPath: worktreePath,
-            remoteUrl: pushUrlList[0] || '',
-            fallbackOrganization: jobCfg.azure?.organization || '',
-            sourceBranch: postTestBranch,
-            targetBranch: baseBranch,
-            title: commitMsg,
-            description: `${task.summary}\n\n测试结果：${testRes.summary}\n未自动合并主干，请负责人审核。`,
-            workItemId: task.azureWorkItemId,
-          });
-        }
+        appendLiveLog(task, '向 test 提交 Azure PR，等待人工审核，不自动合并。', emit);
+        pr = await createAzurePullRequest({
+          repoPath: worktreePath,
+          remoteUrl: pushUrlList[0],
+          fallbackOrganization: jobCfg.azure?.organization || '',
+          sourceBranch: postTestBranch,
+          targetBranch,
+          title: commitMsg,
+          description: `${task.summary}\n\n测试结果：${testRes.summary}\n请人工审核合入 test。主干 PR 仅由人工发起。`,
+          workItemId: task.azureWorkItemId,
+        });
         if (!isStillActive()) return;
       } else {
         setStage('生成本地预览 PR…');
@@ -1355,7 +1352,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           number: prNum,
           title: commitMsg,
           status: 'Local',
-          baseBranch,
+          baseBranch: targetBranch,
           branch: postTestBranch,
           url: '',
           isSimulated: true,

@@ -425,7 +425,7 @@
           </div>
           <div class="chat-pr-branch-row">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><path d="M6 15.5V4"/><circle cx="18" cy="6" r="2.5"/><path d="M18 8.5c0 5.5-4.5 8-9.5 8"/></svg>
-            <span class="branch-code">${esc(pr.branch || task.branch || 'feat/task')} → ${esc(pr.baseBranch || 'main')}</span>
+            <span class="branch-code">${esc(pr.branch || task.branch || 'feat/task')} → ${esc(pr.baseBranch || '目标未记录')}</span>
             <button class="chat-icon-mini" id="copyBranchBtn" type="button" title="复制开发分支名">${ICON_COPY_MINI}</button>
           </div>
         </div>
@@ -704,17 +704,16 @@
   }
 
   function renderSprintTaskRichContent(task) {
-    const { blocks, attachments } = collectTaskImages(task);
-    if (blocks.length === 0 && attachments.length === 0) {
-      return `<p class="section-body-text" style="font-size:14px">${esc(task.summary || '暂无描述')}</p>`;
-    }
-
+    const { blocks } = collectTaskImages(task);
+    const summary = task.hasDescription === false || /^(Task|PBI|Bug) · 状态：/.test(task.summary) ? '' : task.summary;
     const parts = [];
     for (let i = 0; i < blocks.length; i += 1) {
       const blk = blocks[i];
       if (!blk) continue;
       if (blk.type === 'text') {
-        const html = formatRichTextBlockHtml(blk.text);
+        const heading = /^(验收标准|重现步骤)(?:\n|$)/.exec(blk.text);
+        if (heading) parts.push(`<h4 class="sprint-heading">${heading[1]}</h4>`);
+        const html = formatRichTextBlockHtml(heading ? blk.text.slice(heading[0].length) : blk.text);
         if (html) parts.push(html);
       } else if (blk.type === 'image' && blk.url) {
         const group = [blk];
@@ -730,21 +729,9 @@
       }
     }
 
-    if (parts.length === 0 && task.summary) {
-      parts.push(`<div class="task-rich-text">${esc(task.summary)}</div>`);
+    if (!parts.length) {
+      return summary ? `<div class="task-rich-text">${esc(summary)}</div>` : '';
     }
-
-    if (attachments.length > 0) {
-      parts.push(`
-        <div class="task-attach-section">
-          <div class="task-attach-head">${ICON_PAPERCLIP}<span>附件截图（${attachments.length}）</span></div>
-          <div class="task-pic-gallery">
-            ${attachments.map((att) => renderTaskPicButton(att, { showCaption: true })).join('')}
-          </div>
-        </div>
-      `);
-    }
-
     return `<div class="task-rich-content">${parts.join('')}</div>`;
   }
 
@@ -2225,6 +2212,7 @@
   }
 
   function openDrawer(taskId, mode = 'sprint') {
+    state.sprintTab = 'detail';
     state.drawerTaskId = taskId;
     state.drawerMode = mode;
     state.editingPlanKey = null;
@@ -3033,10 +3021,22 @@
     }
     els.drawerPanel.classList.remove('drawer-wide');
     const isPbi = task.shortType === 'PBI';
-    const isViewingPastSprint = state.nav === 'sprint' && String(getActiveSprint()?.timeFrame || '').toLowerCase() === 'past';
-    const childTasks = isPbi
-      ? state.tasks.filter((t) => t.parentId === task.id && (isViewingPastSprint || t.status !== 'archived'))
-      : [];
+    const related = state.tasks.filter(t => t.source === 'azure' && t.inCurrentSprint !== false &&
+      ['sprintId', 'sprintTeam', 'organization', 'project'].every(key => t[key] === task[key]));
+    const parent = !isPbi && related.find(t => t.id === task.parentId && t.shortType === 'PBI');
+    const parentId = isPbi ? task.id : task.parentId;
+    const childTasks = parentId ? related.filter(t => t.parentId === parentId && t.id !== task.id) : [];
+    const images = collectTaskImages(task).allImages;
+    if (parent) {
+      const seen = new Set(images.map(i => i.guid || i.url));
+      images.push(...collectTaskImages(parent).allImages.filter(i => !seen.has(i.guid || i.url)));
+    }
+    const description = renderSprintTaskRichContent(task);
+    const inherited = parent && renderSprintTaskRichContent(parent);
+    const tabs = [['detail', '详情']];
+    if (childTasks.length) tabs.push(['related', `关联任务 · ${childTasks.length}`]);
+    if (images.length) tabs.push(['images', `图片 · ${images.length}`]);
+    if (!tabs.some(([id]) => id === state.sprintTab)) state.sprintTab = 'detail';
     const curCol = resolveAzureColumn(task);
     const allowedPbiStates = /user story/i.test(task.workItemType || '')
       ? ['New', 'Active', 'Resolved', 'Closed']
@@ -3065,7 +3065,7 @@
       <div class="drawer-head">
         <div class="drawer-head-left sprint-head-crumb">
           <span>迭代</span>
-          <span class="crumb-dot">·</span>
+          ${sprintIcon(isPbi ? 0 : shortTypeLabel === 'Bug' ? 2 : 1)}
           <span class="crumb-type ${shortTypeLabel === 'Bug' ? 'is-bug' : ''}">${esc(shortTypeLabel)}</span>
           <span class="crumb-dot">·</span>
           <span class="board-card-id">${esc(task.id)}</span>
@@ -3082,25 +3082,27 @@
           <span class="sprint-progress-label">${isPbi ? 'PBI 状态' : '看板进度'}</span>
           ${stateSelectHtml}
         </div>
-        ${task.parentTitle ? `
+        ${parent || task.parentTitle ? `
           <div class="sprint-parent-line">
             <span class="sprint-parent-label">所属 PBI</span>
-            <span class="sprint-parent-val">${esc(task.parentId || '')}　${esc(task.parentTitle)}</span>
-          </div>
-        ` : ''}
-        <hr class="sprint-drawer-hr" />
-
-        <div class="section-block">
+            <button type="button" class="sprint-parent-val" ${parent ? `data-drawer-child="${esc(parent.id)}"` : 'disabled'}>${esc(task.parentId)} · ${esc(parent?.title || task.parentTitle)}</button>
+          </div>` : ''}
+        <div class="sprint-tabs">
+          ${tabs.map(([id, label]) => `<button type="button" data-sprint-tab="${id}" aria-pressed="${state.sprintTab === id}">${label}</button>`).join('')}
+        </div>
+        <div data-sprint-section="detail" ${state.sprintTab === 'detail' ? '' : 'hidden'}>
           <div class="section-head">
-            <strong class="sprint-section-title">卡片内容</strong>
+            <strong class="sprint-section-title">${isPbi ? '需求描述' : description ? '任务描述' : inherited ? '所属需求说明' : '任务描述'}</strong>
             <button class="diff-toggle copy-inline-btn" id="drawerCopyBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
           </div>
-          ${renderSprintTaskRichContent(task)}
+          ${description || (inherited ? '' : '<p class="section-body-text">暂无描述</p>')}
+          ${inherited ? `<div class="sprint-parent-quote">${description ? '<strong>所属需求说明</strong>' : ''}${inherited}</div>` : ''}
         </div>
-
-        ${isPbi && childTasks.length > 0 ? `
-        <div class="section-block">
-          <div class="section-head"><strong class="sprint-section-title" style="font-size:14px">关联子任务（${childTasks.length}）</strong></div>
+        ${images.length ? `<div data-sprint-section="images" ${state.sprintTab === 'images' ? '' : 'hidden'}>
+          <div class="task-pic-gallery">${images.map(img => renderTaskPicButton(img, { showCaption: true })).join('')}</div>
+        </div>` : ''}
+        ${childTasks.length ? `
+        <div data-sprint-section="related" ${state.sprintTab === 'related' ? '' : 'hidden'}>
           ${childTasks.map((c) => {
             const cCol = resolveAzureColumn(c);
             return `
@@ -3131,8 +3133,20 @@
     restoreDrawerScroll(sprintScrollSnap);
 
     document.getElementById('drawerCloseBtn').onclick = closeDrawer;
+    els.drawerPanel.querySelectorAll('[data-sprint-tab]').forEach(btn => {
+      btn.onclick = () => {
+        state.sprintTab = btn.dataset.sprintTab;
+        els.drawerPanel.querySelectorAll('[data-sprint-section]').forEach(section => {
+          section.hidden = section.dataset.sprintSection !== state.sprintTab;
+        });
+        els.drawerPanel.querySelectorAll('[data-sprint-tab]').forEach(tab => {
+          tab.setAttribute('aria-pressed', String(tab === btn));
+        });
+      };
+    });
     document.getElementById('drawerCopyBtn').onclick = async () => {
-      const ok = await copyText(`${task.id} ${task.title}\n\n${task.summary}`);
+      const content = els.drawerPanel.querySelector('[data-sprint-section="detail"]');
+      const ok = await copyText([`${task.id} ${task.title}`, ...Array.from(content.children).slice(1).map(el => el.innerText)].join('\n\n'));
       toast(ok ? '已复制卡片内容' : '复制失败，请手动选中按 ⌘C', ok ? 'info' : 'error');
     };
 
@@ -3203,7 +3217,19 @@
     }
   }
 
+  const pendingMoves = new Set();
   async function changeAzureState(taskId, opts = {}) {
+    if (pendingMoves.has(taskId)) return;
+    pendingMoves.add(taskId);
+    try {
+      await applyAzureState(taskId, opts);
+    } finally {
+      pendingMoves.delete(taskId);
+      if (state.nav === 'sprint') renderSprintBoard();
+    }
+  }
+
+  async function applyAzureState(taskId, opts) {
     const task = state.tasks.find((t) => t.id === taskId);
     if (!task) return;
     const targetColumn = typeof opts === 'object' ? (opts.column || '') : '';
@@ -3227,7 +3253,7 @@
             ? 'in_progress'
             : 'planned';
     }
-    renderSprintBoard();
+    if (state.nav === 'sprint') renderSprintBoard();
 
     const activeSprint = getActiveSprint();
     const isDone = (targetColumn && colKeyFromName(targetColumn) === 'done') || targetState === 'Done';
@@ -3240,17 +3266,18 @@
       });
       toast(isDone ? (isPastSprint ? `已同步 Azure 为「${label}」` : `已同步 Azure 为「${label}」并归档`) : `已同步 Azure 进度：${label}`);
       if (isDone && !isPastSprint && state.drawerTaskId === taskId) closeDrawer();
-      await loadState(true);
+      await loadState(true).catch(() => toast('已写入 Azure，请刷新看板', 'error'));
     } catch (err) {
       // 回滚乐观状态，并主动从 Azure 拉回真实状态（绝不假装成功）
       task.azureState = prevState;
       task.boardColumn = prevCol;
       task.taskboardColumn = prevTaskboardCol;
       task.status = prevStatus;
-      renderSprintBoard();
+      if (state.nav === 'sprint') renderSprintBoard();
       if (state.drawerTaskId === taskId) renderDrawer();
       toast(`同步 Azure 失败：${err.message}`, 'error');
       const curSp = getActiveSprint();
+      if (state.nav !== 'sprint' || curSp?.id !== activeSprint?.id) return;
       const syncUrl = curSp?.id
         ? `/api/azure/sprint?iterationId=${encodeURIComponent(curSp.id)}`
         : '/api/azure/sprint';
@@ -3303,7 +3330,31 @@
     }
   }
 
+  const sprintIcon = i => '<svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true">'+[
+    '<rect x="2" y="2" width="16" height="16" rx="3" fill="#3970dd"/><path d="M5 6h2m2 0h6M5 10h2m2 0h6M5 14h2m2 0h6" stroke="white" stroke-width="1.4"/>',
+    '<rect x="3" y="3" width="14" height="16" rx="2" fill="#e2a017"/><rect x="7" y="1" width="6" height="4" rx="1.5" fill="#ffe295" stroke="#bc8015"/><path d="m6 11 3 3 5-6" fill="none" stroke="white" stroke-width="2"/>',
+    '<g fill="#da465c" stroke="#da465c" stroke-width="1.6" stroke-linecap="round"><rect x="6" y="6" width="8" height="11" rx="4"/><path d="M7 3l2 3m4-3-2 3M4 6l2 2m10-2-2 2M3 11h14M4 16l2-2m10 2-2-2"/></g><path d="M10 10v6" stroke="white"/>'][i]+'</svg>';
+
+  function sprintPerson(task) {
+    const name = cleanPersonDisplayName(task.assignee).replace(/\s+\S+\.\w+$/, '');
+    return renderPersonBadge(name, { compact: true });
+  }
+
+  function sprintPaint(color) {
+    if (!/^#[a-f0-9]{6}$/i.test(color)) return '';
+    const [r,g,b] = color.slice(1).match(/../g).map(hex => {
+      const n = parseInt(hex,16) / 255;
+      return n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+    });
+    const dark = r * .2126 + g * .7152 + b * .0722 < .18;
+    return '--sprint-card-bg:' + color + ';--card-ink:' + (dark ? '#fff' : '#101526');
+  }
+
   function renderSprintBoard() {
+    const previous = els.detailPane.querySelector('.swimlane-wrap');
+    const scrollXBefore = previous?.scrollLeft;
+    const scrollYBefore = previous?.scrollTop;
+
     const activeSprint = getActiveSprint();
     const curSprintOrg = String(activeSprint?.organization || state.config?.azure?.organization || '')
       .trim()
@@ -3314,10 +3365,10 @@
       .toLowerCase();
     const curSprintId = String(activeSprint?.id || '').trim();
     const isPastSprint = String(activeSprint?.timeFrame || '').toLowerCase() === 'past';
-    const liveItems = state.tasks.filter((t) => {
+    const sprintItems = state.tasks.filter((t) => {
       if (t.source !== 'azure') return false;
       // 当前/未来迭代保持「已完成即归档隐藏」；历史迭代（上一迭代）保留已完成卡片在「完成」列供复盘查看
-      if (!isPastSprint && (t.status === 'archived' || t.azureCompleted)) return false;
+      if (t.sprintTeam && activeSprint?.team && activeSprint.team !== t.sprintTeam) return false;
       if (!activeSprint && t.sprintId) return false;
       if (t.inCurrentSprint === false) return false;
       if (curSprintId && t.sprintId) {
@@ -3329,6 +3380,16 @@
       if (curSprintProj && tProj && tProj !== curSprintProj) return false;
       return true;
     });
+    const liveItems = sprintItems.filter(t => isPastSprint || (t.status !== 'archived' && !t.azureCompleted));
+    const progress = new Map();
+    for (const item of sprintItems) {
+      if (!item.parentId || item.shortType === 'PBI') continue;
+      const count = progress.get(item.parentId) || { done: 0, total: 0 };
+      count.total++;
+      if (Number.isFinite(item.remainingWork)) count.remaining = (count.remaining || 0) + item.remainingWork;
+      if (item.azureCompleted || item.boardColumn === 'done') count.done++;
+      progress.set(item.parentId, count);
+    }
     const assignees = [...new Set(liveItems.map((t) => t.assignee || t.submitter || '未指派'))].sort();
 
     let filtered = liveItems;
@@ -3368,7 +3429,8 @@
       }
     }
 
-    const lanes = [...pbiMap.values()];
+    const lanes = [...pbiMap.values()].sort((a,b) =>
+      (a.pbi.sprintOrder ?? Infinity) - (b.pbi.sprintOrder ?? Infinity));
     if (orphanTasks.length > 0) {
       lanes.push({ pbi: null, tasks: orphanTasks });
     }
@@ -3389,14 +3451,15 @@
         ? `<span class="board-ai-hint">AI 运行中</span>`
         : (t.inInbox ? `<span class="in-inbox-tag">待办</span>` : '');
       return `
-        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" draggable="true" data-col="${colKey}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
+        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" style="${sprintPaint(t.assigneeColor)}" draggable="${!pendingMoves.has(t.id)}" data-col="${esc(colKey)}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
           <div class="az-card-top">
-            <span class="az-card-id-group"><span class="board-type-pill board-type-tag ${shortType === 'Bug' ? 'is-bug' : 'is-task'}">${esc(shortType)}</span><span class="board-card-id">#${esc(numId)}</span></span>
+            <span class="az-card-id-group" title="${esc(shortType)}">${sprintIcon(shortType === 'Bug' ? 2 : 1)} #${esc(numId)}</span>
             ${rightTag}
           </div>
-          <div class="az-card-title">${esc(t.title)}</div>
+          <div class="az-card-title" title="${esc(t.title)}">${esc(t.title)}</div>
           <div class="az-card-meta">
-            ${renderPersonBadge(t.assignee || '未指派', { compact: true })}
+            ${sprintPerson(t)}
+            ${Number.isFinite(t.remainingWork) ? `<span title="剩余工作量">余 ${t.remainingWork}</span>` : ''}
           </div>
         </button>
       `;
@@ -3406,15 +3469,22 @@
       const byCol = (name) => tasks.filter((t) => resolveAzureColumn(t) === name);
       const pbiSelected = pbi && state.drawerTaskId === pbi.id && state.drawerMode !== 'inbox';
       const pbiNum = pbi ? (pbi.azureWorkItemId || String(pbi.id || '').replace(/^AZ-/i, '')) : '';
+      const count = progress.get(pbi?.id);
+      const path = String(pbi?.title || '').split(/[｜|]/).map(x => x.trim()).filter(Boolean);
+      const title = path.pop() || pbi?.title;
       const pbiCell = pbi
         ? `<button class="swim-pbi-cell ${pbiSelected ? 'is-selected' : ''}" data-drawer-id="${esc(pbi.id)}" type="button">
             <div class="az-card-top">
-              <span class="az-card-id-group"><span class="board-type-pill board-type-tag is-pbi">PBI</span><span class="board-card-id">#${esc(pbiNum)}</span></span>
-              ${pbi.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : `<span class="pbi-sub-count">${tasks.length} 项</span>`}
+              <span class="az-card-id-group">${sprintIcon(0)} PBI #${esc(pbiNum)}</span>
+              ${count ? `<span title="已完成 / 全部子任务">✓ ${count.done}/${count.total}</span>` : ''}
             </div>
-            <div class="az-card-title">${esc(pbi.title)}</div>
+            ${path.length ? `<div class="sprint-path">${esc(path.join(' / '))}</div>` : ''}
+            <div class="az-card-title" title="${esc(pbi.title)}">${esc(title)}</div>
             <div class="az-card-meta">
-              ${renderPersonBadge(pbi.assignee || '未指派', { compact: true })}
+              ${sprintPerson(pbi)}
+              ${pbi.inInbox ? '<span class="in-inbox-tag">待办</span>' : ''}
+              ${pbi.effort != null ? `<span>Effort ${esc(pbi.effort)}</span>` :
+                count?.remaining != null ? `<span title="子任务剩余工作量">余 ${Number(count.remaining.toFixed(2))}</span>` : ''}
             </div>
           </button>`
         : `<div class="swim-pbi-cell orphan-lane">
@@ -3483,7 +3553,7 @@
         <div class="swimlane-wrap">
           <div class="swimlane-grid" style="--sprint-cols:${boardCols.length}">
             <div class="swimlane-head">
-              <div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:#5962ee"></span>需求 PBI</span><span class="board-col-count-pill">${pbiList.length}</span></div>
+              <div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:#5962ee"></span>需求 PBI</span><span class="board-col-count-pill">${pbiMap.size}</span></div>
               ${boardCols.map((c) => {
                 const cnt = (c.key === 'done' && !isPastSprint) ? '归档' : countByCol(c.name);
                 return `<div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:${sprintColDot(c.key)}"></span>${esc(c.name)}</span><span class="board-col-count-pill">${cnt}</span></div>`;
@@ -3495,6 +3565,9 @@
       </div>
     `;
 
+    const wrap = els.detailPane.querySelector('.swimlane-wrap');
+    wrap.dataset.sprint = curSprintId;
+    if (previous?.dataset.sprint === curSprintId) wrap.scrollTo(scrollXBefore, scrollYBefore);
     document.getElementById('syncBoardBtn').onclick = () => {
       syncSprintIteration(curSprintId || '', { silent: false });
     };
@@ -3521,14 +3594,17 @@
 
     // HTML5 拖拽改状态并真实写回 Azure DevOps
     let draggedId = null;
+    let sourceRow = null;
     els.detailPane.querySelectorAll('[data-drag-id]').forEach((card) => {
       card.addEventListener('dragstart', (e) => {
+        sourceRow = card.closest('.swimlane-row');
         draggedId = card.dataset.dragId;
         card.classList.add('dragging');
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', draggedId);
       });
       card.addEventListener('dragend', () => {
+        sourceRow = draggedId = null;
         card.classList.remove('dragging');
         els.detailPane.querySelectorAll('.drag-over').forEach((z) => z.classList.remove('drag-over'));
       });
@@ -3536,6 +3612,7 @@
 
     els.detailPane.querySelectorAll('.swim-dropzone').forEach((zone) => {
       zone.addEventListener('dragover', (e) => {
+        if (!sourceRow?.contains(zone)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = 'move';
         zone.classList.add('drag-over');
@@ -3544,7 +3621,9 @@
       zone.addEventListener('drop', async (e) => {
         e.preventDefault();
         zone.classList.remove('drag-over');
-        const id = draggedId || e.dataTransfer.getData('text/plain');
+        if (!sourceRow?.contains(zone)) return;
+        const id = draggedId;
+        sourceRow = null;
         const targetCol = zone.dataset.dropCol;
         draggedId = null;
         if (!id || !targetCol) return;
@@ -4455,7 +4534,7 @@
             </div>
           </div>
           <div class="form-grid">
-            <div class="field"><label>目标主干分支</label><input id="newRepoBranch" value="main" /></div>
+            <div class="field"><label>开发基线分支（PR → test）</label><input id="newRepoBranch" value="main" /></div>
             <div class="field"><label>PR 平台</label><select id="newRepoPlatform"><option value="azure">Azure DevOps</option></select></div>
           </div>
           <div class="field"><label>测试命令（可选，失败或超时将阻断提交与推送）</label><input id="newRepoTestCmd" placeholder="例如：npm test 或 pnpm test" /></div>
@@ -4537,7 +4616,7 @@
         </div>
         <p class="mac-sheet-desc" style="font-family:var(--mono);word-break:break-all">${esc(targetRepo.path)}</p>
         <div style="display:flex;flex-direction:column;gap:12px">
-          <div class="field"><label>目标主干分支</label><input id="editRepoBranch" value="${esc(targetRepo.baseBranch || 'main')}" /></div>
+          <div class="field"><label>开发基线分支（PR → test）</label><input id="editRepoBranch" value="${esc(targetRepo.baseBranch || 'main')}" /></div>
           <div class="field"><label>测试命令（可选）</label><input id="editRepoTestCmd" value="${esc(targetRepo.testCommand || '')}" placeholder="留空表示跳过测试" /></div>
         </div>
         <div class="mac-sheet-foot">

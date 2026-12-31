@@ -1,3 +1,4 @@
+import { readTaskboard } from './sprint-style.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1263,7 +1264,7 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
 
     // 1.5) 并行拉取真实 Taskboard 自定义列定义及各工作项当前所在列
     const workItemColumnMap = new Map();
-    const [colsRes, wiColsRes] = await Promise.allSettled([
+    const [colsRes, wiColsRes, boardResult] = await Promise.allSettled([
       runAz(
         [
           'devops', 'invoke',
@@ -1288,7 +1289,11 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
         ],
         { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }
       ),
+      isMockTempAz() || getSafeTestAzureApiBase() ? null : readTaskboard(sprint, acct.accessToken),
     ]);
+    const board = boardResult.value;
+    sprint.stylesAvailable = Boolean(board?.hasStyles);
+    sprint.orderAvailable = Boolean(board?.order.size);
     if (colsRes.status === 'fulfilled') {
       try {
         const parsedCols = JSON.parse(colsRes.value.stdout || '{}');
@@ -1384,7 +1389,7 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
       }
       if (!fetchedViaRest) {
         const wiql = [
-          'SELECT [System.Id], [System.Title], [System.WorkItemType], [System.State], [System.AssignedTo], [System.CreatedBy], [System.Description], [System.Tags]',
+          'SELECT [System.Id], [System.Title], [System.WorkItemType], [System.State], [System.AssignedTo], [System.CreatedBy], [Microsoft.VSTS.Scheduling.Effort], [Microsoft.VSTS.Scheduling.RemainingWork], [System.Description], [System.Tags]',
           'FROM WorkItems',
           `WHERE [System.Id] IN (${chunk.join(',')})`,
         ].join(' ');
@@ -1402,6 +1407,7 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
       titleById.set(Number(wi.id), String(wi.fields?.['System.Title'] || ''));
     }
 
+    const fallbackOrder = new Map(ids.map((id, i) => [id, i]));
     const items = rawItems.map((wi) => {
       const f = wi.fields || {};
       const wiId = Number(wi.id);
@@ -1424,6 +1430,12 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
       return {
         id: `AZ-${wiId}`,
         azureWorkItemId: wiId,
+        sprintOrder: board?.order.get(wiId) ?? ((board?.order.size || 0) + fallbackOrder.get(wiId)),
+        assigneeId: f['System.AssignedTo']?.id || '',
+        assigneeColor: board?.colorFor(wiId, f['System.AssignedTo']) || '',
+        effort: f['Microsoft.VSTS.Scheduling.Effort'] ?? null,
+        remainingWork: f['Microsoft.VSTS.Scheduling.RemainingWork'] ?? null,
+        hasDescription: Boolean(descText),
         workItemType,
         shortType,
         azureState,
@@ -1739,6 +1751,25 @@ function safeAzTextArg(val, fallback = '') {
   return raw.startsWith('-') ? `\n${raw}` : raw;
 }
 
+// Reusing a source branch also updates every active PR attached to it.
+// Check Azure before pushing, including revisions of tasks created by older clients.
+export async function checkAiPrDestination(repoPath, remoteUrl, sourceBranch) {
+  const remote = parseAzureGitRemoteUrl(remoteUrl);
+  if (!remote) throw new Error('无法确认 Azure PR 仓库');
+  await ensureAzureDevopsExtension();
+  const { stdout } = await runAz([
+    'repos', 'pr', 'list', '--organization', remote.organization,
+    '--project', remote.project, '--repository', remote.repository,
+    '--source-branch', validateAzureBranchRef(sourceBranch, '源分支'),
+    '--status', 'active', '-o', 'json',
+  ], { cwd: repoPath, timeout: 20_000, maxBuffer: 2 * 1024 * 1024 });
+  const active = JSON.parse(stdout);
+  if (!Array.isArray(active) || active.some(pr =>
+    pr.targetRefName !== 'refs/heads/test' || pr.autoCompleteSetBy)) {
+    throw new Error('该功能分支关联非 test 或自动合并的 PR，已停止推送，请人工核对');
+  }
+}
+
 // 仅在真实授权的 Azure 仓库开发完成后调用，严禁自动 merge / complete
 export async function createAzurePullRequest({
   repoPath,
@@ -1752,6 +1783,9 @@ export async function createAzurePullRequest({
 }) {
   const cleanSourceBranch = validateAzureBranchRef(sourceBranch, '源分支');
   const cleanTargetBranch = validateAzureBranchRef(targetBranch, '目标分支');
+  if (cleanTargetBranch !== 'test' || /^(?:refs\/heads\/)?(?:test|main|master)$/i.test(cleanSourceBranch)) {
+    throw new Error('AI 仅允许从功能分支向 test 提交 PR，主干由人工操作');
+  }
   const effectiveRemoteUrl = String(remoteUrl || '').trim() || (await detectGitOriginUrl(repoPath));
   const parsedRemote = parseAzureGitRemoteUrl(effectiveRemoteUrl);
   const effectiveOrg = parsedRemote?.organization || tryValidateAzureOrg(fallbackOrganization);
@@ -1813,6 +1847,9 @@ export async function createAzurePullRequest({
   };
 
   const formatPrResult = (prObj, reused = false) => {
+    if (prObj.autoCompleteSetBy || prObj.targetRefName !== 'refs/heads/test') {
+      throw new Error('无法确认 PR 目标为 test 且关闭自动合并');
+    }
     const prId = prObj.pullRequestId;
     const repoWebUrl = prObj.repository?.webUrl || '';
     const url = repoWebUrl ? `${repoWebUrl}/pullrequest/${prId}` : prObj.url || '';
