@@ -2472,7 +2472,7 @@ body {
 
 .az-state-chip.s-todo { background: #f3f4f6; color: #4b5563; }
 .az-state-chip.s-bug { background: #ffedd5; color: #c2410c; }
-.az-state-chip.s-approved { background: #e0f2fe; color: #0369a1; }
+.az-state-chip.s-approved { background: #eef0f3; color: #536071; }
 .az-state-chip.s-inprogress { background: #eef2ff; color: #3730a3; }
 .az-state-chip.s-test { background: #fef3c7; color: #92400e; }
 .az-state-chip.s-done { background: #d1fae5; color: #065f46; }
@@ -6020,7 +6020,7 @@ body {
   gap: 5px;
 }
 .swimlane-row .swim-pbi-cell:not(.orphan-lane) {
-  background: #ffdfe0;
+  background: var(--sprint-card-bg, #ffdfe0);
   border-color: #efcacc;
   border-left-color: #3970dd;
 }
@@ -6076,3 +6076,24 @@ body {
 .workspace-tools span { margin-left: 8px; }
 .workspace-tools button { padding: 6px; border: 0; background: transparent; color: #424abe; }
 .workspace-tools [data-workspace="discard"] { color: #ae3232; }
+
+#streamReply:not(:empty) { white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.7 var(--font); color: var(--text); padding: 12px 4px; }
+#streamReply:not(:empty)::after { content: ' ▍'; color: #545bee; }
+#planMode { font: inherit; background: transparent; border: 0; color: inherit; padding: 0; cursor: pointer; }
+#planMode.in-plan { color: #4149d9; }
+#modelQuota { display: flex; flex-wrap: wrap; gap: 4px 10px; flex: 1; margin-left: 10px; }
+.quota-red { color: #c53030; }
+.quota-amber { color: #a15808; }
+
+.sprint-iter-select { font-size:13px; font-weight:500; white-space:nowrap; overflow:hidden; }
+#iterationOptions {
+  position:fixed; inset:auto; margin:0; padding:0; border:1px solid var(--border);
+  box-sizing:content-box; min-width:228px; max-height:160px; overflow-y:auto;
+  border-radius:8px; box-shadow:0 6px 20px #15234320; overscroll-behavior:contain;
+}
+.sprint-option { display:block; width:100%; text-align:left; padding:0 12px; height:32px;
+  font:500 13px var(--font); color:var(--text); background:white; border:none; }
+.sprint-option:hover,.sprint-option:focus-visible { background:#f3f5fa; outline-offset:-2px; }
+.sprint-option[aria-selected=true] { background:#ebeeff; color:#3947df; }
+.sprint-state { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+.sprint-state i { width:8px; height:8px; border-radius:50%; box-shadow:0 0 0 1px #0001; }

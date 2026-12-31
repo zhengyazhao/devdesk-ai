@@ -1,3 +1,4 @@
+import { readQuota } from './dialog.mjs';
 import { executable } from './engines.mjs';
 import { manageWorkspace } from './workspace.mjs';
 import crypto from 'node:crypto';
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
 import {
+  DATA_DIR, atomicWriteJson,
   appendTaskConversation,
   clearTaskConversation,
   detectHighRisk,
@@ -25,6 +27,7 @@ import {
 } from './store.mjs';
 import { createSeedState } from './seed.mjs';
 import {
+  boardAccount, invalidateBoard,
   configureAzureDefaults,
   fetchAzureAttachmentImage,
   fetchAzureSprintBoard,
@@ -35,7 +38,7 @@ import {
 } from './azure.mjs';
 import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
 import { isModelCompatibleWithEngine, isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
-import { buildBranchName, getRunnerConcurrencyState, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
+import { addRunMessage, buildBranchName, getRunnerConcurrencyState, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
 import { checkForAppUpdate, downloadLatestUpdateDmg, getCurrentAppVersion } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -573,6 +576,28 @@ const pendingAzureMoves = new Set();
 const workspaceLocks = new Set();
 let sprintGeneration = 0;
 const sprintReads = new Map();
+const previewFile = path.join(DATA_DIR, 'board-previews.json');
+function previewOwner(account, scope) {
+  return account?.accessToken && account.user
+    ? crypto.createHash('sha256').update(JSON.stringify([account.user, scope])).digest('hex') : '';
+}
+function previews(owner) {
+  if (!owner) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(previewFile, 'utf8'));
+    return data.owner === owner ? data.boards.filter(b => Date.now() - b.at < 86400000) : [];
+  } catch { return []; }
+}
+function savePreview(owner, result) {
+  if (!owner || !result?.ok || !result.sprint?.id) return;
+  // Persist only display fields, never descriptions, identity rules or task history.
+  const fields = ['id','azureWorkItemId','sprintOrder','assigneeColor','effort','remainingWork','workItemType',
+    'shortType','azureState','taskboardColumn','boardColumn','isArchived','assignee','title','parentId','sprintId'];
+  const items = result.items.map(item => Object.fromEntries(fields.map(k => [k,item[k]])));
+  const snapshot = {at:Date.now(), sprint:result.sprint, items};
+  const boards = previews(owner).filter(b => b.sprint.id !== snapshot.sprint.id).slice(-5);
+  try { atomicWriteJson(previewFile, {owner, boards:[...boards,snapshot]}); } catch { /* optional */ }
+}
 const sprintScope = () => JSON.stringify([config.azure?.organization, config.azure?.project, config.azure?.team]);
 const server = http.createServer(async (req, res) => {
   if (!isAllowedHost(req.headers.host)) {
@@ -754,6 +779,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 本机 AI 引擎可用模型列表（AGY CLI 与 Codex 当前账号动态查询）
+    if (method === 'GET' && pathname === '/api/engines/quota') {
+      return json(res, 200, {ok:true, windows:await readQuota(url.searchParams.get('engine'), config)});
+    }
     if (method === 'GET' && pathname === '/api/engines/models') {
       const force = url.searchParams.get('refresh') === '1';
       const result = await listAllEngineModels(config, { force, resetRejected: force });
@@ -991,6 +1019,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const r = await triggerAzureLogin({
           onSettled: async () => {
+            invalidateBoard();
             const latestStatus = await syncAzureStatusToConfig();
             emit('azure:status', latestStatus);
           },
@@ -1003,6 +1032,8 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/azure/logout') {
       try {
         const r = await triggerAzureLogout();
+        invalidateBoard();
+        try { fs.unlinkSync(previewFile); } catch {}
         config.azure.organization = '';
         config.azure.project = '';
         config.azure.team = '';
@@ -1017,6 +1048,10 @@ const server = http.createServer(async (req, res) => {
         return json(res, err.statusCode || 500, { ok: false, error: err.message || '退出 Azure 登录失败' });
       }
     }
+    if (method === 'GET' && pathname === '/api/azure/sprint-cache') {
+      const owner = previewOwner(await boardAccount(), sprintScope());
+      return json(res, 200, { boards:previews(owner) });
+    }
     if (method === 'GET' && (pathname === '/api/azure/sprint' || pathname === '/api/azure/sprint-preview')) {
       const preview = pathname.endsWith('-preview');
       const generation = preview ? sprintGeneration : ++sprintGeneration;
@@ -1025,10 +1060,16 @@ const server = http.createServer(async (req, res) => {
       const requestedIterationId = String(url.searchParams.get('iterationId') || '').trim();
       let result;
       try {
-        const key = JSON.stringify([scope, requestedIterationId]);
+        if (url.searchParams.has('refresh')) invalidateBoard();
+        const account = team && config.azure?.organization && config.azure?.project ? await boardAccount() : null;
+        const owner = previewOwner(account, scope);
+        if (scope !== sprintScope() || generation !== sprintGeneration) {
+          return json(res, 409, { ok:false, error:'迭代已切换，请刷新' });
+        }
+        const key = JSON.stringify([scope, owner, requestedIterationId]);
         if (!sprintReads.has(key)) {
           const read = fetchAzureSprintBoard({
-            team, organization: config.azure?.organization || '',
+            account, team, organization: config.azure?.organization || '',
             project: config.azure?.project || '', iterationId: requestedIterationId,
           }).finally(() => { if (sprintReads.get(key) === read) sprintReads.delete(key); });
           sprintReads.set(key, read);
@@ -1037,6 +1078,7 @@ const server = http.createServer(async (req, res) => {
         if (scope !== sprintScope() || (!preview && generation !== sprintGeneration)) {
           return json(res, 409, { ok: false, error: '迭代已切换，请刷新' });
         }
+        if (generation === sprintGeneration) savePreview(owner, result);
         if (preview) return json(res, 200, result);
       } catch (err) {
         return json(res, err.statusCode || 400, { ok: false, error: err.message || '同步 Azure 迭代失败' });
@@ -1515,6 +1557,11 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
 
       if (workspaceLocks.has(task)) return json(res, 409, { ok: false, error: '工作区正在处理' });
+      if (action === 'followup') {
+        if (detectHighRisk(String(body.text || '')).length) return json(res,403,{error:'补充消息涉及高风险操作，请人工处理'});
+        const result = await addRunMessage(task, body, persist, emit);
+        return json(res, result.ok ? 200 : 409, result);
+      }
       if (action === 'workspace') {
         if (task.activeRunId || ['running','queued'].includes(task.status)) {
           return json(res, 409, { ok: false, error: '请先停止运行中的任务' });
@@ -1692,6 +1739,7 @@ const server = http.createServer(async (req, res) => {
           task,
           mode,
           engine,
+          planning: body.planning === true,
           automatic: body.automatic === true,
           model: requestedModel,
           reasoningEffort: requestedEffort,
@@ -1797,6 +1845,7 @@ const server = http.createServer(async (req, res) => {
           task,
           mode: 'analyze',
           engine,
+          planning: body.planning === true,
           automatic: body.automatic === true,
           model: requestedModel,
           reasoningEffort: requestedEffort,

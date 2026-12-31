@@ -1147,14 +1147,33 @@ export async function triggerAzureLogout() {
   };
 }
 
+let directory;
+let boardAuth;
+export function invalidateBoard() {
+  directory = boardAuth = null;
+}
+
+export async function boardAccount() {
+  if (isMockTempAz() || getSafeTestAzureApiBase()) return checkAzureAccount();
+  const base = getAzureConfigDir();
+  const stamp = ['azureProfile.json', 'msal_token_cache.json', 'msal_token_cache.bin']
+    .map(file => fs.statSync(path.join(base, file), {throwIfNoEntry:false})?.mtimeMs).join('/');
+  if (boardAuth?.stamp === stamp && boardAuth.until > Date.now()) return boardAuth.promise;
+  const promise = checkAzureAccount();
+  boardAuth = { stamp, promise, until:Date.now() + 30000 };
+  const account = await promise;
+  if (!account.accessToken && boardAuth?.promise === promise) boardAuth = null;
+  return account;
+}
+
 // 只读同步 Azure DevOps 指定或当前迭代完整看板（全量时间线 + PBI + Task + 父子关系 + 真实自定义列）
-export async function fetchAzureSprintBoard({ team = '', organization = '', project = '', iterationId = '' } = {}) {
+export async function fetchAzureSprintBoard({ account: checkedAccount, team = '', organization = '', project = '', iterationId = '' } = {}) {
   const cleanIterationId = validateAzureIterationId(iterationId);
   const cleanExplicitOrg = validateAzureOrganization(String(organization || '').trim());
   const cleanExplicitProj = validateAzureProject(String(project || '').trim());
   // A configured board needs only the current token, not organization/project discovery.
   const configured = cleanExplicitOrg && cleanExplicitProj && !isMockTempAz();
-  const account = configured ? await checkAzureAccount() : null;
+  const account = configured ? (checkedAccount || await boardAccount()) : null;
   const status = account || await getAzureStatus({ fallbackOrg: cleanExplicitOrg, fallbackProject: cleanExplicitProj });
   const effectiveOrg = cleanExplicitOrg || status.organization || '';
   const effectiveProject = cleanExplicitProj || status.project || '';
@@ -1214,7 +1233,11 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
 
   try {
     // 1) 一次性拉取团队全部迭代时间线（含 past / current / future），支持前后迭代切换
-    const { stdout: iterOut } = await boardQuery('teamsettings/iterations?api-version=7.1', 'value',
+    const scope = JSON.stringify([acct.user, effectiveOrg, effectiveProject, effectiveTeam]);
+    const reusable = direct && acct.user && !getSafeTestAzureApiBase() && cleanIterationId;
+    const cached = reusable && directory?.scope === scope && directory.until > Date.now()
+      && directory.list.some(it => it.id === cleanIterationId);
+    const { stdout: iterOut } = cached ? {} : await boardQuery('teamsettings/iterations?api-version=7.1', 'value',
       [
         'boards', 'iteration', 'team', 'list',
         '--organization', effectiveOrg,
@@ -1224,7 +1247,10 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
       ],
       { timeout: 25_000 }
     );
-    const parsedIters = JSON.parse(iterOut || '[]');
+    const parsedIters = cached ? directory.list : JSON.parse(iterOut || '[]');
+    if (!cached && direct && acct.user && Array.isArray(parsedIters) && !getSafeTestAzureApiBase()) {
+      directory = { scope, list:parsedIters, until:Date.now() + 180000 };
+    }
     const validIters = (Array.isArray(parsedIters) ? parsedIters : []).filter((it) => it && it.id && it.name);
     if (validIters.length === 0) {
       return {
@@ -1289,7 +1315,8 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
 
     // 1.5) 并行拉取真实 Taskboard 自定义列定义及各工作项当前所在列
     const workItemColumnMap = new Map();
-    const [colsRes, wiColsRes, boardResult, relationsResult] = await Promise.allSettled([
+    const styles = isMockTempAz() || getSafeTestAzureApiBase() ? null : readTaskboard(sprint, acct.accessToken);
+    const [colsRes, wiColsRes, relationsResult] = await Promise.allSettled([
       boardQuery('taskboardcolumns?api-version=6.0-preview', 'columns',
         [
           'devops', 'invoke',
@@ -1314,7 +1341,6 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
         ],
         { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }
       ),
-      isMockTempAz() || getSafeTestAzureApiBase() ? null : readTaskboard(sprint, acct.accessToken),
       boardQuery(`teamsettings/iterations/${encodeURIComponent(targetId)}/workitems?api-version=7.1`, 'workItemRelations',
         [
           'boards', 'iteration', 'team', 'list-work-items',
@@ -1327,9 +1353,6 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
         { timeout: 25_000, maxBuffer: 5 * 1024 * 1024 }
       ),
     ]);
-    const board = boardResult.value;
-    sprint.stylesAvailable = Boolean(board?.hasStyles);
-    sprint.orderAvailable = Boolean(board?.order.size);
     if (colsRes.status === 'fulfilled') {
       try {
         const parsedCols = JSON.parse(colsRes.value.stdout || '{}');
@@ -1437,6 +1460,10 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
       titleById.set(Number(wi.id), String(wi.fields?.['System.Title'] || ''));
     }
 
+    const board = await styles;
+    sprint.stylesAvailable = Boolean(board?.hasStyles);
+    sprint.stateColors = board?.stateColors || {};
+    sprint.orderAvailable = Boolean(board?.order.size);
     const fallbackOrder = new Map(ids.map((id, i) => [id, i]));
     const items = rawItems.map((wi) => {
       const f = wi.fields || {};

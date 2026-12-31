@@ -24,6 +24,24 @@ final class DesktopUpdate {
         if let staging = staging { try? FileManager.default.removeItem(at: staging) }
     }
 
+    static func systemProxy(_ address: String) -> String? {
+        // Finder launches usually have no shell proxy variables.
+        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
+           let url = URL(string: address),
+           let proxies = CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue() as? [[String: Any]],
+           let proxy = proxies.first, let type = proxy[kCFProxyTypeKey as String] as? String,
+           type == (kCFProxyTypeHTTPS as String) || type == (kCFProxyTypeHTTP as String),
+           let host = proxy[kCFProxyHostNameKey as String] as? String,
+           let port = proxy[kCFProxyPortNumberKey as String] as? Int, (1...65535).contains(port) {
+            var endpoint = URLComponents()
+            endpoint.scheme = "http"
+            endpoint.host = host
+            endpoint.port = port
+            return endpoint.string
+        }
+        return nil
+    }
+
     private func run(_ args: [String]) throws {
         guard let script = Bundle.main.path(forResource: "update", ofType: "sh") else { throw Failure.invalid }
         let p = Process()
@@ -34,20 +52,8 @@ final class DesktopUpdate {
         for key in ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] {
             env[key] = ProcessInfo.processInfo.environment[key]
         }
-        // Finder launches usually have no shell proxy variables.
-        if env["https_proxy"] == nil, env["HTTPS_PROXY"] == nil,
-           let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
-           let url = URL(string: "https://github.com"),
-           let proxies = CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue() as? [[String: Any]],
-           let proxy = proxies.first, let type = proxy[kCFProxyTypeKey as String] as? String,
-           type == (kCFProxyTypeHTTPS as String) || type == (kCFProxyTypeHTTP as String),
-           let host = proxy[kCFProxyHostNameKey as String] as? String,
-           let port = proxy[kCFProxyPortNumberKey as String] as? Int, (1...65535).contains(port) {
-            var endpoint = URLComponents()
-            endpoint.scheme = "http"
-            endpoint.host = host
-            endpoint.port = port
-            env["https_proxy"] = endpoint.string
+        if env["https_proxy"] == nil, env["HTTPS_PROXY"] == nil {
+            env["https_proxy"] = Self.systemProxy("https://github.com")
         }
         p.environment = env
         try p.run()

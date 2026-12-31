@@ -28,6 +28,7 @@ test('迭代顺序取自对应任务板，人员色按账号匹配，忽略同�
   const html = page([rule('Approved', '#ffdfe0', 'System.State'), rule('Lee <lee@example.org>', '#80f8ff')]);
   const board = parseTaskboard(html, 's1');
   assert.deepEqual([...board.order.keys()], [21, 19]);
+  assert.deepEqual(board.stateColors, { approved: '#ffdfe0' });
   assert.equal(board.colorFor(42), '#80f8ff');
   assert.equal(board.colorFor(42, { uniqueName: 'LEE@EXAMPLE.ORG' }), '#80f8ff');
   assert.equal(board.colorFor(42, { displayName: 'Lee', uniqueName: 'other@example.org' }), '');

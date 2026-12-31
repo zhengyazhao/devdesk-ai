@@ -36,7 +36,11 @@ export function resolveEngine(name, configured, home = os.homedir(), search = pr
 }
 
 export function engineEnv(bin) {
-  return { ...process.env, NO_COLOR: '1', PATH: [path.dirname(bin), process.env.PATH].filter(Boolean).join(':') };
+  const { DEVDESK_CODEX_PROXY, ...env } = process.env;
+  if (DEVDESK_CODEX_PROXY && !env.HTTPS_PROXY && !env.https_proxy && path.basename(bin) === 'codex') {
+    env.HTTPS_PROXY = DEVDESK_CODEX_PROXY;
+  }
+  return { ...env, NO_COLOR: '1', PATH: [path.dirname(bin), process.env.PATH].filter(Boolean).join(':') };
 }
 
 // Read only account presence and catalog metadata. Never request tokens or expose account fields.
