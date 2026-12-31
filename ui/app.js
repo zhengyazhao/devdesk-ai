@@ -1526,7 +1526,10 @@
     return items.join('');
   }
 
-  // 待办只聚合已加入待办（inInbox === true）且未归档的任务，并包含 running 实时执行态！
+  function hasArchive(task) {
+    return task.status === 'archived' || Boolean(task.inboxArchive);
+  }
+
   function getInboxTasks() {
     return state.tasks.filter((t) => t.inInbox && t.status !== 'archived');
   }
@@ -1950,7 +1953,7 @@
           method: 'POST',
           body: JSON.stringify({ reason }),
         });
-        toast(reason === '确认完成' ? '已完成并自动归档（可在设置 → 已归档查看）' : '已结束并自动归档（可在设置 → 已归档查看）');
+        toast('待办已归档，原平台状态未修改');
         state.fromBoard = false;
         if (inDrawer) closeDrawer();
         await loadState(false);
@@ -2315,7 +2318,7 @@
             method: 'POST',
             body: JSON.stringify({ reason }),
           });
-          toast(reason === '确认完成' ? '已验收并归档（可在归档记录查看）' : '已归档（可在归档记录查看）');
+          toast('待办已归档，原平台状态未修改');
           if (state.drawerTaskId === id) closeDrawer();
           await loadState(true);
         } catch (err) {
@@ -2591,7 +2594,7 @@
         <div class="chat-decision">
           <span class="chat-decision-tip">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>
-            <span>确认完成后归档，PR 保持开放</span>
+            <span>仅归档待办，PR 保持开放</span>
           </span>
           <div class="chat-decision-actions">
             <button class="btn btn-secondary btn-sm" id="finishBtn" type="button">✓ 确认完成</button>
@@ -2629,7 +2632,7 @@
                 <summary class="chat-icon-btn" title="更多操作" aria-label="更多操作">···</summary>
                 <div class="chat-more-popover">
                   <button type="button" id="removeInboxBtn">移出待办</button>
-                  <button type="button" class="is-danger" id="endBtn">直接结束归档</button>
+                  <button type="button" class="is-danger" id="endBtn">结束本次待办</button>
                 </div>
               </details>
             ` : ''}
@@ -2871,8 +2874,16 @@
   }
 
   // ============ 钉钉全宽收件箱列表 & 轻量原文抽屉 ============
+  function dingTalkTag(task) {
+    if (task.highRisk) return '<span class="dt-tag-risk">高风险</span>';
+    if (task.inInbox) return '<span class="in-inbox-tag">已在待办</span>';
+    return `<span class="dt-tag-new">${task.inboxArchive ? '待办已结束' : '新单'}</span>`;
+  }
+
   function renderDingTalkPage() {
-    const allDt = state.tasks.filter((t) => t.source === 'dingtalk' && t.status !== 'archived');
+    const verifying = state.tasks.filter(t => t.source === 'dingtalk' && t.verifyOA).length;
+    const allDt = state.tasks.filter(t => t.source === 'dingtalk' && !t.verifyOA &&
+      !['completed','reassigned','terminated'].includes(t.externalState) && t.status !== 'archived');
     const pendingCnt = allDt.filter((t) => !t.inInbox).length;
     const inInboxCnt = allDt.filter((t) => t.inInbox).length;
 
@@ -2894,9 +2905,7 @@
     const rowsHtml = filtered.map((t) => {
       const { preview } = splitDingTalkSummary(t.summary);
       const isSelected = state.drawerTaskId === t.id && state.drawerMode === 'dingtalk';
-      const statusTag = t.highRisk
-        ? '<span class="dt-tag-risk">高风险</span>'
-        : (t.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : '<span class="dt-tag-new">新单</span>');
+      const statusTag = dingTalkTag(t);
       return `
         <div class="dt-row ${isSelected ? 'is-selected' : ''} ${t.highRisk ? 'is-high-risk' : ''}" data-dt-row="${esc(t.id)}" role="button" tabindex="0">
           <div class="dt-row-main">
@@ -2916,7 +2925,6 @@
             ${t.inInbox
               ? `<button class="kanban-btn" data-dt-go="${esc(t.id)}" type="button">去待办 →</button>`
               : `<button class="kanban-btn primary" data-dt-add="${esc(t.id)}" type="button">+ 加入待办</button>`}
-            <button class="kanban-btn" data-dt-finish="${esc(t.id)}" type="button">结束</button>
           </div>
         </div>
       `;
@@ -3014,6 +3022,7 @@
           </div>
         </div>
         <div class="dt-list-wrap">
+          ${verifying ? `<div class="sprint-readonly">${verifying} 条旧工单待核实，请同步 OA。仍需处理的原单会自动恢复。</div>` : ''}
           ${rowsHtml
             ? `<div class="dt-list-card">${rowsHtml}</div>`
             : (!isDtLoggedIn && allDt.length === 0
@@ -3152,29 +3161,12 @@
         openDrawer(id, 'inbox');
       });
     });
-
-    els.detailPane.querySelectorAll('[data-dt-finish]').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const id = btn.dataset.dtFinish;
-        try {
-          await api(`/api/tasks/${encodeURIComponent(id)}/finish`, { method: 'POST', body: JSON.stringify({ reason: '已结束' }) });
-          toast('已结束并归档（可在设置 → 已归档查看）');
-          if (state.drawerTaskId === id) closeDrawer();
-          await loadState(true);
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      });
-    });
   }
 
   function renderDingTalkDrawer(task) {
     els.drawerPanel.classList.remove('drawer-wide');
     const { mainText, comments } = splitDingTalkSummary(task.summary);
-    const statusTag = task.highRisk
-      ? '<span class="dt-tag-risk">高风险拦截</span>'
-      : (task.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : '<span class="dt-tag-new">新单</span>');
+    const statusTag = dingTalkTag(task);
 
     const dtScrollSnap = snapshotDrawerScroll(`dingtalk:${task.id}`);
     els.drawerPanel.innerHTML = `
@@ -3192,7 +3184,7 @@
           <span>提交人：<strong>${esc(task.submitter || '未知')}</strong></span>
           <span>更新：<strong>${relTime(task.updatedAt)}</strong></span>
         </div>
-        ${task.highRisk ? `<div class="risk-banner" style="margin-bottom:16px">命中敏感词（${esc((task.riskReasons || []).join('、'))}），仅支持人工处理后结束归档。</div>` : ''}
+        ${task.highRisk ? `<div class="risk-banner" style="margin-bottom:16px">命中敏感词（${esc((task.riskReasons || []).join('、'))}），请在钉钉处理原单。</div>` : ''}
         <div class="section-block">
           <div class="section-head">
             <span class="section-label">工单正文</span>
@@ -3222,7 +3214,6 @@
             ${task.inInbox
               ? `<button class="btn btn-primary" id="dtGoInboxBtn" type="button">去待办处理</button>`
               : `<button class="btn btn-primary" id="dtAddInboxBtn" type="button">加入待办</button>`}
-            <button class="btn btn-secondary" id="dtFinishBtn" type="button">结束</button>
           </div>
         </div>
       </div>
@@ -3261,15 +3252,7 @@
         openDrawer(id, 'inbox');
       };
     }
-    const finBtn = els.drawerPanel.querySelector('#dtFinishBtn');
-    if (finBtn) {
-      finBtn.onclick = async () => {
-        await api(`/api/tasks/${encodeURIComponent(task.id)}/finish`, { method: 'POST', body: JSON.stringify({ reason: '已结束' }) });
-        toast('已结束并归档');
-        closeDrawer();
-        await loadState(true);
-      };
-    }
+
   }
 
   function renderDrawer() {
@@ -3444,6 +3427,9 @@
       btn.onclick = () => openDrawer(btn.dataset.drawerChild);
     });
 
+    if (task.azureCompleted) {
+      els.drawerPanel.querySelectorAll('.sprint-drawer-footer button').forEach(el => { el.disabled = true; });
+    }
     const addBtn = document.getElementById('drawerAddInboxBtn');
     if (addBtn) {
       addBtn.onclick = async () => {
@@ -3711,7 +3697,7 @@
       if (curSprintProj && tProj && tProj !== curSprintProj) return false;
       return true;
     });
-    const liveItems = sprintItems.filter(t => isPastSprint || (t.status !== 'archived' && !t.azureCompleted));
+    const liveItems = sprintItems.filter(t => isPastSprint || !t.azureCompleted);
     const progress = new Map();
     for (const item of sprintItems) {
       if (!item.parentId || item.shortType === 'PBI') continue;
@@ -4104,7 +4090,7 @@
 
     const archSubEl = document.getElementById('macArchivedSub');
     if (archSubEl) {
-      const n = state.tasks.filter((t) => t.status === 'archived').length;
+      const n = state.tasks.filter(hasArchive).length;
       archSubEl.textContent = n > 0 ? `查看已归档的 ${n} 条任务记录` : '查看已归档的任务记录';
     }
   }
@@ -5037,7 +5023,7 @@
 
   function renderSettingsPage() {
     const cfg = state.config || { repos: [], dingtalk: {}, azure: {}, redlines: [] };
-    const archivedTasks = state.tasks.filter((t) => t.status === 'archived');
+    const archivedTasks = state.tasks.filter(hasArchive);
 
     if (state.settingsTab === 'archived') {
       state.settingsDirty = false;
@@ -5064,11 +5050,13 @@
               <div class="mac-left">
                 <div class="mac-pair">
                   <strong>${esc(t.title)}</strong>
-                  <small>${esc(t.id)} · ${esc(t.sourceLabel || (t.source === 'azure' ? 'Azure' : '钉钉'))} · ${esc(t.assignee || t.submitter || '未知')} · ${esc(t.archiveReason || '已归档')} · ${esc(relTime(t.archivedAt || t.updatedAt))}</small>
+                  <small>${esc(t.id)} · ${esc(t.sourceLabel || (t.source === 'azure' ? 'Azure' : '钉钉'))} · ${esc(t.assignee || t.submitter || '未知')} · ${esc(t.archiveReason || (t.verifyOA ? '待办已结束 · 原单待同步' : '待办 · ' + (t.inboxArchive?.reason || '已结束')))} · ${esc(relTime(t.archivedAt || t.inboxArchive?.at || t.updatedAt))}</small>
                 </div>
               </div>
               <div class="mac-right">
-                <button class="mac-btn" data-unarchive-id="${esc(t.id)}" type="button">还原</button>
+                ${t.verifyOA ? '<small>待核实原单</small>' : t.status === 'archived' || t.azureCompleted || !t.inboxArchive
+                  ? '<small>按原平台同步</small>'
+                  : `<button class="mac-btn" data-unarchive-id="${esc(t.id)}" type="button">恢复到待办</button>` }
               </div>
             </div>
           `
@@ -5118,9 +5106,11 @@
       bindComposingSearchInput('archSearch', 'archiveSearch', renderSettingsPage);
       els.detailPane.querySelectorAll('[data-unarchive-id]').forEach((b) => {
         b.onclick = async () => {
-          await api(`/api/tasks/${encodeURIComponent(b.dataset.unarchiveId)}/unarchive`, { method: 'POST' });
-          toast('已还原到活列表');
-          await loadState(true);
+          try {
+            await api(`/api/tasks/${encodeURIComponent(b.dataset.unarchiveId)}/unarchive`, { method: 'POST' });
+            toast('已恢复到待办，原平台状态未修改');
+            await loadState(true);
+          } catch (err) { toast(err.message, 'error'); }
         };
       });
       return;

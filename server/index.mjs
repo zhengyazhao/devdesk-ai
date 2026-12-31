@@ -1,3 +1,4 @@
+import { finishInbox, resumeInbox, sourceClosed } from './task-state.mjs';
 import { readQuota } from './dialog.mjs';
 import { executable } from './engines.mjs';
 import { manageWorkspace } from './workspace.mjs';
@@ -277,6 +278,8 @@ const dingtalkClient = new DingTalkStreamClient({
   onOaTaskUpdated: async (externalId, parsed) => {
     const task = state.tasks.find((t) => t.externalId === externalId);
     if (!task || task.status === 'archived') return;
+    const recovered = task.verifyOA;
+    delete task.verifyOA;
     const nextTitle = parsed.title || task.title;
     const bodyChanged = task.title !== nextTitle || task.summary !== parsed.summary;
     task.title = nextTitle;
@@ -306,20 +309,20 @@ const dingtalkClient = new DingTalkStreamClient({
       taskId: task.id,
       taskTitle: task.title,
       actor: '钉钉 OA',
-      action: '工单内容/评论更新',
+      action: recovered ? '已核实并恢复钉钉原单' : '工单内容/评论更新',
       summary: `已同步最新表单与补充评论（未自动重启执行）`,
       level: 'info',
       createdAt: new Date().toISOString(),
     });
     persist();
     emit('state:changed', { reason: 'oa-updated', taskId: task.id });
-    notifyMacOS('DevDesk AI · 工单有新补充', `${task.title} 已同步最新评论`);
+    if (!recovered) notifyMacOS('DevDesk AI · 工单有新补充', `${task.title} 已同步最新评论`);
   },
   onOaTaskAutoArchived: async (externalId, { reason, externalState, parsed }) => {
     const task = state.tasks.find((t) => t.externalId === externalId);
     if (!task || task.status === 'archived') return;
     if (task.activeRunId || ['running', 'queued', 'pending_review'].includes(task.status)) return;
-    if (task.activeRunId || ['running', 'queued', 'pending_review', 'archived'].includes(task.status)) return;
+    delete task.verifyOA;
     if (parsed) {
       task.title = parsed.title || task.title;
       task.summary = parsed.summary;
@@ -1109,7 +1112,7 @@ const server = http.createServer(async (req, res) => {
           if (t.source !== 'azure' || syncedIdSet.has(t.id)) return true;
           const isUntouchedBrowseCard =
             !t.failedWorktreePath && !t.savedWorkspaces?.length &&
-            !t.inInbox &&
+            !t.inboxArchive && !t.conversationCount && !t.inInbox &&
             !t.analysisReady &&
             !t.pr &&
             !t.activeRunId &&
@@ -1139,7 +1142,7 @@ const server = http.createServer(async (req, res) => {
                 existing.activeRunId ||
                 existing.status === 'running' ||
                 existing.status === 'queued' ||
-                existing.inInbox ||
+                existing.inboxArchive || existing.inInbox ||
                 existing.analysisReady ||
                 existing.pr ||
                 existing.failedWorktreePath || existing.savedWorkspaces?.length ||
@@ -1208,6 +1211,7 @@ const server = http.createServer(async (req, res) => {
             existing.shortType = item.shortType;
             existing.azureState = item.azureState;
             existing.azureCompleted = Boolean(item.isArchived);
+            existing.isArchived = existing.azureCompleted;
             existing.taskboardColumn = item.taskboardColumn;
             existing.boardColumn = item.boardColumn;
             const sameTeam = existing.sprintTeam === result.sprint.team &&
@@ -1493,6 +1497,7 @@ const server = http.createServer(async (req, res) => {
         );
         task.azureState = resAz.azureState;
         task.azureCompleted = Boolean(resAz.isArchived);
+        task.isArchived = task.azureCompleted;
         task.taskboardColumn = resAz.taskboardColumn;
         task.boardColumn = resAz.boardColumn;
         task.updatedAt = now;
@@ -1557,6 +1562,11 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
 
       if (workspaceLocks.has(task)) return json(res, 409, { ok: false, error: '工作区正在处理' });
+      if (['authorize','correct','queue','unarchive'].includes(action) || (action === 'inbox' && body.inInbox !== false)) {
+        if (task.verifyOA || sourceClosed(task) || task.status === 'archived') {
+          return json(res, 409, { ok:false, error:'请先同步原平台，确认工单仍可处理' });
+        }
+      }
       if (action === 'followup') {
         if (detectHighRisk(String(body.text || '')).length) return json(res,403,{error:'补充消息涉及高风险操作，请人工处理'});
         const result = await addRunMessage(task, body, persist, emit);
@@ -1606,12 +1616,8 @@ const server = http.createServer(async (req, res) => {
         if (!add && (task.activeRunId || task.status === 'running' || task.status === 'queued')) {
           return json(res, 409, { ok: false, error: '任务正在执行或排队中，请先中止后再移出待办' });
         }
-        task.inInbox = add;
-        if (add && (task.status === 'not_started' || task.status === 'archived')) {
-          task.status = task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'pending_analysis');
-          task.archivedAt = null;
-          task.archiveReason = null;
-        }
+        if (add) resumeInbox(task);
+        else task.inInbox = false;
         task.updatedAt = new Date().toISOString();
         state.logs.unshift({
           id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1730,10 +1736,6 @@ const server = http.createServer(async (req, res) => {
         }
         if (cleanedPlan && cleanedPlan.length > 0) {
           task.plan = cleanedPlan;
-        }
-        if (task.status === 'archived') {
-          task.archivedAt = null;
-          task.archiveReason = null;
         }
         const r = startTaskRun({
           task,
@@ -1858,27 +1860,21 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'finish' || action === 'approve') {
+        if (!task.inInbox) return json(res, 409, {ok:false, error:'该任务已不在待办中'});
         if (task.status === 'running' || task.status === 'queued') {
           await stopTaskRun(taskId, () => state, persist, emit, () => config);
         }
         const reason = String(body.reason || (task.status === 'pending_review' ? '确认完成' : '已结束')).trim();
-        task.status = 'archived';
-        task.inInbox = false;
-        task.runStage = null;
-        task.archivedAt = new Date().toISOString();
-        task.archiveReason = reason;
-        task.externalNotice = null;
-        task.externalState = null;
-        task.updatedAt = task.archivedAt;
+        finishInbox(task, reason, new Date().toISOString());
         state.logs.unshift({
           id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           taskId: task.id,
           taskTitle: task.title,
           actor: '负责人',
-          action: task.pr ? '确认完成 · 已归档' : '结束 · 已归档',
+          action: task.pr ? '确认完成 · 待办已归档' : '结束 · 待办已归档',
           summary: reason,
           level: 'success',
-          createdAt: task.archivedAt,
+          createdAt: task.inboxArchive.at,
         });
         persist();
         emit('state:changed', { reason: 'archived', taskId });
@@ -1889,16 +1885,8 @@ const server = http.createServer(async (req, res) => {
         if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
           return json(res, 409, { ok: false, error: '任务仍在执行或排队中，无法还原' });
         }
-        task.activeRunId = null;
-        task.runStage = null;
-        task.status = task.source === 'azure' && !task.inInbox
-          ? 'not_started'
-          : (task.pr ? 'pending_review' : (task.analysisReady ? 'plan_ready' : 'pending_analysis'));
-        task.archivedAt = null;
-        task.archiveReason = null;
-        task.azureCompleted = false;
-        task.externalNotice = null;
-        task.externalState = null;
+        if (!task.inboxArchive) return json(res, 409, {ok:false, error:'没有可恢复的待办记录'});
+        resumeInbox(task);
         task.updatedAt = new Date().toISOString();
         persist();
         emit('state:changed', { reason: 'unarchived', taskId });

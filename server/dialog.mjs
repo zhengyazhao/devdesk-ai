@@ -1,3 +1,4 @@
+import { getCurrentAppVersion } from './updater.mjs';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
@@ -162,7 +163,7 @@ export function runDialog({ engine, bin, cwd, prompt, model, effort, develop, pl
         if (codex) handleCodex(j); else handleAgy(j);
       } catch { /* ignore non-protocol CLI diagnostics */ }
     });
-    if (codex) rpc(1,'initialize',{clientInfo:{name:'devdesk',version:'1.0.11'},capabilities:{experimentalApi:true}});
+    if (codex) rpc(1,'initialize',{clientInfo:{name:'devdesk',version:getCurrentAppVersion()},capabilities:{experimentalApi:true}});
     else { agyPrompt(prompt); ready(); }
   });
 }
