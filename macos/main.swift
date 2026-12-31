@@ -20,6 +20,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private var healthURL: URL { URL(string: "http://127.0.0.1:\(serverPort)/api/health")! }
     private var update: DesktopUpdate?
     private var checking = false
+    private var manualCheck = false
+    private var lastUpdateState = ""
+    private func reportUpdate(_ phase: String, _ message: String, _ bytes: Int = 0, _ total: Int = 0) {
+        let payload: [String: Any] = ["phase": phase, "message": message, "bytes": bytes, "total": total]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8), json != lastUpdateState else { return }
+        lastUpdateState = json
+        if phase != "download" || bytes == 0 { NSLog("DevDesk 更新 %@", message) }
+        replayUpdate()
+    }
+
+    private func replayUpdate() {
+        if !lastUpdateState.isEmpty {
+            webView?.evaluateJavaScript("window.__devdeskUpdate?.(\(lastUpdateState))")
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { replayUpdate() }
+
     private var restart = false
     private var installing = false
     private var bundleVersion: String {
@@ -495,39 +514,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         checkUpdates(manual: true)
     }
 
-    private func notice(_ message: String) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.runModal()
-    }
-
     private func checkUpdates(manual: Bool) {
         if installing { return }
         if let update = update {
-            if manual { promptToInstall(update) }
+            if manual { replayUpdate(); promptToInstall(update) }
             return
         }
         if checking {
-            if manual { notice("正在检查、下载并验证更新，请稍后再试。") }
+            if manual { manualCheck = true; replayUpdate() }
             return
         }
         checking = true
+        manualCheck = manual
+        reportUpdate("check", "正在检查更新…")
         let current = bundleVersion
         DispatchQueue.global(qos: .utility).async {
             let result = Result<DesktopUpdate?, Error> {
                 let candidate = try DesktopUpdate()
-                return try candidate.download(after: current) ? candidate : nil
+                let found = try candidate.download(after: current) { phase, version, bytes, total in
+                    DispatchQueue.main.async {
+                        self.reportUpdate(phase, phase == "verify" ? "正在验证 v\(version) 构建证明…" : "正在下载 v\(version)", bytes, total)
+                    }
+                }
+                return found ? candidate : nil
             }
             DispatchQueue.main.async {
                 self.checking = false
                 switch result {
                 case .success(let candidate?):
                     self.update = candidate
+                    self.reportUpdate("ready", "v\(candidate.version) 已准备就绪")
                     self.promptToInstall(candidate)
                 case .success(nil):
-                    if manual { self.notice("当前已是最新版本 v\(current)") }
-                case .failure:
-                    if manual { self.notice("未能下载或验证更新，已保留当前版本。请稍后再试。") }
+                    self.reportUpdate(self.manualCheck ? "latest" : "idle", "当前已是最新版本 v\(current)")
+                case .failure(let error):
+                    let message: String
+                    switch error {
+                    case DesktopUpdate.Failure.timeout: message = "下载超时或中断，请检查网络后重试"
+                    case DesktopUpdate.Failure.network: message = "无法获取更新文件，请检查网络连接或磁盘空间"
+                    case DesktopUpdate.Failure.verification: message = "构建证明验证失败，已保留原版本"
+                    default: message = "版本信息无效，已保留原版本"
+                    }
+                    self.reportUpdate("error", message)
                 }
             }
         }
@@ -548,6 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     private func cancelUpdate(_ message: String) {
+        reportUpdate(update == nil ? "error" : "ready", message)
         restart = false
         window?.ignoresMouseEvents = false
         webView?.isHidden = false
@@ -602,6 +631,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             do {
                 try update.stage()
                 DispatchQueue.main.async { self.stopForUpdate() }
+            } catch DesktopUpdate.Failure.replacement {
+                DispatchQueue.main.async {
+                    self.update = nil
+                    self.cancelUpdate("请先将应用移至可写的应用程序目录，退出 DMG 后再启动。")
+                }
             } catch {
                 DispatchQueue.main.async {
                     self.update = nil

@@ -21,7 +21,9 @@ verify() {
 }
 
 fetch() {
-  curl -q -fsSL --proto '=https' --max-redirs 6 --connect-timeout 12 --max-time 300 \
+  local limit=45
+  if [[ "$2" == *.dmg ]]; then limit=1200; fi
+  curl -q -fsSL --proto '=https' --max-redirs 6 --connect-timeout 12 --speed-limit 256 --speed-time 30 --max-time "$limit" \
     --retry 1 --max-filesize "$1" "$base/$2" -o "$3"
 }
 
@@ -37,7 +39,8 @@ case "$1" in
     if [[ "$1" == download ]]; then
       fetch 2097152 "download/v$version/provenance.json" "$proof"
       fetch 209715200 "download/v$version/DevDesk-AI-$version.dmg" "$dmg"
-      verify "$dmg" "$proof"
+      touch "$dir/verifying"
+      verify "$dmg" "$proof" || exit 90
       exit
     fi
     # Revalidate after deferral. Never mount an unverified disk image.

@@ -1,3 +1,5 @@
+import { verifiedWorktree, forgetWorktree } from './workspace.mjs';
+export { cleanupTaskWorktree } from './workspace.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -117,7 +119,7 @@ function slugifyId(id = 'task') {
     .replace(/^-+|-+$/g, '') || 'task';
 }
 
-function buildBranchName(task) {
+export function buildBranchName(task) {
   if (task.branch && task.branch !== 'main' && task.branch !== 'master') {
     return task.branch;
   }
@@ -368,81 +370,6 @@ async function branchExists(repoPath, branch) {
     return true;
   } catch {
     return false;
-  }
-}
-
-async function safeRemoveWorktree(repoPath, worktreePath) {
-  if (!worktreePath) return;
-  try {
-    if (fs.existsSync(worktreePath)) {
-      await runGit(repoPath, ['worktree', 'remove', '--force', worktreePath]);
-    }
-  } catch {
-    try {
-      fs.rmSync(worktreePath, { recursive: true, force: true });
-      await runGit(repoPath, ['worktree', 'prune']);
-    } catch {
-      // 忽略清理警告
-    }
-  }
-}
-
-function isInsideWorktreesDir(targetPath) {
-  if (!targetPath) return false;
-  try {
-    fs.mkdirSync(WORKTREES_DIR, { recursive: true });
-    const baseReal = fs.realpathSync(WORKTREES_DIR);
-    if (!fs.existsSync(targetPath)) {
-      const resolved = path.resolve(targetPath);
-      return resolved.startsWith(baseReal + path.sep);
-    }
-    const targetReal = fs.realpathSync(targetPath);
-    return targetReal.startsWith(baseReal + path.sep);
-  } catch {
-    return false;
-  }
-}
-
-export async function cleanupTaskWorktree(task, repoPath = null) {
-  const wtPath = task?.failedWorktreePath;
-  if (!wtPath) return;
-  if (!isInsideWorktreesDir(wtPath)) {
-    console.error(`[runner] 拒绝清理 WORKTREES_DIR 之外的路径：${wtPath}`);
-    return;
-  }
-  let gitRoot = repoPath || task?.failedWorktreeRepoPath || null;
-  if (!gitRoot) {
-    try {
-      const dotGit = path.join(wtPath, '.git');
-      if (fs.existsSync(dotGit) && fs.statSync(dotGit).isFile()) {
-        const content = fs.readFileSync(dotGit, 'utf8').trim();
-        const m = content.match(/^gitdir:\s*(.+)$/);
-        if (m) {
-          const gitdir = path.resolve(wtPath, m[1].trim());
-          const marker = `${path.sep}.git${path.sep}worktrees${path.sep}`;
-          const idx = gitdir.indexOf(marker);
-          if (idx > 0) gitRoot = gitdir.slice(0, idx);
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  if (gitRoot) {
-    const roots = resolveGitRoots(gitRoot);
-    await safeRemoveWorktree(roots.length > 0 ? roots[0] : gitRoot, wtPath);
-  } else if (fs.existsSync(wtPath)) {
-    try {
-      fs.rmSync(wtPath, { recursive: true, force: true });
-    } catch (err) {
-      console.error(`[runner] 清理失败工作区失败（${wtPath}）：`, err?.message || err);
-    }
-  }
-  if (!fs.existsSync(wtPath)) {
-    task.failedWorktreePath = null;
-    if ('failedWorktreeRepoPath' in task) delete task.failedWorktreeRepoPath;
-  } else {
-    console.error(`[runner] 失败工作区仍存在，保留记录以便排查：${wtPath}`);
   }
 }
 
@@ -847,22 +774,19 @@ export async function stopTaskRun(taskId, getState, persist, emit, getConfig = n
       await waitForChildExit(runningChild, 2500);
       clearTimeout(forceTimer);
     }
-    if (job.worktreePath && isInsideWorktreesDir(job.worktreePath)) {
-      await safeRemoveWorktree(job.repoPath, job.worktreePath);
-    }
     if (activeJobs.get(taskId)?.runId === job.runId) {
       activeJobs.delete(taskId);
     }
   }
-  await cleanupTaskWorktree(task, job?.repoPath || null);
+
 
   task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
   task.activeRunId = null;
   task.runStage = null;
   task.stopReason = '已由负责人手动中止';
   task.updatedAt = new Date().toISOString();
-  appendLiveLog(task, '已手动中止执行并清理隔离工作区。', emit);
-  addAuditLog(state, task, '负责人', '中止任务', '手动停止后台执行，旧任务输出将被丢弃', 'warn');
+  appendLiveLog(task, '已停止执行，保留已有隔离工作区。', emit);
+  addAuditLog(state, task, '负责人', '中止任务', '手动停止后台执行，已保留已有工作区', 'warn');
   recordTurn(task, { role: 'user', kind: 'run_stopped', summary: '手动中止执行' });
   persist();
   emit('state:changed', { reason: 'stopped', taskId });
@@ -1053,9 +977,6 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
     (async () => {
       const engineLabel = chosenEngine.toUpperCase();
       try {
-        if (task.failedWorktreePath) {
-          await cleanupTaskWorktree(task, jobRepo.path);
-        }
         if (!isStillActive()) return;
 
         if (isAnalyze) {
@@ -1179,13 +1100,15 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       const gitRepoPath = devGitRoots[0];
       job.repoPath = gitRepoPath;
 
-      const branch = buildBranchName(task);
+      const resume = task.failedWorktreePath ? await verifiedWorktree(task, gitRepoPath) : null;
+      const branch = resume?.branch || (task.startFresh
+        ? `feat/${slugifyId(task.id)}-${runId}` : buildBranchName(task));
       const baseBranch = jobRepo.baseBranch || 'main';
       if (/^(?:refs\/heads\/)?(?:main|master|test)$/i.test(branch) || branch === baseBranch) {
         throw new Error('安全红线拦截：禁止直接操作 main/master/test 或开发基线分支');
       }
 
-      const worktreePath = path.join(WORKTREES_DIR, `${slugifyId(task.id)}-${runId}`);
+      const worktreePath = resume?.dir || path.join(WORKTREES_DIR, `${slugifyId(task.id)}-${runId}`);
       job.worktreePath = worktreePath;
 
       let baseRef = baseBranch;
@@ -1203,21 +1126,30 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
 
       const exists = await branchExists(gitRepoPath, branch);
       if (!isStillActive()) return;
-      setStage('创建隔离分支…');
+      setStage(resume ? '继续上次开发…' : '创建隔离分支…');
       appendLiveLog(task, exists ? `复用已有分支 ${branch} 创建隔离工作区...` : `基于 ${baseRef} 创建隔离分支 ${branch}...`, emit);
-      if (exists) {
+      if (resume) {
+        appendLiveLog(task, '继续已保留的改动，未重置工作区', emit);
+      } else if (exists) {
         await runGit(gitRepoPath, ['worktree', 'add', worktreePath, branch], 30_000, (c) => (job.child = c));
       } else {
         await runGit(gitRepoPath, ['worktree', 'add', '-b', branch, worktreePath, baseRef], 30_000, (c) => (job.child = c));
       }
       if (!isStillActive()) return;
 
+      // Persist before starting the engine so a crash cannot orphan its edits.
+      task.failedWorktreePath = worktreePath;
+      task.failedWorktreeRepoPath = gitRepoPath;
+      task.recoveryBranch = branch;
+      delete task.startFresh;
+      persist();
       const lastFeedback = task.revisionHistory?.length
         ? task.revisionHistory[task.revisionHistory.length - 1].feedback
         : '';
 
       const files = await listRepoFiles(worktreePath);
       const prompt = [
+        resume ? '先查看上次失败时的改动，在现有成果上继续修复，不得丢弃已有修改。' : '',
         `你正在一个独立的 git worktree 隔离分支（${branch}）内开发任务。`,
         `严格禁止：派发子代理（invoke_subagent / run_workflow / swarm）、创建或合并 PR、执行 git merge/git push/git commit/git reset、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
         files.length ? `仓库文件清单：\n${files.join('\n')}` : '',
@@ -1254,7 +1186,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
 
       // 确定性脚本收尾：检查变更 -> 提交 -> 跑测试 -> push -> 创建 PR
       const statusOut = await runGit(worktreePath, ['status', '--porcelain']);
-      if (!statusOut) {
+      if (!statusOut && !(resume && await runGit(worktreePath, ['log', '-1', '--oneline', `${baseRef}..HEAD`]))) {
         throw new Error(`${engineLabel} 已完成但未产生任何代码文件改动（已保护原分支，未提交空 PR）`);
       }
 
@@ -1289,7 +1221,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       await runGit(worktreePath, ['add', '-A'], 20_000, (c) => (job.child = c));
       if (!isStillActive()) return;
       const commitMsg = `${task.id}: ${task.title}`;
-      await runGit(worktreePath, ['commit', '-m', commitMsg], 20_000, (c) => (job.child = c));
+      if (await runGit(worktreePath, ['diff', '--cached', '--name-only'])) await runGit(worktreePath, ['commit', '-m', commitMsg], 20_000, (c) => (job.child = c));
       job.hasLocalCommit = true;
 
       const diffStat = await runGit(worktreePath, ['diff', '--shortstat', `${baseRef}...HEAD`]);
@@ -1373,6 +1305,14 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           : '仅本地隔离分支提交，未推送远端（未触碰远端仓库）',
       ];
 
+      // Git refuses dirty worktrees. Leave ignored files and recovery metadata intact.
+      try {
+        if (!await runGit(worktreePath, ['status', '--porcelain', '--ignored']) && isStillActive()) {
+          await runGit(gitRepoPath, ['worktree', 'remove', worktreePath]);
+          forgetWorktree(task);
+        }
+      } catch { appendLiveLog(task, '工作区仍有文件或正被占用，已保留', emit); }
+      if (!isStillActive()) return;
       task.branch = postTestBranch;
       task.type = 'develop';
       task.pr = {
@@ -1414,22 +1354,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       notifyMacOS(`DevDesk AI · PR #${pr.number} 待审核`, `${task.title}（${testRes.summary}）`);
     } catch (err) {
       if (!isStillActive()) return;
-      let preservedWorktree = false;
-      if (!isAnalyze && !job.canceled && job.worktreePath && fs.existsSync(job.worktreePath)) {
-        let hasDirty = false;
-        try {
-          const st = await runGit(job.worktreePath, ['status', '--porcelain'], 10_000);
-          hasDirty = Boolean(st);
-        } catch {
-          // ignore
-        }
-        if (hasDirty || (job.hasLocalCommit && !job.hasPushed)) {
-          task.failedWorktreePath = job.worktreePath;
-          task.failedWorktreeRepoPath = job.repoPath || jobRepo.path;
-          preservedWorktree = true;
-        }
-      }
-      if (!isStillActive()) return;
+      const preservedWorktree = job.worktreePath && task.failedWorktreePath === job.worktreePath;
       task.status = 'failed';
       task.activeRunId = null;
       task.runStage = null;
@@ -1450,9 +1375,6 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       notifyMacOS('DevDesk AI · 执行失败', `${task.title}：${task.lastError.slice(0, 80)}`);
       } finally {
         if (job.runId === runId) {
-          if (job.worktreePath && task.failedWorktreePath !== job.worktreePath) {
-            await safeRemoveWorktree(job.repoPath, job.worktreePath);
-          }
           if (activeJobs.get(task.id)?.runId === runId) {
             activeJobs.delete(task.id);
           }

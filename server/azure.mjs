@@ -543,6 +543,7 @@ export function extractAzureWorkItemRichContent(wi, effectiveOrg) {
   }
 
   return {
+    richSections: sections.filter(sec => String(sec.html || '').trim()).map(({ label, html }) => ({ label, source: String(html) })),
     plainText: plainSections.join('\n\n').trim(),
     contentBlocks,
     attachments,
@@ -1151,7 +1152,10 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
   const cleanIterationId = validateAzureIterationId(iterationId);
   const cleanExplicitOrg = validateAzureOrganization(String(organization || '').trim());
   const cleanExplicitProj = validateAzureProject(String(project || '').trim());
-  const status = await getAzureStatus({ fallbackOrg: cleanExplicitOrg, fallbackProject: cleanExplicitProj });
+  // A configured board needs only the current token, not organization/project discovery.
+  const configured = cleanExplicitOrg && cleanExplicitProj && !isMockTempAz();
+  const account = configured ? await checkAzureAccount() : null;
+  const status = account || await getAzureStatus({ fallbackOrg: cleanExplicitOrg, fallbackProject: cleanExplicitProj });
   const effectiveOrg = cleanExplicitOrg || status.organization || '';
   const effectiveProject = cleanExplicitProj || status.project || '';
   if (!status.loggedIn || !effectiveOrg || !effectiveProject) {
@@ -1165,8 +1169,8 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
     };
   }
 
-  await ensureAzureDevopsExtension();
-  const acct = await checkAzureAccount();
+  if (!account?.accessToken) await ensureAzureDevopsExtension();
+  const acct = account || await checkAzureAccount();
   let effectiveTeam = String(team || '').trim();
   let teamErr = '';
   if (!effectiveTeam) {
@@ -1187,9 +1191,30 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
     };
   }
 
+  const direct = acct.accessToken && !isMockTempAz() && !getSafeTestAzureApiBase();
+  const work = [effectiveOrg, encodeURIComponent(effectiveProject), encodeURIComponent(effectiveTeam), '_apis/work/'].join('/');
+  async function boardQuery(resource, key, args, options) {
+    if (direct) {
+      try {
+        const response = await fetch(work + resource, {
+          headers: { Authorization: 'Bearer ' + acct.accessToken, Accept: 'application/json' },
+          redirect: 'error', signal: AbortSignal.timeout(8000),
+        });
+        if (response.ok) {
+          const data = await response.json();
+          if (Array.isArray(data?.[key])) {
+            return { stdout: JSON.stringify(resource.startsWith('teamsettings/iterations?') ? data.value : data) };
+          }
+        }
+      } catch { /* Unsupported or older deployment. Fall back to the existing CLI. */ }
+      await ensureAzureDevopsExtension();
+    }
+    return runAz(args, options);
+  }
+
   try {
     // 1) 一次性拉取团队全部迭代时间线（含 past / current / future），支持前后迭代切换
-    const { stdout: iterOut } = await runAz(
+    const { stdout: iterOut } = await boardQuery('teamsettings/iterations?api-version=7.1', 'value',
       [
         'boards', 'iteration', 'team', 'list',
         '--organization', effectiveOrg,
@@ -1264,8 +1289,8 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
 
     // 1.5) 并行拉取真实 Taskboard 自定义列定义及各工作项当前所在列
     const workItemColumnMap = new Map();
-    const [colsRes, wiColsRes, boardResult] = await Promise.allSettled([
-      runAz(
+    const [colsRes, wiColsRes, boardResult, relationsResult] = await Promise.allSettled([
+      boardQuery('taskboardcolumns?api-version=6.0-preview', 'columns',
         [
           'devops', 'invoke',
           '--organization', effectiveOrg,
@@ -1277,7 +1302,7 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
         ],
         { timeout: 20_000, maxBuffer: 2 * 1024 * 1024 }
       ),
-      runAz(
+      boardQuery(`taskboardworkitems/${encodeURIComponent(targetId)}?api-version=6.0-preview`, 'value',
         [
           'devops', 'invoke',
           '--organization', effectiveOrg,
@@ -1290,6 +1315,17 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
         { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }
       ),
       isMockTempAz() || getSafeTestAzureApiBase() ? null : readTaskboard(sprint, acct.accessToken),
+      boardQuery(`teamsettings/iterations/${encodeURIComponent(targetId)}/workitems?api-version=7.1`, 'workItemRelations',
+        [
+          'boards', 'iteration', 'team', 'list-work-items',
+          '--organization', effectiveOrg,
+          '--project', effectiveProject,
+          '--team', effectiveTeam,
+          '--id', targetId,
+          '-o', 'json',
+        ],
+        { timeout: 25_000, maxBuffer: 5 * 1024 * 1024 }
+      ),
     ]);
     const board = boardResult.value;
     sprint.stylesAvailable = Boolean(board?.hasStyles);
@@ -1326,17 +1362,8 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
     }
 
     // 2) 拉取目标迭代工作项 ID 及父子关系
-    const { stdout: relOut } = await runAz(
-      [
-        'boards', 'iteration', 'team', 'list-work-items',
-        '--organization', effectiveOrg,
-        '--project', effectiveProject,
-        '--team', effectiveTeam,
-        '--id', targetId,
-        '-o', 'json',
-      ],
-      { timeout: 25_000, maxBuffer: 5 * 1024 * 1024 }
-    );
+    if (relationsResult.status === 'rejected') throw relationsResult.reason;
+    const relOut = relationsResult.value.stdout;
     const relData = JSON.parse(relOut || '{}');
     const relations = Array.isArray(relData.workItemRelations) ? relData.workItemRelations : [];
     const parentMap = new Map();
@@ -1356,15 +1383,12 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
     }
 
     // 3) 分批拉取完整字段（有访问令牌时优先走 WIT Batch REST $expand=Relations 一次性取回 Description / Bug ReproSteps / AcceptanceCriteria 及图片附件，失败或 CLI Mock 环境自动回退 az boards query）
-    const rawItems = [];
     const safeTestApiBase = getSafeTestAzureApiBase();
     const useRestBatch = Boolean(
       acct.accessToken && (safeTestApiBase || !isMockTempAz())
     );
     const apiOrgBase = getEffectiveAzureApiOrgUrl(effectiveOrg);
-    for (let i = 0; i < ids.length; i += 60) {
-      const chunk = ids.slice(i, i + 60);
-      let fetchedViaRest = false;
+    const loadBatch = async (chunk) => {
       if (useRestBatch && apiOrgBase) {
         try {
           const restUrl = `${apiOrgBase}/${encodeURIComponent(effectiveProject)}/_apis/wit/workitems?ids=${chunk.join(',')}&$expand=Relations&api-version=7.1`;
@@ -1379,27 +1403,33 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
           if (restRes.ok) {
             const restJson = await restRes.json();
             if (Array.isArray(restJson?.value)) {
-              rawItems.push(...restJson.value);
-              fetchedViaRest = true;
+              return restJson.value;
             }
           }
         } catch {
           // 平滑回退 CLI WIQL 查询
         }
       }
-      if (!fetchedViaRest) {
-        const wiql = [
-          'SELECT [System.Id], [System.Title], [System.WorkItemType], [System.State], [System.AssignedTo], [System.CreatedBy], [Microsoft.VSTS.Scheduling.Effort], [Microsoft.VSTS.Scheduling.RemainingWork], [System.Description], [System.Tags]',
-          'FROM WorkItems',
-          `WHERE [System.Id] IN (${chunk.join(',')})`,
-        ].join(' ');
-        const { stdout: qOut } = await runAz(
-          ['boards', 'query', '--organization', effectiveOrg, '--project', effectiveProject, '--wiql', wiql, '-o', 'json'],
-          { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
-        );
-        const batch = JSON.parse(qOut || '[]');
-        if (Array.isArray(batch)) rawItems.push(...batch);
-      }
+      const wiql = [
+        'SELECT [System.Id], [System.Title], [System.WorkItemType], [System.State], [System.AssignedTo], [System.CreatedBy], [Microsoft.VSTS.Scheduling.Effort], [Microsoft.VSTS.Scheduling.RemainingWork], [System.Description], [System.Tags]',
+        'FROM WorkItems',
+        `WHERE [System.Id] IN (${chunk.join(',')})`,
+      ].join(' ');
+      const { stdout: qOut } = await runAz(
+        ['boards', 'query', '--organization', effectiveOrg, '--project', effectiveProject, '--wiql', wiql, '-o', 'json'],
+        { timeout: 25_000, maxBuffer: 10 * 1024 * 1024 }
+      );
+      const batch = JSON.parse(qOut || '[]');
+      if (!Array.isArray(batch)) throw new Error('未获取到完整的工作项列表');
+      return batch;
+    };
+    const rawItems = [];
+    const batchSize = direct ? 100 : 60;
+    for (let start = 0; start < ids.length; start += batchSize * 3) {
+      const group = ids.slice(start, start + batchSize * 3);
+      const jobs = [];
+      for (let i = 0; i < group.length; i += batchSize) jobs.push(loadBatch(group.slice(i, i + batchSize)));
+      rawItems.push(...(await Promise.all(jobs)).flat());
     }
 
     const titleById = new Map();
@@ -1452,6 +1482,7 @@ export async function fetchAzureSprintBoard({ team = '', organization = '', proj
         webUrl,
         title: String(f['System.Title'] || `工作项 #${wiId}`),
         summary: descText || fallbackSummary,
+        richSections: rich.richSections,
         contentBlocks: rich.contentBlocks,
         attachments: rich.attachments,
       };

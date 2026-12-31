@@ -703,7 +703,69 @@
     return `<div class="task-rich-text">${esc(text)}</div>`;
   }
 
+  function formatSprintSection(source, images) {
+    // Keep all external markup inert. Only this renderer may create interactive image controls.
+    const tags = 'p div span br hr strong b em i u s del ul ol li blockquote pre code h1 h2 h3 h4 h5 h6 table thead tbody tfoot tr th td a input img sub sup'.split(' ');
+    const clean = raw => window.DOMPurify.sanitize(raw, {
+      ALLOWED_TAGS: tags, ALLOWED_ATTR: ['href', 'rowspan', 'colspan', 'start', 'checked', 'type', 'alt', 'src'],
+      ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false, RETURN_DOM_FRAGMENT: true,
+    });
+    const out = document.createElement('div');
+    const isHtml = /<\/?(?:div|p|br|span|table|ol|ul|h[1-6]|pre|img|strong|a|b|blockquote)\b/i.test(source);
+    const md = /(?:^|\n)\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|\x60{3}|>\s)|\*\*.+?\*\*|\[[^\]]+\]\(|\|\s*:?-{3,}|\x60[^\n]+\x60|~~.+?~~/m;
+    if (isHtml) {
+      out.append(clean(source));
+      // Azure can mix real rich text with a pasted Markdown block inside a list item.
+      // Parse only line wrappers, keeping surrounding lists, attachments and tables intact.
+      const containers = [out, ...out.querySelectorAll('li,div,span,blockquote')];
+      for (const block of containers) {
+        if (block !== out && !out.contains(block)) continue;
+        if (block.closest('table,pre,code') || block.querySelector('img,table,ol,ul,pre,code,a,blockquote,h1,h2,h3,h4,h5,h6')) continue;
+        const lines = block.innerHTML
+          .replace(/<\/?span>/gi, '')
+          .replace(/<br\s*\/?>\s*(?=<\/(?:div|p)>)/gi, '')
+          .replace(/<br\s*\/?>|<\/(?:div|p)>/gi, '\n')
+          .replace(/<(?:div|p)>/gi, '')
+          .replace(/&nbsp;/gi, ' ');
+        if (!md.test(lines)) continue;
+        // Editors sometimes lose the header but retain the table separator and data.
+        const text = lines.replace(/(^|\n[ \t]*\n)(\|(?:[ \t]*:?-{3,}:?[ \t]*\|)+)[ \t]*\n(?=\|)/g,
+          (_, gap, rule) => gap + rule.replace(/:?-{3,}:?/g, ' ') + '\n' + rule + '\n');
+        block.replaceChildren(clean(window.marked.parse(text, { breaks: true })));
+      }
+    } else if (md.test(source)) {
+      out.append(clean(window.marked.parse(source, { breaks: true })));
+    } else {
+      out.className = 'task-rich-text';
+      out.textContent = source;
+    }
+    for (const link of out.querySelectorAll('a')) {
+      const href = link.getAttribute('href') || '';
+      if (!/^https?:\/\//i.test(href)) link.removeAttribute('href');
+      else { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+    }
+    for (const input of out.querySelectorAll('input')) {
+      if (input.type !== 'checkbox') input.remove();
+      else input.disabled = true;
+    }
+    for (const img of out.querySelectorAll('img')) {
+      const src = img.getAttribute('src') || '';
+      const match = images.find(i => i.url === src || (i.guid && src.includes(i.guid)));
+      if (match) img.outerHTML = renderTaskPicButton(match);
+      else img.replaceWith(document.createTextNode(img.alt || '图片不可用'));
+    }
+    return out.outerHTML;
+  }
+
   function renderSprintTaskRichContent(task) {
+    if (task.richSections?.length && window.DOMPurify && window.marked) {
+      try {
+        const images = collectTaskImages(task).allImages;
+        return '<div class="sprint-document">' + task.richSections.map(({ label, source }) =>
+          (label ? `<h4 class="sprint-heading">${esc(label)}</h4>` : '') + formatSprintSection(source, images)
+        ).join('') + '</div>';
+      } catch { /* Old snapshots and malformed documents use the original plain-text renderer. */ }
+    }
     const { blocks } = collectTaskImages(task);
     const summary = task.hasDescription === false || /^(Task|PBI|Bug) · 状态：/.test(task.summary) ? '' : task.summary;
     const parts = [];
@@ -871,8 +933,40 @@
     return 'planned';
   }
 
+  // Snapshots contain Azure items only. Never replace the live inbox or AI execution state.
+  const boardCache = new Map();
+  let boardPreview = null;
+  let boardGeneration = 0;
+  let preloadTimer;
+  const boardScope = (cfg) => JSON.stringify([cfg?.azure?.organization, cfg?.azure?.project, cfg?.azure?.team]);
+  function rememberBoard(sprint, tasks) {
+    if (!sprint?.id) return;
+    boardCache.delete(sprint.id);
+    boardCache.set(sprint.id, { sprint, tasks, at: Date.now() });
+    if (boardCache.size > 8) boardCache.delete(boardCache.keys().next().value);
+  }
+  function boardTasks() { return boardPreview?.tasks || state.tasks; }
+  function warmNeighbors(sprint) {
+    clearTimeout(preloadTimer);
+    const generation = boardGeneration;
+    preloadTimer = setTimeout(async () => {
+      for (const id of [sprint?.prevIterationId, sprint?.nextIterationId]) {
+        if (state.nav !== 'sprint' || generation !== boardGeneration || state.sprintSwitching) return;
+        if (!id || Date.now() - (boardCache.get(id)?.at || 0) < 300000) continue;
+        try {
+          const data = await api('/api/azure/sprint-preview?iterationId=' + encodeURIComponent(id));
+          if (generation !== boardGeneration) return;
+          if (data.ok && data.sprint?.id === id && Array.isArray(data.items)) {
+            rememberBoard(data.sprint, data.items.map(t => ({...t, source: 'azure', sprintTeam: data.sprint.team,
+              azureCompleted: t.isArchived, status: 'not_started', inCurrentSprint: true})));
+          }
+        } catch { /* A preload cannot interrupt foreground browsing. */ }
+      }
+    }, 1600);
+  }
+
   function getActiveSprint() {
-    const sp = state.sprint;
+    const sp = boardPreview?.sprint || state.sprint;
     if (!sp) return null;
     const cfgAz = state.config?.azure || {};
     const cfgOrg = String(cfgAz.organization || '').trim().replace(/\/+$/, '').toLowerCase();
@@ -1174,9 +1268,17 @@
     if (data.version) {
       state.appVersion = data.version;
     }
+    if (boardScope(data.config) !== boardScope(state.config) || (state.sprint && !data.sprint)) {
+      boardCache.clear();
+      boardPreview = null;
+      boardGeneration++;
+      state.sprintSwitching = false;
+    }
     state.tasks = data.tasks || [];
     state.logs = data.logs || [];
     state.sprint = data.sprint || null;
+    if (state.sprint?.id) rememberBoard(state.sprint, state.tasks.filter(t =>
+      t.source === 'azure' && t.sprintId === state.sprint.id && t.inCurrentSprint !== false));
     state.config = data.config;
     state.dingtalkStatus = data.dingtalkStatus || state.dingtalkStatus;
 
@@ -1848,7 +1950,7 @@
       stopBtn.onclick = async () => {
         try {
           const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/stop`, { method: 'POST' });
-          toast(r.canceledQueue ? '已取消排队' : '已中止任务并清理隔离工作区');
+          toast(r.canceledQueue ? '已取消排队' : '已停止任务，已有改动已保留');
           await loadState(true);
         } catch (err) {
           toast(err.message, 'error');
@@ -2153,7 +2255,7 @@
         e.stopPropagation();
         try {
           const r = await api(`/api/tasks/${encodeURIComponent(btn.dataset.cardStop)}/stop`, { method: 'POST' });
-          toast(r.canceledQueue ? '已取消排队' : '已中止任务并清理隔离工作区');
+          toast(r.canceledQueue ? '已取消排队' : '已停止任务，已有改动已保留');
           await loadState(true);
         } catch (err) {
           toast(err.message, 'error');
@@ -2303,9 +2405,20 @@
       statusAlertHtml += `
         <div class="risk-banner" style="margin-bottom:12px">
           ${mainMsg ? `<div>${esc(mainMsg)}</div>` : ''}
-          ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止或归档时自动清理）</div>` : ''}
+          ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止和归档均保留）</div>` : ''}
         </div>
       `;
+    }
+
+    if (!isBusy && (task.failedWorktreePath || task.savedWorkspaces?.length)) {
+      statusAlertHtml += `<section class="workspace-tools">
+        ${task.failedWorktreePath ? `<strong>已保留开发现场</strong>
+          <span>${esc(task.recoveryBranch || task.failedWorktreePath)}</span>
+          <div><button data-workspace="inspect">查看改动</button><button data-workspace="open">打开目录</button>
+          <button data-workspace="backup">导出备份</button><button data-workspace="park">保留并另开</button>
+          <button data-workspace="discard">放弃改动</button></div>` :
+          task.savedWorkspaces.map(w => `<button data-workspace="restore" data-dir="${esc(w.dir)}">恢复 ${esc(w.branch)}</button>`).join('')}
+      </section>`;
     }
 
     const draftFamily = effSel.familyId;
@@ -2363,7 +2476,7 @@
           </div>
         </div>
       `;
-    } else if (task.status === 'plan_ready') {
+    } else if (task.status === 'plan_ready' || (task.status === 'failed' && task.analysisReady && task.failedWorktreePath)) {
       const verSuffix = task.planVersion > 0 ? ` v${task.planVersion}` : '';
       decisionHtml = `
         <div class="chat-decision">
@@ -2373,7 +2486,7 @@
           </span>
           <div class="chat-decision-actions">
             <button class="chat-ghost-btn" id="finishBtn" type="button">结束</button>
-            <button class="btn btn-primary btn-sm" id="developBtn" type="button">✓ 确认开发${esc(verSuffix)}</button>
+            <button class="btn btn-primary btn-sm" id="developBtn" type="button">${task.failedWorktreePath ? '继续修复' : '✓ 确认开发'}${esc(verSuffix)}</button>
           </div>
         </div>
       `;
@@ -2492,6 +2605,30 @@
     els.drawerBackdrop.hidden = false;
     restoreDrawerScroll(scrollSnap);
     els.drawerPanel.querySelector('#drawerCloseBtn').onclick = closeDrawer;
+
+    els.drawerPanel.querySelectorAll('[data-workspace]').forEach(btn => {
+      btn.onclick = () => {
+        const operation = btn.dataset.workspace;
+        const directory = btn.dataset.dir || task.failedWorktreePath;
+        const apply = async (confirm = '') => {
+          btn.disabled = true;
+          try {
+            const result = await api(`/api/tasks/${encodeURIComponent(task.id)}/workspace`, {
+              method: 'POST', body: JSON.stringify({ operation, directory, confirm }),
+            });
+            if (result.text) openModal({ title: btn.textContent, desc: '仅保存在本机', withInput: true,
+              initialValue: result.text, readOnly: true, confirmText: '关闭' });
+            if (['park','discard','restore'].includes(operation)) await loadState(true);
+          } catch (err) { toast(err.message, 'error'); } finally { btn.disabled = false; }
+        };
+        if (operation === 'discard') {
+          openModal({ title: '放弃这份开发现场？', desc: '将删除隔离目录及未提交内容，保留 Git 分支。请先备份，确认后输入“放弃改动”。',
+            withInput: true, confirmText: '确认放弃', onConfirm: apply });
+        } else if (operation === 'park') {
+          openModal({ title: '保留当前目录并另开分支？', desc: '原目录可恢复。下次确认开发将基于配置的开发基线新建分支。', onConfirm: apply });
+        } else apply();
+      };
+    });
 
     const copyIdBtn = els.drawerPanel.querySelector('#copyTaskIdBtn');
     if (copyIdBtn) {
@@ -3009,7 +3146,7 @@
       els.drawerBackdrop.hidden = true;
       return;
     }
-    const task = state.tasks.find((t) => t.id === state.drawerTaskId);
+    const task = (state.drawerMode === 'sprint' ? boardTasks() : state.tasks).find((t) => t.id === state.drawerTaskId);
     if (!task) {
       return closeDrawer();
     }
@@ -3021,7 +3158,7 @@
     }
     els.drawerPanel.classList.remove('drawer-wide');
     const isPbi = task.shortType === 'PBI';
-    const related = state.tasks.filter(t => t.source === 'azure' && t.inCurrentSprint !== false &&
+    const related = boardTasks().filter(t => t.source === 'azure' && t.inCurrentSprint !== false &&
       ['sprintId', 'sprintTeam', 'organization', 'project'].every(key => t[key] === task[key]));
     const parent = !isPbi && related.find(t => t.id === task.parentId && t.shortType === 'PBI');
     const parentId = isPbi ? task.id : task.parentId;
@@ -3094,6 +3231,7 @@
           <div class="section-head">
             <strong class="sprint-section-title">${isPbi ? '需求描述' : description ? '任务描述' : inherited ? '所属需求说明' : '任务描述'}</strong>
             <button class="diff-toggle copy-inline-btn" id="drawerCopyBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
+            ${(description ? task : parent)?.richSections?.length ? '<button class="diff-toggle" id="copySprintSource" type="button">复制原文</button>' : ''}
           </div>
           ${description || (inherited ? '' : '<p class="section-body-text">暂无描述</p>')}
           ${inherited ? `<div class="sprint-parent-quote">${description ? '<strong>所属需求说明</strong>' : ''}${inherited}</div>` : ''}
@@ -3130,6 +3268,9 @@
     `;
 
     els.drawerBackdrop.hidden = false;
+    if (boardPreview || task.inCurrentSprint === false || (state.sprint?.id && task.sprintId && state.sprint.id !== task.sprintId)) {
+      els.drawerPanel.querySelectorAll('select, .drawer-footer button').forEach(el => { el.disabled = true; });
+    }
     restoreDrawerScroll(sprintScrollSnap);
 
     document.getElementById('drawerCloseBtn').onclick = closeDrawer;
@@ -3150,6 +3291,11 @@
       toast(ok ? '已复制卡片内容' : '复制失败，请手动选中按 ⌘C', ok ? 'info' : 'error');
     };
 
+    const copySource = document.getElementById('copySprintSource');
+    if (copySource) copySource.onclick = async () => {
+      const raw = (description ? task : parent).richSections.map(s => s.source).join('\n\n');
+      toast(await copyText(raw) ? '已复制原文' : '复制失败');
+    };
     const stSel = document.getElementById('drawerStateSelect');
     if (stSel) {
       stSel.onchange = async (e) => {
@@ -3219,7 +3365,7 @@
 
   const pendingMoves = new Set();
   async function changeAzureState(taskId, opts = {}) {
-    if (pendingMoves.has(taskId)) return;
+    if (boardPreview || state.sprintSwitching || pendingMoves.has(taskId)) return;
     pendingMoves.add(taskId);
     try {
       await applyAzureState(taskId, opts);
@@ -3262,7 +3408,7 @@
     try {
       await api(`/api/azure/work-items/${encodeURIComponent(taskId)}/state`, {
         method: 'POST',
-        body: JSON.stringify(targetColumn ? { column: targetColumn } : { state: targetState }),
+        body: JSON.stringify({ ...(targetColumn ? { column: targetColumn } : { state: targetState }), fromSprint: state.nav === 'sprint' ? getActiveSprint()?.id : undefined }),
       });
       toast(isDone ? (isPastSprint ? `已同步 Azure 为「${label}」` : `已同步 Azure 为「${label}」并归档`) : `已同步 Azure 进度：${label}`);
       if (isDone && !isPastSprint && state.drawerTaskId === taskId) closeDrawer();
@@ -3287,7 +3433,14 @@
   }
 
   async function syncSprintIteration(targetIterationId = '', { silent = false } = {}) {
-    if (state.sprintSwitching) return;
+    if (pendingMoves.size) return toast('请等待本次进度同步完成');
+    const generation = ++boardGeneration;
+    const current = getActiveSprint();
+    const id = targetIterationId || current?.id;
+    const cached = boardCache.get(id);
+    const target = current?.iterations?.find(it => it.id === id);
+    if (target && current.id !== id) closeDrawer();
+    boardPreview = cached || (target ? { sprint: { ...current, ...target }, tasks: [], loading: true } : null);
     state.sprintSwitching = true;
     if (state.nav === 'sprint') renderSprintBoard();
     try {
@@ -3298,6 +3451,7 @@
         r = await api(`/api/azure/sprint${qs}`);
       } catch (err) {
         // 所选迭代已被远端移除或项目上下文刚切换导致 404 时，自动回退拉取默认当前迭代自愈，防 404 死锁
+        if (generation !== boardGeneration) return;
         if (targetIterationId && err?.status === 404) {
           r = await api('/api/azure/sprint');
           fellBackToCurrent = true;
@@ -3305,6 +3459,7 @@
           throw err;
         }
       }
+      if (generation !== boardGeneration) return;
       if (r.ok) {
         if (!silent) {
           const isPast = String(r.sprint?.timeFrame || '').toLowerCase() === 'past';
@@ -3319,12 +3474,17 @@
           }
         }
         await loadState(true);
+        if (generation !== boardGeneration) return;
+        boardPreview = null;
+        warmNeighbors(state.sprint);
       } else if (!silent) {
         toast(`同步失败：${r.error}`, 'error');
       }
     } catch (err) {
-      if (!silent) toast(err.message, 'error');
+      if (generation === boardGeneration && !silent) toast(err.message, 'error');
     } finally {
+      if (generation !== boardGeneration) return;
+      if (boardPreview?.loading) boardPreview = null;
       state.sprintSwitching = false;
       if (state.nav === 'sprint') renderSprintBoard();
     }
@@ -3365,7 +3525,7 @@
       .toLowerCase();
     const curSprintId = String(activeSprint?.id || '').trim();
     const isPastSprint = String(activeSprint?.timeFrame || '').toLowerCase() === 'past';
-    const sprintItems = state.tasks.filter((t) => {
+    const sprintItems = boardTasks().filter((t) => {
       if (t.source !== 'azure') return false;
       // 当前/未来迭代保持「已完成即归档隐藏」；历史迭代（上一迭代）保留已完成卡片在「完成」列供复盘查看
       if (t.sprintTeam && activeSprint?.team && activeSprint.team !== t.sprintTeam) return false;
@@ -3451,7 +3611,7 @@
         ? `<span class="board-ai-hint">AI 运行中</span>`
         : (t.inInbox ? `<span class="in-inbox-tag">待办</span>` : '');
       return `
-        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" style="${sprintPaint(t.assigneeColor)}" draggable="${!pendingMoves.has(t.id)}" data-col="${esc(colKey)}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
+        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" style="${sprintPaint(t.assigneeColor)}" draggable="${!boardPreview && !state.sprintSwitching && !pendingMoves.has(t.id)}" data-col="${esc(colKey)}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
           <div class="az-card-top">
             <span class="az-card-id-group" title="${esc(shortType)}">${sprintIcon(shortType === 'Bug' ? 2 : 1)} #${esc(numId)}</span>
             ${rightTag}
@@ -3507,7 +3667,7 @@
     const switcherHtml = iterations.length > 0
       ? `
         <div class="sprint-iter-select-wrap">
-          <select class="sprint-iter-select" id="sprintIterSelect" aria-label="选择迭代" ${state.sprintSwitching ? 'disabled' : ''}>
+          <select class="sprint-iter-select" id="sprintIterSelect" aria-label="选择迭代">
             ${iterations.map((it) => `<option value="${esc(it.id)}" ${it.id === curSprintId ? 'selected' : ''}>${esc(it.name)}${it.timeFrame === 'current' ? '（当前）' : ''}</option>`).join('')}
           </select>
           <span class="sprint-iter-chevron" aria-hidden="true">▾</span>
@@ -3550,6 +3710,7 @@
             </select>
           </div>
         </header>
+        ${boardPreview && !boardPreview.loading ? `<div class="sprint-readonly">${state.sprintSwitching ? '正在刷新 · 暂时只读' : '同步未完成 · 当前为只读缓存，点击同步重试'}</div>` : ''}
         <div class="swimlane-wrap">
           <div class="swimlane-grid" style="--sprint-cols:${boardCols.length}">
             <div class="swimlane-head">
@@ -3559,7 +3720,7 @@
                 return `<div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:${sprintColDot(c.key)}"></span>${esc(c.name)}</span><span class="board-col-count-pill">${cnt}</span></div>`;
               }).join('')}
             </div>
-            ${lanes.length ? lanes.map(laneHtml).join('') : `<div class="board-empty" style="padding:48px">${isPastSprint ? '该历史迭代下没有匹配的卡片' : '当前筛选下没有活跃卡片'}</div>`}
+            ${boardPreview?.loading ? '<div class="sprint-loading" role="status">正在加载迭代…</div>' : lanes.length ? lanes.map(laneHtml).join('') : `<div class="board-empty" style="padding:48px">${isPastSprint ? '该历史迭代下没有匹配的卡片' : '当前筛选下没有活跃卡片'}</div>`}
           </div>
         </div>
       </div>
@@ -3824,10 +3985,40 @@
     document.querySelector('dialog[open], [contenteditable="true"]:focus')
   );
 
+  // Native checks may finish before the web view loads. Swift replays the last state on navigation.
+  let updateTimer;
+  window.__devdeskUpdate = ({ phase, message, bytes = 0, total = 0 }) => {
+    clearTimeout(updateTimer);
+    let panel = document.getElementById('desktopUpdate');
+    if (!panel) {
+      panel = document.createElement('aside');
+      panel.id = 'desktopUpdate';
+      panel.setAttribute('role', 'status');
+      document.body.append(panel);
+    }
+    panel.hidden = phase === 'idle';
+    state.updateChecking = ['check', 'download', 'verify'].includes(phase);
+    updateAboutCardInPlace();
+    const mb = n => (n / 1048576).toFixed(1) + ' MB';
+    const percent = total > 0 ? Math.min(100, Math.floor(100 * bytes / total)) : null;
+    const action = phase === 'error' ? '重试' : phase === 'ready' ? '重启并更新' : '';
+    panel.innerHTML = `<strong>${esc(message)}</strong>
+      ${phase === 'download' ? `<progress max="100" ${percent == null ? '' : `value="${percent}"`}></progress>
+        <small>${mb(bytes)}${percent == null ? '' : ` / ${mb(total)} · ${percent}%`}</small>` : ''}
+      ${action ? `<button type="button" data-update-action>${action}</button>` : ''}
+      ${state.updateChecking ? '' : '<button type="button" aria-label="收起" data-hide-update>×</button>'}`;
+    panel.querySelector('[data-update-action]')?.addEventListener('click', () => checkAppUpdate(true));
+    panel.querySelector('[data-hide-update]')?.addEventListener('click', () => { panel.hidden = true; });
+    if (phase === 'latest') updateTimer = setTimeout(() => { panel.hidden = true; }, 4500);
+  };
+
   async function checkAppUpdate(manual = false) {
     const native = window.webkit?.messageHandlers?.checkForUpdates;
     if (native) {
-      if (manual) native.postMessage(null);
+      if (manual) {
+        window.__devdeskUpdate({ phase: 'check', message: '正在检查更新…' });
+        native.postMessage(null);
+      }
       return;
     }
     if (state.updateChecking) {
@@ -5127,9 +5318,11 @@
         loadAzureStatus();
       } else if (state.nav === 'sprint') {
         const curSp = getActiveSprint();
-        if (!Array.isArray(curSp?.iterations) || curSp.iterations.length === 0) {
+        if (!Array.isArray(curSp?.iterations) || curSp.iterations.length === 0 ||
+            state.tasks.some(t => t.source === 'azure' && t.sprintId === curSp.id &&
+              t.inCurrentSprint !== false && !Array.isArray(t.richSections))) {
           syncSprintIteration(curSp?.id || '', { silent: true });
-        }
+        } else warmNeighbors(curSp);
       }
       render();
     };

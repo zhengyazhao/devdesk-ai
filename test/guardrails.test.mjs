@@ -469,7 +469,10 @@ test('测试门禁 + 非 Azure 远端 0 Push + 失败保留 worktree + 越界清
     assert.equal(a.task.status, 'failed');
     assert.ok(a.task.failedWorktreePath && fs.existsSync(a.task.failedWorktreePath));
     assert.deepEqual(git(bareDir, ['branch', '--list']).split('\n').map((s) => s.trim()).filter(Boolean), ['* main']);
+    const retained = a.task.failedWorktreePath;
     await a.runner.cleanupTaskWorktree(a.task);
+    assert.ok(fs.existsSync(retained));
+    await a.runner.cleanupTaskWorktree(a.task, retained);
     assert.equal(a.task.failedWorktreePath, null);
 
     // 场景 B：即使 prMode='auto' 且 prPlatform='azure'，非 Azure origin 也绝不 push
@@ -3088,6 +3091,12 @@ exit 0
     assert.equal(az201InPast.sprintId, 'sp-cur-2');
 
     // 4. 切换到下一迭代（sp-next-3）：上一迭代仅浏览未入待办的临时卡（AZ-100/101/102）自动清理，防 state.json 膨胀
+    const preview = await httpRequest({ port, reqPath: '/api/azure/sprint-preview?iterationId=sp-next-3' });
+    assert.equal(preview.status, 200);
+    assert.equal(JSON.parse(preview.body).sprint.id, 'sp-next-3');
+    const afterPreview = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    assert.equal(afterPreview.sprint.id, 'sp-past-1');
+    assert.equal(afterPreview.tasks.some(t => t.id === 'AZ-301'), false);
     const nextRes = await httpRequest({ port, reqPath: '/api/azure/sprint?iterationId=sp-next-3' });
     assert.equal(nextRes.status, 200);
     const nextBody = JSON.parse(nextRes.body);
@@ -3102,6 +3111,11 @@ exit 0
     assert.equal(stNext.tasks.find((t) => t.id === 'AZ-201')?.inInbox, true);
 
     // 5. 当前看板停留在 sp-next-3 时，对属于 sp-cur-2 的待办卡片 AZ-201 更新列状态，必须向 Azure 传 task 自身的 sp-cur-2
+    const staleMove = await httpRequest({
+      port, method: 'POST', reqPath: '/api/azure/work-items/AZ-201/state', headers: hdrs,
+      body: JSON.stringify({ column: '进行中', fromSprint: 'sp-cur-2' }),
+    });
+    assert.equal(staleMove.status, 409);
     const crossIterMove = await httpRequest({
       port,
       method: 'POST',

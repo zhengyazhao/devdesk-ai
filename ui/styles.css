@@ -6054,3 +6054,31 @@ body {
 .sprint-parent-quote { background: #f5f6ff; border-radius: 8px; padding: 14px; margin: 10px 0; }
 .sprint-heading { margin: 14px 0 4px; font-size: 14px; }
 [data-sprint-section] { overflow-wrap: anywhere; }
+
+#desktopUpdate {
+  position: fixed; right: 18px; bottom: 20px; z-index: 10010;
+  width: min(335px, 85vw); padding: 14px 32px 14px 16px;
+  background: white; color: #20273b; border: 1px solid #dfe3f3;
+  border-radius: 12px; box-shadow: 0 6px 25px #24305b22; font-size: 13px;
+}
+#desktopUpdate progress { display: block; width: 100%; margin: 10px 0 4px; accent-color: #4951ea; }
+#desktopUpdate button { border: none; color: #444de0; background: transparent; }
+#desktopUpdate [data-hide-update] { position: absolute; right: 6px; top: 9px; font-size: 16px; }
+.sprint-readonly { padding: 6px 20px; font-size: 12px; color: #454db7; background: #eff1ff; }
+.sprint-loading { padding: 18px; color: #59647d; height: 380px; background: repeating-linear-gradient(#fff 0 73px, #f6f7fb 73px 84px); }
+.sprint-document { font-size: 14px; color: #25314a; line-height: 1.7; overflow-wrap: anywhere; }
+.sprint-document :is(h1,h2,h3,h4,h5,h6) { margin: 1em 0 .4em; font-size: 15px; line-height: 1.45; }
+.sprint-document :is(h1,h2) { font-size: 17px; }
+.sprint-document p { margin: .5em 0; }
+.sprint-document table { display: block; overflow-x: auto; border-collapse: collapse; margin: 12px 0; }
+.sprint-document :is(th,td) { min-width: 76px; padding: 6px 10px; border: 1px solid #dae0ed; text-align: left; }
+.sprint-document th { background: #eef1fa; }
+.sprint-document :is(ul,ol) { padding-left: 1.6em; margin: 5px 0; }
+.sprint-document blockquote { padding-left: 12px; margin: 8px 0; border-left: 3px solid #929af8; }
+.sprint-document code { font-size: 12px; background: #eef0f7; padding: 2px 4px; }
+.sprint-document pre { overflow: auto; background: #eef0f7; padding: 10px; border-radius: 6px; }
+.sprint-document a { color: #434ed9; }
+.workspace-tools { padding: 12px; background: #f4f5ff; border-radius: 9px; overflow-wrap: anywhere; font-size: 12px; }
+.workspace-tools span { margin-left: 8px; }
+.workspace-tools button { padding: 6px; border: 0; background: transparent; color: #424abe; }
+.workspace-tools [data-workspace="discard"] { color: #ae3232; }

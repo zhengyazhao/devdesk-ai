@@ -23,6 +23,7 @@ function fixture(t) {
   for (const cmd of ['gh', 'npm', 'bash', 'codesign', 'lipo', 'hdiutil']) {
     fs.writeFileSync(file('bin/' + cmd), `#!/bin/sh
 echo "${cmd} $*" >> calls
+if [ "${cmd}" = "bash" ]; then echo dmg > "$3"; fi
 if [ "$FAIL" = "${cmd}" ]; then exit 1; fi
 if [ "${cmd} $1" = "gh api" ]; then
   case "$2" in
@@ -94,7 +95,7 @@ test('PR 运行相同的构建和脱敏步骤，测试或双架构校验失败�
     'lipo DevDesk AI.app/Contents/MacOS/DevDeskAI -verify_arch arm64 x86_64',
     'hdiutil verify dist/DevDesk-AI-1.0.6.dmg',
   ]);
-  assert.equal(JSON.parse(read('dist/update.json')).version, '1.0.6');
+  assert.deepEqual(JSON.parse(read('dist/update.json')), { version: '1.0.6', bytes: 4 });
   assert.equal(read('dist/release-notes.md'), 'DevDesk AI v1.0.6 更新内容\n\n- 自动发版\n- 修复更新检查\n');
   assert.doesNotMatch(invoke('build', { FAIL: 'npm' }, false), /bash|gh/);
   assert.doesNotMatch(invoke('build', { FAIL: 'lipo' }, false), /hdiutil|gh/);
