@@ -38,26 +38,25 @@
 
 ## 📸 界面预览
 
-<p align="center">
-  <img src="./docs/assets/kanban.png" alt="DevDesk AI 待办三列任务看板" width="100%" />
-</p>
+以下截图来自 DevDesk AI v1.0.12。工单、人员、项目和额度均为虚构示例。
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/assets/drawer.png" alt="AI 核心结论与可编辑方案卡抽屉" />
-      <br />
-      <sub><strong>右侧宽抽屉：</strong>顶部一体化任务卡（内嵌原始需求）、AI 核心结论与点按即改的步骤方案卡</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/assets/sprint.png" alt="Azure DevOps 动态泳道看板" />
-      <br />
-      <sub><strong>Azure 迭代泳道：</strong>自动读取团队真实自定义列，支持跨列拖拽写回与归档</sub>
-    </td>
-  </tr>
-</table>
+### 待办看板
 
-> <sub>说明：以上预览图全部基于虚构示例数据渲染。</sub>
+在同一个看板上跟进钉钉工单和 Azure 任务。右侧「已完成」列会区分待确认的方案和待验收的 PR。
+
+![待办看板按待处理、执行中和已完成三列展示任务](./docs/assets/kanban.png)
+
+### AI 排查与方案确认
+
+打开任务即可查看排查结论、修改执行步骤，再确认是否开发。输入框下方显示快捷键和剩余额度。
+
+![任务抽屉中显示 Codex 对分页问题的分析、三步执行方案和剩余额度](./docs/assets/drawer.png)
+
+### Azure 迭代看板
+
+左侧是 PBI，右侧按团队的进度列排列子任务。示例中，PBI 底色表示状态，任务底色区分负责人。
+
+![五条 PBI 泳道，子任务按计划、进行中、待测试和完成分列](./docs/assets/sprint.png)
 
 ---
 
