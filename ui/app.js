@@ -43,6 +43,7 @@
     expandedRawTurnIds: new Set(),
     expandedHistoryTasks: new Set(),
     constraintDrafts: {},
+    skipPriorNote: new Set(),
     planDrafts: {},
     planDraftVersions: {},
     engineDrafts: {},
@@ -377,6 +378,10 @@
           </span>
         </header>
         <div class="ai-proposal-steps">
+          ${!currentPlan.length ? '<div class="plan-card-tip">没有识别到步骤，可添加步骤或直接按工单需求开发。</div>' : ''}
+          ${analysis.notes?.length ? '<details><summary>排查说明（不执行）</summary>' + esc(analysis.notes.join('\n')) + '</details>' : ''}
+          ${task.constraintNote ? '<div class="plan-card-tip">仅用于排查 · ' + esc(task.constraintNote) + ' <button type="button" id="includeNote" class="chat-ghost-btn">加入开发步骤</button></div>' : ''}
+          ${task.developmentNote ? '<label class="plan-card-tip"><input type="checkbox" id="reuseDevelopmentNote" checked>沿用上次开发补充 · ' + esc(task.developmentNote) + '</label>' : ''}
           <div class="plan-step-list">
             ${currentPlan.map((step, idx) => {
               const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
@@ -507,7 +512,7 @@
 
     if (item.kind === 'analysis_result') {
       const ver = item.planVersion || 1;
-      const isCurrentActivePlan = idx === latestPlanIdx && task.status === 'plan_ready' && Boolean(analysis);
+      const isCurrentActivePlan = idx === latestPlanIdx && ['plan_ready','failed'].includes(task.status) && task.analysisReady && Boolean(analysis);
       const detailsList = Array.isArray(item.details) ? item.details.filter(Boolean) : [];
       if (isCurrentActivePlan) {
         return `
@@ -628,7 +633,7 @@
     }
 
     let html = `<div class="chat-talk-list">${items.map((it, i) => renderSingleTurnHtml(task, it, i, { latestPlanIdx, latestDevIdx })).join('')}</div>`;
-    if (task.status === 'plan_ready' && analysis && latestPlanIdx === -1) {
+    if (['plan_ready','failed'].includes(task.status) && task.analysisReady && analysis && latestPlanIdx === -1) {
       html += `
         <article class="chat-ai-turn">
           <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc((task.engine || 'AGY').toLowerCase() === 'codex' ? 'Codex' : 'AGY')}</strong></div>
@@ -1381,11 +1386,11 @@
   let engineRequest = 0;
   async function loadEngineModels(force = false) {
     const request = ++engineRequest;
-    try {
-      const r = await api(`/api/engines/models${force ? '?refresh=1' : ''}`);
-      if (request !== engineRequest) return false;
-      if (r.agy && r.codex) {
-        state.engineModels = { agy: r.agy, codex: r.codex };
+    const load = async (engine, cached = false) => {
+      try {
+        const r = await api('/api/engines/models?engine=' + engine + (force ? '&refresh=1' : cached ? '&cached=1' : ''));
+        if (request !== engineRequest || !r[engine]) return false;
+        state.engineModels[engine] = r[engine];
         const activeTag = document.activeElement?.tagName;
         const isEditing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
         const isEditingSettings = state.nav === 'settings' && (state.settingsDirty || isEditing || Boolean(state.settingsSheet));
@@ -1395,12 +1400,17 @@
         if (state.drawerTaskId && !isEditing) {
           renderDrawer();
         }
-        return true;
+        return r[engine];
+      } catch { return false; }
+    };
+    const codex = async () => {
+      if (!force) {
+        const initial = await load('codex', true);
+        if (request !== engineRequest || !initial?.cached) return initial;
       }
-      return false;
-    } catch {
-      return false;
-    }
+      return load('codex');
+    };
+    return (await Promise.all([load('agy'), codex()])).every(Boolean);
   }
 
   function engineHint(engine) {
@@ -1603,6 +1613,11 @@
       };
     }
 
+    const reuseNote = q('#reuseDevelopmentNote');
+    if (reuseNote) {
+      reuseNote.checked = !state.skipPriorNote.has(task.id);
+      reuseNote.onchange = () => reuseNote.checked ? state.skipPriorNote.delete(task.id) : state.skipPriorNote.add(task.id);
+    }
     const constraintInput = q('#constraintInput');
     if (constraintInput) {
       constraintInput.addEventListener('input', () => {
@@ -1810,6 +1825,11 @@
         };
       });
 
+      const includeNote = q('#includeNote');
+      if (includeNote) includeNote.onclick = async () => {
+        const steps = getCurrentPlan();
+        if (!steps.includes(task.constraintNote) && await persistPlanDraft([...steps, task.constraintNote])) onReRender?.();
+      };
       const addBtn = q('#addPlanStepBtn');
       if (addBtn) {
         addBtn.onclick = () => {
@@ -1862,7 +1882,7 @@
           automatic: !chosenModel,
           reasoningEffort,
           repoId: chosenRepo,
-          constraintNote: note,
+          ...(mode === 'analyze' ? { constraintNote: note } : { developmentNote: [q('#reuseDevelopmentNote')?.checked && task.developmentNote, composerText].filter(Boolean).join('\n') }),
         };
         if (mode === 'develop') {
           payload.plan = latestPlan;
@@ -1874,8 +1894,9 @@
         delete state.planDrafts[task.id];
         delete state.planDraftVersions[task.id];
         delete state.engineDrafts[task.id];
+        state.skipPriorNote.delete(task.id);
+        delete state.convInputDrafts[task.id];
         if (mode === 'analyze') {
-          delete state.convInputDrafts[task.id];
           delete state.convCacheByTask[task.id];
         }
         if (r.queued) {
@@ -2500,17 +2521,28 @@
           ${mainMsg ? `<div>${esc(mainMsg)}</div>` : ''}
           ${task.engineIssue ? `<details><summary>查看详情</summary>${esc(task.engineIssue.engine)} · ${esc(task.engineIssue.code)} · ${esc(task.model || '自动')} ${task.engineIssue.exitCode != null ? ' · 退出码 ' + Number(task.engineIssue.exitCode) : ''}</details>
           ${['model','effort'].includes(task.engineIssue.code) && task.engineIssue.mode !== 'develop' && task.model && !task.analysisReady ? '<button class="mac-btn" id="retryAutomatic">使用自动模式重新排查</button>' : ''}` : ''}
-          ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止和归档均保留）</div>` : ''}
+          ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">开发现场已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止和归档均保留）</div>` : ''}
         </div>
       `;
     }
 
+    if (!isBusy && task.diagnostic) {
+      const d = task.diagnostic;
+      const labels = { ready:'模型已连接', pending:'模型检测中', passed:'测试通过', failed:'失败', skipped:'未配置测试',
+        no_changes:'没有文件改动', pr_created:'PR 待审核', preview:'本地预览', plan_ready:'待确认', stopped:'已中止', cancelled:'已取消' };
+      statusAlertHtml += '<details class="workspace-tools diagnostic"' + (d.outcome === 'no_changes' ? ' open' : '') +
+        '><summary>执行详情 · ' + esc(d.engine) + ' · ' + esc(d.stage || d.mode) + '</summary>' +
+        (d.reply ? '<p style="white-space:pre-wrap">' + esc(d.reply) + '</p>' : '') +
+        '<div>' + esc([d.cli, d.version, labels[d.catalog] || d.catalog, d.elapsedMs != null ? d.elapsedMs + ' ms' : '', d.branch,
+          d.files != null ? d.files + ' 个文件' : '', labels[d.tests] || d.tests, labels[d.outcome] || d.outcome].filter(Boolean).join(' · ')) +
+        '</div><button id="exportDiagnostic">导出脱敏诊断</button></details>';
+    }
     if (!isBusy && (task.failedWorktreePath || task.savedWorkspaces?.length)) {
       statusAlertHtml += `<section class="workspace-tools">
         ${task.failedWorktreePath ? `<strong>已保留开发现场</strong>
           <span>${esc(task.recoveryBranch || task.failedWorktreePath)}</span>
           <div><button data-workspace="inspect">查看改动</button><button data-workspace="open">打开目录</button>
-          <button data-workspace="backup">导出备份</button><button data-workspace="park">保留并另开</button>
+          <button data-workspace="backup">导出备份</button><button data-workspace="park">重新开发（保留现场）</button>
           <button data-workspace="discard">放弃改动</button></div>` :
           task.savedWorkspaces.map(w => `<button data-workspace="restore" data-dir="${esc(w.dir)}">恢复 ${esc(w.branch)}</button>`).join('')}
       </section>`;
@@ -2575,13 +2607,13 @@
           </div>
         </div>
       `;
-    } else if (task.status === 'plan_ready' || (task.status === 'failed' && task.analysisReady && (task.failedWorktreePath || task.engineIssue))) {
+    } else if (task.status === 'plan_ready' || (task.status === 'failed' && task.analysisReady && (task.failedWorktreePath || task.engineIssue || task.startFresh))) {
       const verSuffix = task.planVersion > 0 ? ` v${task.planVersion}` : '';
       decisionHtml = `
         <div class="chat-decision">
           <span class="chat-decision-tip">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><path d="M6 15.5V4"/><circle cx="18" cy="6" r="2.5"/><path d="M18 8.5c0 5.5-4.5 8-9.5 8"/></svg>
-            <span>将在独立分支开发</span>
+            <span>${esc(task.recoveryBranch || resolveTaskRepo(task)?.baseBranch || "main")} → ${task.failedWorktreePath ? "" : "独立分支 → "}test · 人工合并</span>
           </span>
           <div class="chat-decision-actions">
             <button class="chat-ghost-btn" id="finishBtn" type="button">结束</button>
@@ -2707,6 +2739,17 @@
     restoreDrawerScroll(scrollSnap);
     els.drawerPanel.querySelector('#drawerCloseBtn').onclick = closeDrawer;
 
+    const exportBtn = els.drawerPanel.querySelector('#exportDiagnostic');
+    if (exportBtn) exportBtn.onclick = () => {
+      const report = {};
+      for (const key of ['started','engine','version','mode','outcome','catalog','elapsedMs','attempts','steps',
+        'resumed','exitCode','files','tests','committed','pushed','target']) report[key] = task.diagnostic[key];
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], {type:'application/json'}));
+      link.download = 'devdesk-diagnostic.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    };
     els.drawerPanel.querySelectorAll('[data-workspace]').forEach(btn => {
       btn.onclick = () => {
         const operation = btn.dataset.workspace;
@@ -2726,7 +2769,7 @@
           openModal({ title: '放弃这份开发现场？', desc: '将删除隔离目录及未提交内容，保留 Git 分支。请先备份，确认后输入“放弃改动”。',
             withInput: true, confirmText: '确认放弃', onConfirm: apply });
         } else if (operation === 'park') {
-          openModal({ title: '保留当前目录并另开分支？', desc: '原目录可恢复。下次确认开发将基于配置的开发基线新建分支。', onConfirm: apply });
+          openModal({ title: '保留当前目录并另开分支？', desc: '原目录可恢复。下次确认开发将从 ' + (resolveTaskRepo(task)?.baseBranch || 'main') + ' 新建分支，PR 目标为 test。', onConfirm: apply });
         } else apply();
       };
     });

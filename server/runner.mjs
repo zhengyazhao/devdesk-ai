@@ -596,6 +596,56 @@ function tryParseStructuredAnalysisJson(text) {
   return null;
 }
 
+function splitProposal(section) {
+  const steps = [], notes = [];
+  let listType;
+  let fence = null;
+  for (const line of section.split('\n')) {
+    const marker = line.trim().match(/^(~~~+|\x60{3,})/)?.[1];
+    if (fence || marker) {
+      notes.push(line);
+      if (!fence) fence = marker;
+      else if (marker?.startsWith(fence)) fence = null;
+      continue;
+    }
+    const match = line.trim().match(/^(?:(\d+)[.、)）](?!\d)|[-*•]\s)\s*(.+)$/);
+    const type = match?.[1] ? 'numbered' : 'bullet';
+    if (match && !listType) listType = type;
+    if (match && type === listType && steps.length < 15) steps.push(match[2].trim());
+    else if (line.trim()) notes.push(line.trim());
+  }
+  return { steps, notes };
+}
+
+// Only migrate an exact match to the legacy parser. Never rewrite edited plans.
+export function recoverProposal(task) {
+  if (!task.analysisReady || task.proposalFormat || !['failed','plan_ready'].includes(task.status)) return;
+  const analysis = task.analysis || task.investigation;
+  const section = extractSection(analysis?.rawOutput, '建议方案');
+  if (!section) return;
+  const legacy = section.split('\n').map(l => l.replace(/^[-*•]\s*/, '').replace(/^\d+[.、)]\s*/, '').trim())
+    .filter(l => l.length > 2).slice(0,15);
+  const { steps, notes } = splitProposal(section);
+  if (!steps.length || !notes.length || JSON.stringify(legacy) !== JSON.stringify(task.plan)) return;
+  task.plan = steps;
+  analysis.notes = notes;
+  task.proposalFormat = 2;
+}
+
+export function developmentRequest(snapshot, branch, resume) {
+  return [
+    '确认开发。' + (resume ? '沿用保留的工作区。' : '') + '当前隔离分支 ' + branch + '，测试、Git 提交和 PR 由 DevDesk 负责。',
+    snapshot.title, snapshot.summary, snapshot.plan.join('\n'),
+    snapshot.phaseNote,
+  ].filter(Boolean).join('\n\n');
+}
+
+export function publicReply(value) {
+  return String(value || '').replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gi, '[已隐藏]')
+    .replace(/^.*(?:authorization|bearer\s|cookie|password|passwd|secret|api[_-]?key|token\s*["']?\s*[:=]|gh[pousr]_|github_pat_|sk-|:\/\/[^/\s]+@|密钥|密码).*$/gim,'[已隐藏敏感行]')
+    .replace(/[\w+\/=-]{40,}/g,'[已隐藏]').slice(-2400);
+}
+
 export function parseAnalysisOutput(raw, task = { title: '' }) {
   const clean = String(raw || '').trim();
   const structured = tryParseStructuredAnalysisJson(clean);
@@ -619,6 +669,7 @@ export function parseAnalysisOutput(raw, task = { title: '' }) {
       .filter(Boolean)
       .slice(0, 8);
     const planSteps = rawSteps
+      .filter(item => typeof item === 'string')
       .map((item) => String(item || '').replace(/^[-*•]\s*/, '').replace(/^\d+[.、)]\s*/, '').trim())
       .filter((item) => item.length > 1)
       .slice(0, 15);
@@ -628,6 +679,7 @@ export function parseAnalysisOutput(raw, task = { title: '' }) {
       analysis: {
         headline: headline.replace(/^[-*#]+\s*/, '').slice(0, 160),
         facts,
+        notes: [structured.notes, structured.explanation].flat().filter(v => typeof v === 'string' && v.trim()),
         inferences: [
           '本次分析基于本地代码库只读扫描，未修改任何文件',
           '未验证：尚未连接生产业务库核对真实线上记录',
@@ -659,13 +711,7 @@ export function parseAnalysisOutput(raw, task = { title: '' }) {
     ? locLines
     : (fileRefs.length > 0 ? fileRefs.slice(0, 6).map((r) => `涉及位置：${r}`) : lines.slice(0, 3).map((l) => l.replace(/^[-*#]+\s*/, '')));
 
-  const planSteps = secPlan
-    ? secPlan
-        .split('\n')
-        .map((l) => l.replace(/^[-*•]\s*/, '').replace(/^\d+[.、)]\s*/, '').trim())
-        .filter((l) => l.length > 2)
-        .slice(0, 15)
-    : [];
+  const { steps: planSteps, notes } = splitProposal(secPlan);
 
   const replyDraft =
     secReply ||
@@ -675,6 +721,7 @@ export function parseAnalysisOutput(raw, task = { title: '' }) {
     analysis: {
       headline: headline.replace(/^[-*#]+\s*/, '').slice(0, 160),
       facts,
+      notes,
       inferences: [
         '本次分析基于本地代码库只读扫描，未修改任何文件',
         '未验证：尚未连接生产业务库核对真实线上记录',
@@ -773,6 +820,7 @@ export async function stopTaskRun(taskId, getState, persist, emit, getConfig = n
     task.canSteer = false;
     task.activeRunId = null;
     task.runStage = null;
+    if (task.diagnostic) task.diagnostic.outcome = 'cancelled';
     task.stopReason = '已取消排队';
     task.updatedAt = new Date().toISOString();
     appendLiveLog(task, '已取消排队，任务已恢复待处理状态。', emit);
@@ -805,6 +853,7 @@ export async function stopTaskRun(taskId, getState, persist, emit, getConfig = n
   task.canSteer = false;
   task.activeRunId = null;
   task.runStage = null;
+  if (task.diagnostic) task.diagnostic.outcome = 'stopped';
   task.stopReason = '已由负责人手动中止';
   task.updatedAt = new Date().toISOString();
   appendLiveLog(task, '已停止执行，保留已有隔离工作区。', emit);
@@ -876,6 +925,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
   const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
   const isAnalyze = mode === 'analyze' || mode === 'investigate';
+  const note = () => String((isAnalyze ? task.constraintNote : task.developmentNote) || '');
   const repoFingerprint = getRepoFingerprint(repo);
   if (!isAnalyze && (!task.analysisReady || task.analyzedRepoFingerprint !== repoFingerprint)) {
     return { ok: false, status: 403, error: '目标仓库或配置已变更，请先在当前仓库重新执行只读排查' };
@@ -888,6 +938,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
     const liveJob = activeJobs.get(task.id);
     if (liveJob && (liveJob.runId !== runId || liveJob.canceled)) return;
     task.runStage = stage;
+    diagnostic.stage = stage;
     task.updatedAt = new Date().toISOString();
     emit('task:stage', { taskId: task.id, runId, runStage: stage });
   };
@@ -898,6 +949,8 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
   task.engine = chosenEngine;
   task.model = effectiveModel || null;
   task.reasoningEffort = effectiveEffort || null;
+  const diagnostic = task.diagnostic = { engine: chosenEngine, mode, started: new Date().toISOString(),
+    cli: enginePath, outcome: 'started', steps: isAnalyze ? 0 : task.plan?.length || 0 };
   task.activeRunId = runId;
   task.planning = isAnalyze && planning;
   task.streamText = '';
@@ -921,7 +974,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
     model: effectiveModel || null,
     reasoningEffort: effectiveEffort || null,
     planVersion: task.planVersion || 1,
-    constraintNote: task.constraintNote || '',
+    constraintNote: note(),
     authorizedAt: new Date().toISOString(),
   });
 
@@ -933,7 +986,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
     task,
     '负责人',
     `授权 · ${actionText}`,
-    `指定引擎 ${chosenEngine.toUpperCase()}${modelDesc}${effortDesc} · 方案 v${task.planVersion || 1}${task.constraintNote ? ` · 约束：${task.constraintNote}` : ''}`,
+    `指定引擎 ${chosenEngine.toUpperCase()}${modelDesc}${effortDesc} · 方案 v${task.planVersion || 1}${note() ? ` · 约束：${note()}` : ''}`,
     'info'
   );
   recordTurn(task, {
@@ -944,8 +997,8 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
     reasoningEffort: effectiveEffort,
     planVersion: task.planVersion || 0,
     summary: isAnalyze
-      ? (task.constraintNote ? `发起排查：${task.constraintNote}` : '发起 AI 只读查代码')
-      : (task.constraintNote ? `确认开发：${task.constraintNote}` : '确认按方案隔离开发并提 PR'),
+      ? (note() ? `发起排查：${note()}` : '发起 AI 只读查代码')
+      : (note() ? `确认开发：${note()}` : '确认按方案隔离开发并提 PR'),
     details: isAnalyze ? [] : (Array.isArray(task.plan) ? task.plan : []),
   });
 
@@ -954,7 +1007,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
     title: String(task.title || ''),
     summary: String(task.summary || ''),
     plan: Array.isArray(task.plan) ? [...task.plan] : [],
-    constraintNote: String(task.constraintNote || ''),
+    phaseNote: note(),
     testCommand: String(repo.testCommand || '').trim(),
     prPlatform: String(repo.prPlatform || ''),
     prMode: String(cfg?.azure?.prMode || 'auto'),
@@ -978,7 +1031,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
           String(currentCfg?.azure?.prMode || 'auto') !== authSnapshot.prMode ||
           String(task.title || '') !== authSnapshot.title ||
           String(task.summary || '') !== authSnapshot.summary ||
-          String(task.constraintNote || '') !== authSnapshot.constraintNote ||
+          note() !== authSnapshot.phaseNote ||
           JSON.stringify(task.plan || []) !== JSON.stringify(authSnapshot.plan));
       const invalidReason = !activeRepo
         ? '排队期间目标仓库已被移除，已中止出队'
@@ -1031,7 +1084,8 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
         if (!isStillActive()) return;
 
         setStage('正在检查 ' + engineLabel + ' 环境…');
-        const catalog = await inspectEngine(chosenEngine, enginePath);
+        const catalog = await inspectEngine(chosenEngine, enginePath, { automatic: !effectiveModel });
+        Object.assign(diagnostic, { catalog: catalog.status, elapsedMs: catalog.elapsedMs, attempts: catalog.attempts, version: catalog.version });
         if (!isStillActive()) return;
         const issue = checkSelection(catalog, effectiveModel, effectiveEffort);
         if (issue) throw Object.assign(new Error(issue.message), { issue });
@@ -1078,18 +1132,17 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
             task.previousAnswer ? '上次回答（仅作上下文）：' + task.previousAnswer : '',
             task.followups?.length ? '之前的补充消息：' + task.followups.join('\n') : '',
             `请只读查看代码，诊断这个工单到底是什么问题并给出具体改动方案。禁止修改任何文件。`,
-            `【重要效率要求】优先用 read_file 查看候选文件；仅执行单条简单只读检索命令（如 git grep、git -C <仓库目录> grep、rg 或 grep），禁止用 &&、|、; 拼接复合命令，禁止任何写操作或 git 写子命令，禁止派发子代理（invoke_subagent / run_workflow / swarm）！请在 3~6 次工具调用内快速定位并直接作答。`,
             `当前代码工作目录：${analyzeCwd}${extraDirs.length ? `\n包含的子 Git 仓库：\n${extraDirs.join('\n')}` : ''}`,
             corrections.length
-              ? `【负责人纠正意见（务必优先遵照）】\n${corrections.map((c, i) => `${i + 1}. ${c.feedback}`).join('\n')}`
+              ? `【补充消息】\n${corrections.map((c, i) => `${i + 1}. ${c.feedback}`).join('\n')}`
               : '',
             candidateFiles.length
-              ? `${hitFiles.length ? '预检索命中的高相关文件（优先用 read_file 查看最相关的 2~4 个）：' : '仓库文件样例（可用 git grep 精确检索）：'}\n${candidateFiles.join('\n')}`
+              ? `${hitFiles.length ? '相关文件：' : '仓库文件样例（可用 git grep 精确检索）：'}\n${candidateFiles.join('\n')}`
               : '',
             `工单标题：${task.title}`,
             `需求描述：${task.summary}`,
             task.constraintNote ? `补充排查方向：${task.constraintNote}` : '',
-            `请严格按以下 3 个标题输出简洁中文（总字数控制在 400 字内）：\n【核心结论】\n一句话说明是什么问题或当前逻辑\n【代码位置】\n- 文件路径:行号 与关键逻辑\n【建议方案】\n1. 具体步骤 1\n2. 具体步骤 2\n3. 具体步骤 3`,
+            '输出格式为【核心结论】、【代码位置】、【建议方案】（编号列表）。',
           ]
             .filter(Boolean)
             .join('\n\n');
@@ -1133,15 +1186,9 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
         task.previousAnswer = result.stdout.slice(-2400);
         task.analyzedRepoId = jobRepo.id;
         task.analyzedRepoFingerprint = jobRepoFp;
-        if (parsed.planSteps.length > 0) {
-          task.plan = parsed.planSteps;
-        } else {
-          task.plan = [
-            parsed.analysis.headline
-              ? `按最新诊断结论修改代码并补充验证：${parsed.analysis.headline.slice(0, 96)}`
-              : '按上述最新分析结论实施代码改动并补充测试',
-          ];
-        }
+        task.plan = parsed.planSteps;
+        task.proposalFormat = 2;
+        diagnostic.outcome = 'plan_ready';
         task.planVersion = (task.planVersion || 0) + 1;
         task.status = 'plan_ready';
         task.streamText = '';
@@ -1219,27 +1266,10 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
       task.failedWorktreePath = worktreePath;
       task.failedWorktreeRepoPath = gitRepoPath;
       task.recoveryBranch = branch;
+      Object.assign(diagnostic, { branch, base: baseRef, target: 'test', resumed: Boolean(resume) });
       delete task.startFresh;
       persist();
-      const lastFeedback = task.revisionHistory?.length
-        ? task.revisionHistory[task.revisionHistory.length - 1].feedback
-        : '';
-
-      const files = await listRepoFiles(worktreePath);
-      const prompt = [
-        resume ? '先查看上次失败时的改动，在现有成果上继续修复，不得丢弃已有修改。' : '',
-        `你正在一个独立的 git worktree 隔离分支（${branch}）内开发任务。`,
-        `严格禁止：派发子代理（invoke_subagent / run_workflow / swarm）、创建或合并 PR、执行 git merge/git push/git commit/git reset、修改当前工作区之外的文件、删除现有核心功能。请直接用 read_file / edit_file / write_file 和必要的 git grep 完成改动（测试与 Git 提交由外层调度器自动执行）。`,
-        files.length ? `仓库文件清单：\n${files.join('\n')}` : '',
-        `任务标题：${authSnapshot.title}`,
-        `需求描述：${authSnapshot.summary}`,
-        `计划步骤：\n${authSnapshot.plan.map((s, i) => `${i + 1}. ${s}`).join('\n')}`,
-        authSnapshot.constraintNote ? `负责人补充约束：${authSnapshot.constraintNote}` : '',
-        lastFeedback ? `本轮 PR 修改意见：${lastFeedback}` : '',
-        `完成后请用简洁中文汇报改了哪些文件。`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const prompt = developmentRequest(authSnapshot, branch, resume);
 
       setStage(`${engineLabel} 隔离分支开发中…`);
       appendLiveLog(task, `启动 ${engineLabel} 隔离开发（目录已隔离${effectiveModel ? `，模型：${effectiveModel}` : ''}，不影响当前工作区）...`, emit);
@@ -1259,14 +1289,19 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
       });
       if (!isStillActive()) return;
 
+      diagnostic.reply = publicReply(result.stdout);
+      diagnostic.exitCode = result.code;
       if (result.code !== 0) {
         throw engineFailure(chosenEngine, result, 'develop');
       }
 
       // 确定性脚本收尾：检查变更 -> 提交 -> 跑测试 -> push -> 创建 PR
       const statusOut = await runGit(worktreePath, ['status', '--porcelain']);
+      if (!isStillActive()) return;
       if (!statusOut && !(resume && await runGit(worktreePath, ['log', '-1', '--oneline', `${baseRef}..HEAD`]))) {
-        throw new Error(`${engineLabel} 已完成但未产生任何代码文件改动（已保护原分支，未提交空 PR）`);
+        diagnostic.files = 0;
+        diagnostic.outcome = 'no_changes';
+        throw new Error('未检测到文件改动，未提交或创建 PR。请查看 AI 回复，核对方案后再继续。');
       }
 
       const currentBranch = await runGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']);
@@ -1284,6 +1319,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
         { onRegister: (c) => (job.child = c) }
       );
       if (!isStillActive()) return;
+      diagnostic.tests = testRes.status;
       if (!testRes.ok) {
         throw new Error(
           `测试门禁未通过（${testRes.status}）：${testRes.summary}${testRes.output ? `\n${testRes.output.slice(-400)}` : ''}`
@@ -1302,10 +1338,13 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
       const commitMsg = `${task.id}: ${task.title}`;
       if (await runGit(worktreePath, ['diff', '--cached', '--name-only'])) await runGit(worktreePath, ['commit', '-m', commitMsg], 20_000, (c) => (job.child = c));
       job.hasLocalCommit = true;
+      diagnostic.committed = true;
 
       const diffStat = await runGit(worktreePath, ['diff', '--shortstat', `${baseRef}...HEAD`]);
+      if (!diffStat.trim()) throw new Error('分支与基线没有差异，已停止推送。');
       const fullDiff = await runGit(worktreePath, ['diff', `${baseRef}...HEAD`]);
       const filesChanged = Number((diffStat.match(/(\d+)\s+file/) || [])[1] || 1);
+      diagnostic.files = filesChanged;
       const insertions = Number((diffStat.match(/(\d+)\s+insertion/) || [])[1] || 0);
       const deletions = Number((diffStat.match(/(\d+)\s+deletion/) || [])[1] || 0);
 
@@ -1404,6 +1443,8 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
         highlights,
         diff: fullDiff.slice(0, 12000),
       };
+      diagnostic.outcome = pr.isSimulated ? 'preview' : 'pr_created';
+      diagnostic.pushed = job.hasPushed;
       task.status = 'pending_review';
       task.streamText = '';
       task.canSteer = false;
@@ -1428,13 +1469,15 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
         planVersion: task.planVersion || 0,
         summary: `PR #${pr.number} · 分支 ${postTestBranch} · 改动 ${filesChanged} 个文件 · ${testRes.summary}`,
         details: highlights,
-        rawOutput: String(result.stdout || '').slice(-2400),
+        rawOutput: diagnostic.reply,
       });
       persist();
       emit('state:changed', { reason: 'completed', taskId: task.id });
       notifyMacOS(`DevDesk AI · PR #${pr.number} 待审核`, `${task.title}（${testRes.summary}）`);
     } catch (err) {
       if (!isStillActive()) return;
+      if (diagnostic.outcome === 'started') diagnostic.outcome = err.issue?.code || 'failed';
+      diagnostic.pushed = job.hasPushed;
       const preservedWorktree = job.worktreePath && task.failedWorktreePath === job.worktreePath;
       task.status = 'failed';
       task.streamText = '';
@@ -1445,7 +1488,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
         if (err.issue.code === 'model') rejectModel(chosenEngine, enginePath, effectiveModel);
         task.engineIssue = { code: err.issue.code, exitCode: err.exitCode, mode, engine: chosenEngine };
       }
-      task.lastError = `${err.issue?.message || err.message || String(err)}${preservedWorktree ? `（已保留失败工作区：${job.worktreePath}）` : ''}`;
+      task.lastError = `${err.issue?.message || err.message || String(err)}${preservedWorktree && diagnostic.outcome !== 'no_changes' ? `（已保留失败工作区：${job.worktreePath}）` : ''}`;
       task.updatedAt = new Date().toISOString();
       appendLiveLog(task, `执行失败：${task.lastError}`, emit);
       addAuditLog(state, task, engineLabel, '执行失败', task.lastError, 'error');
@@ -1456,6 +1499,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
         model: effectiveModel,
         reasoningEffort: effectiveEffort,
         summary: task.lastError,
+        rawOutput: diagnostic.reply,
       });
       persist();
       emit('state:changed', { reason: 'failed', taskId: task.id });

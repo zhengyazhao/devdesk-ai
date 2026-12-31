@@ -1,4 +1,5 @@
 import { codexCatalog, engineEnv, resolveEngine } from './engines.mjs';
+import { statSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -220,38 +221,56 @@ export function rejectModel(engine, bin, id) {
   if (id) rejected.set(engine + ':' + bin + ':' + id, Date.now() + 5 * 60_000);
 }
 
-async function query(engine, bin) {
-  let rows;
+const catalogs = new Map();
+async function query(engine, bin, preferCache) {
+  let rows, cached = false;
   if (engine === 'codex') {
-    const entries = await codexCatalog(bin);
+    let key;
+    const entries = await codexCatalog(bin, 30000, scope => {
+      if (!scope) return;
+      let file;
+      try { file = statSync(bin); } catch { return; }
+      key = [bin, file.ino, file.mtimeMs, scope].join(':');
+      const hit = catalogs.get(key);
+      if (preferCache && hit?.expires > Date.now()) {
+        cached = true;
+        return hit.entries;
+      }
+    });
+    if (key && !cached) {
+      for (const [k,v] of catalogs) if (v.expires <= Date.now() || v.bin === bin) catalogs.delete(k);
+      catalogs.set(key, {bin, entries, expires:Date.now() + 300000});
+    }
     rows = entries.map(m => ({ id: m.model || m.id, label: m.displayName || m.model || m.id,
       supportedReasoningLevels: m.supportedReasoningEfforts, preferred: m.defaultReasoningEffort }));
   } else {
-    const { stdout } = await execFileAsync(bin, ['models'], { env: engineEnv(bin), timeout: 15000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await execFileAsync(bin, ['models'], { env: engineEnv(bin), timeout: 30000, maxBuffer: 1024 * 1024 });
     if (engineIssue(engine, stdout)?.code === 'login') throw new Error('login');
     rows = parseAgyModelsOutput(stdout);
   }
-  return rows.filter(m => isValidModelId(m.id) && isModelCompatibleWithEngine(engine, m.id));
+  return { cached, rows: rows.filter(m => isValidModelId(m.id) && isModelCompatibleWithEngine(engine, m.id)) };
 }
 
-export async function inspectEngine(engine, configured, { force = false, resetRejected = false } = {}) {
+async function inspectOnce(engine, configured, { force = false, resetRejected = false, preferCache = false } = {}) {
   const bin = resolveEngine(engine, configured);
   if (!bin) return empty('missing', '未找到 ' + labels[engine] + ' CLI，请安装或选择程序。');
   const key = engine + ':' + bin;
   if (resetRejected) for (const id of rejected.keys()) if (id.startsWith(key + ':')) rejected.delete(id);
-  if (force || !pending.has(key)) {
-    const probe = query(engine, bin).finally(() => { if (pending.get(key) === probe) pending.delete(key); });
-    pending.set(key, probe);
+  const probeKey = key + (preferCache ? ':cached' : ':live');
+  if (force || !pending.has(probeKey)) {
+    const probe = query(engine, bin, preferCache).finally(() => { if (pending.get(probeKey) === probe) pending.delete(probeKey); });
+    pending.set(probeKey, probe);
   }
   try {
-    const rows = await pending.get(key);
+    const { rows, cached } = await pending.get(probeKey);
     const visible = rows.filter(m => !(rejected.get(key + ':' + m.id) > Date.now()));
     const models = visible.map(({ id, label }) => ({ id, label }));
     const families = engine === 'agy' ? buildAgyFamilies(models)
       : visible.flatMap(row => buildCodexFamilies([row], row.preferred));
-    return { source: 'cli', status: 'ready', message: models.length ? '已连接 · ' + models.length + ' 个模型' : '没有可选模型，仅可使用本机自动模式',
+    return { cached, source: 'cli', status: 'ready', message: models.length ? '已连接 · ' + models.length + ' 个模型' : '没有可选模型，仅可使用本机自动模式',
       models, families, defaultModel: '' };
   } catch (err) {
+    if (err.message === 'timeout' || err.killed) return empty('timeout', '模型列表检测超时，可继续使用自动模式。');
     const issue = engineIssue(engine, err.message === 'login' ? 'login required' : (err.stderr || err.message));
     if (issue) return empty(issue.code, issue.message);
     if (err.message === 'missing') return empty('missing', '无法启动，请检查程序路径。');
@@ -261,21 +280,44 @@ export async function inspectEngine(engine, configured, { force = false, resetRe
         if (!stdout.includes('--ephemeral')) return empty('upgrade', 'Codex CLI 版本过旧，请升级或选择新版程序。');
       } catch { return empty('upgrade', '无法运行 Codex，请检查版本与安装路径。'); }
     }
-    return empty('unknown', '暂时无法确认模型目录，仅可使用本机自动模式。');
+    return empty('unknown', '模型列表暂不可用，可继续使用自动模式。');
   }
+}
+
+export async function inspectEngine(engine, configured, options = {}) {
+  const started = Date.now();
+  const bin = resolveEngine(engine, configured);
+  const version = bin.endsWith('/' + engine)
+    ? execFileAsync(bin, ['--version'], { env:engineEnv(bin), timeout:3000, maxBuffer:8192 })
+      .then(({stdout}) => stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0]).catch(() => undefined)
+    : undefined;
+  let detectedVersion;
+  version?.then(value => { detectedVersion = value; });
+  const probe = async () => {
+    let attempts = 1;
+    let result = await inspectOnce(engine, bin, options);
+    if (['network','timeout'].includes(result.status)) {
+      attempts++;
+      result = await inspectOnce(engine, bin, {...options, preferCache:false, resetRejected:false});
+    }
+    return {...result, attempts, version:await version, elapsedMs:Date.now()-started};
+  };
+  if (!options.automatic) return probe();
+  // The native automatic mode does not need a model list.
+  let timer;
+  try {
+    return await Promise.race([probe(), new Promise(resolve => {
+      timer = setTimeout(() => resolve({...empty('pending','模型列表更新中，可继续使用自动模式。'),
+        attempts:1, version:detectedVersion, elapsedMs:Date.now()-started}), 3000);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
 export async function listAllEngineModels(cfg = {}, options = {}) {
   const result = {};
-  await Promise.all(['agy', 'codex'].map(async engine => {
-    const configured = cfg.engines?.[engine];
-    const bin = resolveEngine(engine, configured);
-    const version = bin.endsWith('/' + engine)
-      ? execFileAsync(bin, ['--version'], { env: engineEnv(bin), timeout: 3000, maxBuffer: 8192 })
-        .then(({ stdout }) => stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0]).catch(() => undefined)
-      : undefined;
-    const catalog = await inspectEngine(engine, configured, options);
-    catalog.version = await version;
+  const engines = ['agy','codex'].includes(options.engine) ? [options.engine] : ['agy','codex'];
+  await Promise.all(engines.map(async engine => {
+    const catalog = await inspectEngine(engine, cfg.engines?.[engine], options);
     const preferred = cfg.defaultModels?.[engine];
     if (preferred && catalog.models.some(m => m.id === preferred)) catalog.defaultModel = preferred;
     result[engine] = catalog;

@@ -69,7 +69,7 @@ export function runDialog({ engine, bin, cwd, prompt, model, effort, develop, pl
         }
       }, 1800);
       kill.unref();
-      resolve({ code, stdout: (codex ? text : last || text).trim(), stderr: message, windows, issue });
+      resolve({ code, stdout: (last || text).trim(), stderr: message, windows, issue });
     }
     const fail = raw => {
       const issue = engineIssue(engine, typeof raw === 'string' ? raw : JSON.stringify(raw));
@@ -124,7 +124,9 @@ export function runDialog({ engine, bin, cwd, prompt, model, effort, develop, pl
       else if (j.id != null && j.method) {
         write({jsonrpc:'2.0',id:j.id,error:{code:-32601,message:'Interactive approval unavailable'}});
       } else if (j.method === 'item/agentMessage/delta' || j.method === 'item/plan/delta') append(a.delta);
-      else if (j.method === 'item/started') {
+      else if (j.method === 'item/completed' && ['agentMessage','plan'].includes(a.item?.type) && a.item.text?.trim()) {
+        last = a.item.text.slice(-100000);
+      } else if (j.method === 'item/started') {
         const label = { commandExecution:'正在执行命令…', fileChange:'正在修改文件…', agentMessage:'正在回复…', plan:'正在制定计划…' }[a.item?.type];
         if (label) stage?.(label);
       } else if (j.method === 'error' && a?.willRetry) stage?.('网络中断，正在重连…');

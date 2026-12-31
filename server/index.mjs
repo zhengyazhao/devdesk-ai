@@ -39,7 +39,7 @@ import {
 } from './azure.mjs';
 import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
 import { isModelCompatibleWithEngine, isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
-import { addRunMessage, buildBranchName, getRunnerConcurrencyState, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
+import { recoverProposal, addRunMessage, buildBranchName, getRunnerConcurrencyState, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
 import { checkForAppUpdate, downloadLatestUpdateDmg, getCurrentAppVersion } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,6 +51,7 @@ const MAX_PLAN_STEPS = 15;
 let config = loadConfig();
 let state = loadState(createSeedState);
 for (const task of state.tasks) {
+  recoverProposal(task);
   if (task.failedWorktreePath && !task.recoveryBranch) task.recoveryBranch = buildBranchName(task);
 }
 const PORT = Number(process.env.PORT || config.port || 3847);
@@ -107,6 +108,8 @@ function invalidateAnalysisOnRepoChange(task, newRepoId) {
   if (!task || !newRepoId || task.repoId === newRepoId) return false;
   const hadAnalysis = Boolean(task.analysisReady || task.analyzedRepoId || task.analyzedRepoFingerprint || task.pr);
   task.repoId = newRepoId;
+  delete task.developmentNote;
+  delete task.diagnostic;
   if (hadAnalysis) {
     task.analysisReady = false;
     task.analyzedRepoId = null;
@@ -787,7 +790,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && pathname === '/api/engines/models') {
       const force = url.searchParams.get('refresh') === '1';
-      const result = await listAllEngineModels(config, { force, resetRejected: force });
+      const result = await listAllEngineModels(config, { force, resetRejected: force,
+        engine: url.searchParams.get('engine'), preferCache: !force && url.searchParams.has('cached') });
       return json(res, 200, { ok: true, ...result });
     }
 
@@ -1180,6 +1184,8 @@ const server = http.createServer(async (req, res) => {
                 existing.pr = null;
                 existing.branch = null;
                 existing.constraintNote = '';
+                delete existing.developmentNote;
+                delete existing.diagnostic;
                 existing.correctionHistory = [];
                 existing.revisionHistory = [];
                 existing.authorizations = [];
@@ -1606,6 +1612,7 @@ const server = http.createServer(async (req, res) => {
           });
         }
         task.plan = cleaned;
+        task.proposalFormat = 2;
         task.updatedAt = new Date().toISOString();
         persist();
         return json(res, 200, { ok: true, task });
@@ -1696,8 +1703,12 @@ const server = http.createServer(async (req, res) => {
             });
           }
         }
+        if (mode === 'develop' && body.developmentNote !== undefined && typeof body.developmentNote !== 'string') {
+          return json(res, 400, { ok:false, error:'开发补充必须是文本' });
+        }
         const extraRiskText = [
-          typeof body.constraintNote === 'string' ? body.constraintNote : (task.constraintNote || ''),
+          mode === 'develop' ? (body.developmentNote ?? task.developmentNote ?? '')
+            : (body.constraintNote ?? task.constraintNote ?? ''),
           ...(cleanedPlan || task.plan || []),
         ].join('\n');
         const dynamicRisks = detectHighRisk(extraRiskText);
@@ -1731,10 +1742,12 @@ const server = http.createServer(async (req, res) => {
         if (requestedRepoId) {
           invalidateAnalysisOnRepoChange(task, requestedRepoId);
         }
-        if (typeof body.constraintNote === 'string') {
+        if (mode === 'develop') {
+          if (typeof body.developmentNote === 'string') task.developmentNote = body.developmentNote.trim();
+        } else if (typeof body.constraintNote === 'string') {
           task.constraintNote = body.constraintNote.trim();
         }
-        if (cleanedPlan && cleanedPlan.length > 0) {
+        if (cleanedPlan) {
           task.plan = cleanedPlan;
         }
         const r = startTaskRun({
@@ -1828,11 +1841,8 @@ const server = http.createServer(async (req, res) => {
           }
           task.revisionHistory = task.revisionHistory || [];
           task.revisionHistory.push({ version: task.planVersion || 1, feedback, createdAt: new Date().toISOString() });
-          task.plan = [
-            task.branch ? `切回已有开发分支 ${task.branch}` : '在隔离工作区准备开发分支',
-            `按纠正意见调整：${feedback.slice(0, 80)}`,
-            '重新运行单测并更新 PR',
-          ];
+          task.plan = [feedback];
+          task.proposalFormat = 2;
           task.planVersion = (task.planVersion || 1) + 1;
           task.status = 'plan_ready';
           task.analysisReady = true;
