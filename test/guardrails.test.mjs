@@ -3765,3 +3765,603 @@ exit 0
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('v1.0.5：Azure Git 远端解析、worktree/跨 Project 创建 PR 降级重试与对话记录 rawOutput 持久化', async () => {
+  const root = makeTempDir('dd-v105-pr-');
+  const fakeBin = path.join(root, 'bin');
+  const mainRepo = path.join(root, 'main-repo');
+  const worktreeDir = path.join(root, 'worktree-run-1');
+  const tempHome = path.join(root, 'devdesk-home');
+  const azArgsLog = path.join(root, 'az-pr-calls.jsonl');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.mkdirSync(mainRepo, { recursive: true });
+  fs.mkdirSync(tempHome, { recursive: true });
+
+  // 初始化主仓库 + URL 编码中文 Project 名的 Azure DevOps origin + 真实 git worktree（.git 为指针文件）
+  git(mainRepo, ['init', '-b', 'main']);
+  git(mainRepo, ['config', 'user.name', 'DevDesk Test']);
+  git(mainRepo, ['config', 'user.email', 'devdesk-test@localhost']);
+  fs.writeFileSync(path.join(mainRepo, 'index.js'), 'export const v = 1;\n', 'utf8');
+  git(mainRepo, ['add', '.']);
+  git(mainRepo, ['commit', '-m', 'init']);
+  git(mainRepo, [
+    'remote',
+    'add',
+    'origin',
+    'https://dev.azure.com/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83-%E5%89%8D%E7%AB%AF%E5%B7%A5%E7%A8%8B/_git/DemoActive-Web.git',
+  ]);
+  git(mainRepo, ['worktree', 'add', '-b', 'feat/az-901', worktreeDir, 'main']);
+  assert.equal(fs.statSync(path.join(worktreeDir, '.git')).isFile(), true);
+
+  // Mock az：校验是否显式传入 --organization / --project / --repository；
+  // 首次带 --work-items 时模拟跨 Project 关联工作项失败（TF401232），第二次不带 --work-items 时返回成功 PR JSON
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'extension' && args[1] === 'show') {
+  console.log('{"name":"azure-devops"}');
+  process.exit(0);
+}
+if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'create') {
+  fs.appendFileSync(${JSON.stringify(azArgsLog)}, JSON.stringify(args) + '\\n');
+  if (!args.includes('--repository')) {
+    console.error('WARNING: Auto-detect was enabled but no Azure DevOps remote was found.\\nERROR: A valid repository name is required. Parameter name: Name');
+    process.exit(1);
+  }
+  if (args.includes('--work-items')) {
+    console.error('WARNING: Preview extension warning\\nERROR: TF401232: Work item 901 does not exist, or you do not have permissions to read it in project 研发中心-前端工程.');
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    pullRequestId: 77,
+    title: 'AZ-901: 修复导出超时',
+    repository: {
+      webUrl: 'https://dev.azure.com/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83-%E5%89%8D%E7%AB%AF%E5%B7%A5%E7%A8%8B/_git/DemoActive-Web'
+    }
+  }));
+  process.exit(0);
+}
+process.exit(0);
+`
+  );
+
+  const prevPath = process.env.PATH;
+  const prevHome = process.env.DEVDESK_HOME;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  process.env.DEVDESK_HOME = tempHome;
+  try {
+    const azMod = await import(moduleUrl('server/azure.mjs'));
+
+    // 1. 四种主流 Azure Git Remote 格式解析校验 + 非法/跨平台远端拒绝
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl(
+        'https://dev.azure.com/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83-%E5%89%8D%E7%AB%AF%E5%B7%A5%E7%A8%8B/_git/DemoActive-Web.git'
+      ),
+      {
+        organization: 'https://dev.azure.com/acme-org',
+        project: '研发中心-前端工程',
+        repository: 'DemoActive-Web',
+      }
+    );
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl('https://user@dev.azure.com/acme-org/_git/SameNameRepo'),
+      {
+        organization: 'https://dev.azure.com/acme-org',
+        project: 'SameNameRepo',
+        repository: 'SameNameRepo',
+      }
+    );
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl('git@ssh.dev.azure.com:v3/acme-org/%E7%A0%94%E5%8F%91%E4%B8%AD%E5%BF%83/DemoRepo.git'),
+      {
+        organization: 'https://dev.azure.com/acme-org',
+        project: '研发中心',
+        repository: 'DemoRepo',
+      }
+    );
+    assert.deepEqual(
+      azMod.parseAzureGitRemoteUrl('https://acme.visualstudio.com/DefaultCollection/CoreProj/_git/CoreApi'),
+      {
+        organization: 'https://acme.visualstudio.com',
+        project: 'CoreProj',
+        repository: 'CoreApi',
+      }
+    );
+    assert.equal(azMod.parseAzureGitRemoteUrl('https://github.com/example/repo.git'), null);
+    assert.equal(azMod.parseAzureGitRemoteUrl('https://dev.azure.com/acme-org/Proj/_git/-evil-flag'), null);
+
+    // 2. 在真实 git worktree 目录中创建 PR：显式携带 --organization / --project / --repository，并在跨 Project --work-items 报错时自动降级重试
+    const pr = await azMod.createAzurePullRequest({
+      repoPath: worktreeDir,
+      fallbackOrganization: 'https://dev.azure.com/other-fallback',
+      sourceBranch: 'feat/az-901',
+      targetBranch: 'main',
+      title: 'AZ-901: 修复导出超时',
+      description: '- 自动修复导出连接池超时\n- 补齐回归测试',
+      workItemId: 901,
+    });
+    assert.equal(pr.number, 77);
+    assert.equal(pr.status, 'Open');
+    assert.match(pr.url, /\/pullrequest\/77$/);
+
+    await assert.rejects(
+      () =>
+        azMod.createAzurePullRequest({
+          repoPath: worktreeDir,
+          sourceBranch: '--upload-pack=evil',
+          targetBranch: 'main',
+          title: 'bad',
+          description: 'bad',
+        }),
+      /非法源分支名称/
+    );
+
+    const recordedCalls = fs
+      .readFileSync(azArgsLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(recordedCalls.length, 2);
+
+    const [firstCall, secondCall] = recordedCalls;
+    assert.equal(firstCall[firstCall.indexOf('--organization') + 1], 'https://dev.azure.com/acme-org');
+    assert.equal(firstCall[firstCall.indexOf('--project') + 1], '研发中心-前端工程');
+    assert.equal(firstCall[firstCall.indexOf('--repository') + 1], 'DemoActive-Web');
+    assert.equal(firstCall[firstCall.indexOf('--work-items') + 1], '901');
+    assert.equal(firstCall[firstCall.indexOf('--description') + 1].startsWith('-'), false);
+
+    assert.equal(secondCall.includes('--work-items'), false);
+    assert.equal(secondCall[secondCall.indexOf('--repository') + 1], 'DemoActive-Web');
+    assert.match(secondCall[secondCall.indexOf('--description') + 1], /关联工作项：#901/);
+
+    // 3. 对话记录 rawOutput 截断持久化（<=2400 字）且不污染 state.json
+    const storeMod = await import(moduleUrl('server/store.mjs'));
+    const longRaw = `{"conclusion":"定位完成","steps":["1","2"]}\n${'x'.repeat(3000)}`;
+    storeMod.appendTaskConversation('AZ-901', {
+      role: 'assistant',
+      kind: 'analysis_result',
+      engine: 'codex',
+      model: 'gpt-6.3-astra',
+      planVersion: 1,
+      summary: '定位到导出接口未透传超时参数',
+      details: ['补齐 signal 透传', '补充超时回归单测'],
+      rawOutput: longRaw,
+    });
+    const items = storeMod.readTaskConversation('AZ-901');
+    assert.equal(items.length, 1);
+    assert.equal(items[0].planVersion, 1);
+    assert.equal(items[0].rawOutput.length, 2400);
+    assert.ok(items[0].rawOutput.startsWith('{"conclusion":"定位完成"'));
+    assert.equal(fs.existsSync(path.join(tempHome, 'state.json')), false);
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevHome === undefined) delete process.env.DEVDESK_HOME;
+    else process.env.DEVDESK_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('纯 Stream 0 轮询省流 + 跨租户同号工单隔离 + 跨引擎模型防呆 + 二次修订复用既有 PR (TF401179)', async () => {
+  const modelsMod = await import(moduleUrl('server/models.mjs'));
+  const dtMod = await import(moduleUrl('server/dingtalk.mjs'));
+  const runnerMod = await import(moduleUrl('server/runner.mjs'));
+
+  // 0. parseAnalysisOutput 同时兼容结构化 JSON（直出与 ```json 代码块）及三段式中文文本
+  const jsonParsed = runnerMod.parseAnalysisOutput(
+    JSON.stringify({
+      conclusion: '统一在请求结束时恢复按钮，导出期间拦截重复点击。',
+      facts: ['export.mjs:2 发起请求前缺少并发判断。', 'export.mjs:4 超时后不会执行状态重置。'],
+      steps: ['请求前检查进行中状态，拦截重复提交', '在 finally 中恢复按钮，允许超时后重试', '补充超时与重试回归测试'],
+    }),
+    { title: '报表导出超时' }
+  );
+  assert.equal(jsonParsed.analysis.headline, '统一在请求结束时恢复按钮，导出期间拦截重复点击。');
+  assert.equal(jsonParsed.analysis.facts.length, 2);
+  assert.deepEqual(jsonParsed.planSteps, [
+    '请求前检查进行中状态，拦截重复提交',
+    '在 finally 中恢复按钮，允许超时后重试',
+    '补充超时与重试回归测试',
+  ]);
+  const fencedParsed = runnerMod.parseAnalysisOutput(
+    '排查结果如下：\n```json\n{"headline":"定位到缓存键未拼租户 ID","locations":["cache.mjs:18"],"plan":["1. 拼接 tenantId","2. 增加隔离单测"]}\n```',
+    { title: '缓存隔离' }
+  );
+  assert.equal(fencedParsed.analysis.headline, '定位到缓存键未拼租户 ID');
+  assert.deepEqual(fencedParsed.planSteps, ['拼接 tenantId', '增加隔离单测']);
+
+  // 1. buildAgyFamilies 同名无后缀与带后缀归并同一 family + 跨引擎模型兼容校验
+  const mergedFamilies = modelsMod.buildAgyFamilies([
+    { id: 'gemini-4-carbon', label: 'Gemini Carbon' },
+    { id: 'gemini-4-carbon-medium', label: 'Gemini Carbon (Medium)' },
+    { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
+  ]);
+  assert.equal(mergedFamilies.length, 1);
+  assert.equal(mergedFamilies[0].id, 'gemini-4-carbon');
+  assert.deepEqual(
+    mergedFamilies[0].levels.map((lv) => lv.level),
+    ['default', 'medium', 'high']
+  );
+  assert.equal(modelsMod.isModelCompatibleWithEngine('codex', 'gemini-4-carbon-medium'), false);
+  assert.equal(modelsMod.isModelCompatibleWithEngine('codex', 'claude-sonnet-4-5'), false);
+  assert.equal(modelsMod.isModelCompatibleWithEngine('codex', 'gpt-6.3-astra'), true);
+  assert.equal(modelsMod.isModelCompatibleWithEngine('agy', 'gpt-6.3-astra'), false);
+  assert.equal(modelsMod.isModelCompatibleWithEngine('agy', 'o3-mini'), false);
+  assert.equal(modelsMod.isModelCompatibleWithEngine('agy', 'gemini-4-neon-high'), true);
+
+  // 2. 钉钉纯 Stream 模式：WebSocket open 后 0 定时轮询、0 全量扫模板、他人 staffId 0 详情查询、轮询缓存跳过非本人单、登出竞态不误归档
+  let listQueryCalls = 0;
+  const detailCalls = [];
+  let delayListResolve = null;
+  const mockDtApi = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    if (reqUrl.pathname === '/v1.0/oauth2/accessToken') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ accessToken: 'tok-stream-test', expireIn: 7200 }));
+      return;
+    }
+    if (reqUrl.pathname === '/v1.0/gateway/connections/open') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ endpoint: 'ws://127.0.0.1:65530/stream', ticket: 'tk-1' }));
+      return;
+    }
+    if (reqUrl.pathname === '/v1.0/workflow/processes/instanceIds/query') {
+      listQueryCalls += 1;
+      if (delayListResolve) {
+        await new Promise((r) => {
+          delayListResolve = r;
+        });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result: { list: ['inst-colleague-1', 'inst-mine-1'], nextToken: null } }));
+      return;
+    }
+    if (reqUrl.pathname === '/v1.0/workflow/processInstances') {
+      const instId = reqUrl.searchParams.get('processInstanceId');
+      detailCalls.push(instId);
+      const isMine = instId === 'inst-mine-1' || instId === 'inst-push-mine';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          result: {
+            title: isMine ? '我的专属售后工单' : '同事的售后工单',
+            status: 'RUNNING',
+            businessId: isMine ? '202612300001' : '202612300002',
+            processCode: 'PROC-AFTER-SALES',
+            originatorUserId: 'submitter-1',
+            formComponentValues: [{ name: '问题描述', value: '客户订单状态未刷新' }],
+            tasks: [{ status: 'RUNNING', userId: isMine ? 'u-me' : 'u-other' }],
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockDtApi.listen(0, '127.0.0.1', r));
+  const dtApiPort = mockDtApi.address().port;
+
+  const prevWs = globalThis.WebSocket;
+  let lastMockWs = null;
+  class MockStreamWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      this.sent = [];
+      this.closed = false;
+      lastMockWs = this;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    send(payload) {
+      this.sent.push(payload);
+    }
+    close() {
+      this.closed = true;
+    }
+    emit(type, ev = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+  }
+  globalThis.WebSocket = MockStreamWebSocket;
+
+  const dtTasks = [];
+  let dtCfgState = {
+    dingtalk: {
+      clientId: 'dt-stream-app',
+      clientSecret: 'dt-stream-sec',
+      processCodes: ['PROC-AFTER-SALES'],
+      approverUserId: 'u-me',
+      onlyMyPendingTask: true,
+      syncMode: 'stream',
+      pollIntervalSec: 120,
+    },
+  };
+  const dtClient = new dtMod.DingTalkStreamClient({
+    apiBase: `http://127.0.0.1:${dtApiPort}`,
+    getConfig: () => dtCfgState,
+    saveConfig: (next) => {
+      dtCfgState = next;
+    },
+    getTasks: () => dtTasks,
+    onIncomingOaTask: (payload) => {
+      const t = { id: `OA-${dtTasks.length + 1}`, source: 'dingtalk', status: 'pending_analysis', ...payload };
+      dtTasks.push(t);
+      return t;
+    },
+  });
+
+  try {
+    const connRes = await dtClient.connect();
+    assert.equal(connRes.ok, true);
+    assert.ok(lastMockWs, 'Stream 模式应建立 WebSocket 实例');
+    lastMockWs.emit('open');
+    assert.equal(dtClient.getStatus().status, '已连接');
+    assert.equal(dtClient.pollTimer, null, '纯 Stream 模式绝不能启动后台定时轮询计时器');
+    assert.equal(listQueryCalls, 0, '纯 Stream 模式连接成功时绝不能自动全量扫模板');
+    assert.equal(detailCalls.length, 0);
+
+    // 推送他人待办任务事件 -> 网关侧直接按 staffId 过滤，0 次详情 API 调用
+    await dtClient.handleMessage(
+      lastMockWs,
+      JSON.stringify({
+        type: 'EVENT',
+        headers: { messageId: 'msg-foreign', eventType: 'bpms_task_change' },
+        data: JSON.stringify({
+          processInstanceId: 'inst-push-foreign',
+          processCode: 'PROC-AFTER-SALES',
+          staffId: 'u-colleague-99',
+        }),
+      })
+    );
+    assert.equal(detailCalls.length, 0, '他人 staffId 的新任务推送应 0 API 丢弃');
+
+    // 推送本人待办任务事件 -> 精准拉取 1 次单实例详情并入池
+    await dtClient.handleMessage(
+      lastMockWs,
+      JSON.stringify({
+        type: 'EVENT',
+        headers: { messageId: 'msg-mine', eventType: 'bpms_task_change' },
+        data: JSON.stringify({
+          processInstanceId: 'inst-push-mine',
+          processCode: 'PROC-AFTER-SALES',
+          staffId: 'u-me',
+        }),
+      })
+    );
+    assert.deepEqual(detailCalls, ['inst-push-mine']);
+    assert.equal(dtTasks.length, 1);
+    assert.equal(dtTasks[0].externalId, 'inst-push-mine');
+
+    // 轮询模式开启 skipCachedNonMine：首次查过 inst-colleague-1 非本人后写入 15 分钟缓存，二次轮询不再重复查它详情（仅查本人单与本地跟踪单）
+    detailCalls.length = 0;
+    await dtClient.syncAllTemplates({ skipCachedNonMine: true });
+    assert.deepEqual(detailCalls, ['inst-colleague-1', 'inst-mine-1', 'inst-push-mine']);
+    detailCalls.length = 0;
+    await dtClient.syncAllTemplates({ skipCachedNonMine: true });
+    assert.deepEqual(detailCalls, ['inst-mine-1', 'inst-push-mine'], '缓存有效期内的他人实例在轮询时应直接跳过详情查询');
+
+    // 同步中途触发 logoutPersonal() -> authEpoch 递增，飞行中的 syncAllTemplates 不得把本地已有任务误归档
+    let archivedTriggered = false;
+    dtClient.onExternalCompleted = async () => {
+      archivedTriggered = true;
+    };
+    delayListResolve = true;
+    const inflightSync = dtClient.syncAllTemplates({ skipCachedNonMine: true });
+    await new Promise((r) => setTimeout(r, 30));
+    const releaseList = delayListResolve;
+    delayListResolve = null;
+    dtClient.logoutPersonal();
+    if (typeof releaseList === 'function') releaseList();
+    const raceSummary = await inflightSync;
+    assert.equal(raceSummary.aborted, true);
+    assert.equal(raceSummary.archived, 0);
+    assert.equal(archivedTriggered, false, '登出后的飞行中同步不得归档任何本地工单');
+  } finally {
+    dtClient.disconnect();
+    globalThis.WebSocket = prevWs;
+    await new Promise((r) => mockDtApi.close(r));
+  }
+
+  // 3. 跨租户同号 Azure 卡片隔离保留对话与失败现场 + 跨引擎模型 400 防呆 + revise_pr 模型持久化 + TF401179 复用活动 PR
+  const root = makeTempDir('dd-cross-tenant-pr-');
+  const homeDir = path.join(root, 'home');
+  const repoDir = path.join(root, 'repo');
+  const fakeBin = path.join(root, 'bin');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+
+  git(repoDir, ['init', '-b', 'main']);
+  git(repoDir, ['config', 'user.email', 'test@localhost']);
+  git(repoDir, ['config', 'user.name', 'Tester']);
+  fs.writeFileSync(path.join(repoDir, 'main.js'), 'export const ok = true;\n', 'utf8');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'init']);
+  git(repoDir, ['remote', 'add', 'origin', 'https://dev.azure.com/org-b/ProjB/_git/RepoB.git']);
+
+  writeExecutable(
+    path.join(fakeBin, 'az'),
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'extension' && args[1] === 'show') {
+  console.log('{"name":"azure-devops"}');
+  process.exit(0);
+}
+if (args[0] === 'account' && args[1] === 'show') {
+  console.log('{"user":{"name":"dev@localhost"}}');
+  process.exit(0);
+}
+if (args[0] === 'devops' && args[1] === 'team' && args[2] === 'list') {
+  console.log('[{"name":"ProjB Team"}]');
+  process.exit(0);
+}
+if (args[0] === 'boards' && args[1] === 'iteration' && args[2] === 'team' && args[3] === 'list') {
+  console.log('[{"id":"sp-b1","name":"Sprint B1","path":"ProjB/Sprint B1","attributes":{"timeFrame":"current"}}]');
+  process.exit(0);
+}
+if (args[0] === 'devops' && args[1] === 'invoke') {
+  console.log('{"columns":[{"name":"进行中","order":1,"mappings":[{"workItemType":"Task","state":"In Progress"}]}]}');
+  process.exit(0);
+}
+if (args[0] === 'boards' && args[1] === 'iteration' && args[2] === 'team' && args[3] === 'list-work-items') {
+  console.log('{"workItemRelations":[{"target":{"id":77}}]}');
+  process.exit(0);
+}
+if (args[0] === 'boards' && args[1] === 'query') {
+  console.log('[{"id":77,"fields":{"System.Title":"OrgB Fresh Card 77","System.WorkItemType":"Task","System.State":"In Progress"}}]');
+  process.exit(0);
+}
+if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'create') {
+  console.error('ERROR: TF401179: An active pull request for the source and target branch already exists.');
+  process.exit(1);
+}
+if (args[0] === 'repos' && args[1] === 'pr' && args[2] === 'list') {
+  console.log(JSON.stringify([{
+    pullRequestId: 88,
+    status: 'active',
+    repository: { webUrl: 'https://dev.azure.com/org-b/ProjB/_git/RepoB' }
+  }]));
+  process.exit(0);
+}
+process.exit(0);
+`
+  );
+
+  const convDir = path.join(homeDir, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(convDir, 'AZ-77.jsonl'),
+    `${JSON.stringify({ id: 'c1', ts: '2026-12-30T00:00:00Z', role: 'user', kind: 'analyze_request', summary: 'OrgA 历史排查记录' })}\n`,
+    { mode: 0o600 }
+  );
+
+  const seedState = {
+    tasks: [
+      {
+        id: 'AZ-77',
+        azureWorkItemId: 77,
+        source: 'azure',
+        organization: 'https://dev.azure.com/org-a',
+        project: 'ProjA',
+        title: 'OrgA In-Progress Work',
+        summary: '已有分析方案、对话与保留现场',
+        status: 'pending_review',
+        inInbox: true,
+        repoId: 'r-b',
+        analysisReady: true,
+        plan: ['OrgA 步骤 1'],
+        planVersion: 1,
+        pr: { id: 'PR-12', number: 12, url: 'https://dev.azure.com/org-a/ProjA/_git/RepoA/pullrequest/12', status: 'Open' },
+        failedWorktreePath: '/tmp/wt-org-a-keep',
+        conversationCount: 1,
+        highRisk: false,
+        riskReasons: [],
+      },
+    ],
+    logs: [],
+    sprint: null,
+  };
+  const seedConfig = {
+    port: 3939,
+    defaultEngine: 'codex',
+    repos: [{ id: 'r-b', name: 'RepoB', path: repoDir, baseBranch: 'main', prPlatform: 'azure', isDefault: true }],
+    dingtalk: { clientId: '', clientSecret: '', processCodes: [], approverUserId: '', onlyMyPendingTask: true },
+    azure: { organization: 'https://dev.azure.com/org-b', project: 'ProjB', team: 'ProjB Team', prMode: 'real' },
+  };
+
+  const prevPath = process.env.PATH;
+  const prevHome = process.env.DEVDESK_HOME;
+  process.env.PATH = `${fakeBin}:${prevPath}`;
+  process.env.DEVDESK_HOME = homeDir;
+  const port = 3939;
+  let srv = null;
+  try {
+    srv = await startTempServer({ port, homeDir, seedState, seedConfig });
+    const hdrs = { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token };
+
+    // A. 同步 OrgB 的 #77：OrgA 的 AZ-77 被安全隔离重命名并完整保留 .jsonl 对话与 PR，新 AZ-77 零串味
+    const syncRes = await httpRequest({ port, reqPath: '/api/azure/sprint' });
+    assert.equal(syncRes.status, 200, syncRes.body);
+    const st = JSON.parse((await httpRequest({ port, reqPath: '/api/state' })).body);
+    const freshAz77 = st.tasks.find((t) => t.id === 'AZ-77');
+    const parkedOrgA = st.tasks.find((t) => t.id.startsWith('AZ-org-a-') && t.id.endsWith('-77'));
+    assert.ok(freshAz77, 'OrgB 应生成干净的 AZ-77');
+    assert.ok(parkedOrgA, 'OrgA 已有工作进度的卡片应被隔离重命名保存');
+    assert.equal(freshAz77.organization, 'https://dev.azure.com/org-b');
+    assert.equal(freshAz77.title, 'OrgB Fresh Card 77');
+    assert.equal(freshAz77.analysisReady, false);
+    assert.equal(freshAz77.engine, null, '新建未执行卡片 engine 置空以动态跟随默认引擎');
+    assert.equal(parkedOrgA.inInbox, true);
+    assert.equal(parkedOrgA.inCurrentSprint, false);
+    assert.equal(parkedOrgA.failedWorktreePath, '/tmp/wt-org-a-keep');
+
+    const freshConv = JSON.parse((await httpRequest({ port, reqPath: '/api/tasks/AZ-77/conversation' })).body);
+    const parkedConv = JSON.parse(
+      (await httpRequest({ port, reqPath: `/api/tasks/${encodeURIComponent(parkedOrgA.id)}/conversation` })).body
+    );
+    assert.equal(freshConv.count, 0, 'OrgB 新同号卡片绝不能读到 OrgA 的对话历史');
+    assert.equal(parkedConv.count, 1, 'OrgA 被隔离卡片应完整迁移原有 .jsonl 对话历史');
+    assert.equal(parkedConv.items[0].summary, 'OrgA 历史排查记录');
+
+    // B. 跨引擎不兼容模型直传 -> 400 明确拦截
+    const mismatchRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/tasks/AZ-77/authorize',
+      headers: hdrs,
+      body: JSON.stringify({
+        mode: 'analyze',
+        engine: 'codex',
+        model: 'gemini-4-carbon-medium',
+        repoId: 'r-b',
+      }),
+    });
+    assert.equal(mismatchRes.status, 400);
+    assert.match(JSON.parse(mismatchRes.body).error, /不匹配|不兼容/);
+
+    // C. PR 待评审态发起二次修订（revise_pr）时切换的模型与强度应持久化到卡片上
+    const reviseRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: `/api/tasks/${encodeURIComponent(parkedOrgA.id)}/correct`,
+      headers: hdrs,
+      body: JSON.stringify({
+        feedback: '补充空数组边界判断并更新单测',
+        engine: 'codex',
+        model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
+      }),
+    });
+    assert.equal(reviseRes.status, 200, reviseRes.body);
+    const revisedTask = JSON.parse(reviseRes.body).task;
+    assert.equal(revisedTask.status, 'plan_ready');
+    assert.equal(revisedTask.engine, 'codex');
+    assert.equal(revisedTask.model, 'gpt-6.3-astra');
+    assert.equal(revisedTask.reasoningEffort, 'high');
+
+    // D. createAzurePullRequest 遇到 TF401179 已存在同分支活动 PR 时自动查询并复用 PR #88
+    const azMod = await import(moduleUrl('server/azure.mjs'));
+    const reusedPr = await azMod.createAzurePullRequest({
+      repoPath: repoDir,
+      sourceBranch: 'feat/az-77',
+      targetBranch: 'main',
+      title: 'AZ-77: 二次修订',
+      description: '更新 PR 内容',
+      workItemId: 77,
+    });
+    assert.equal(reusedPr.number, 88);
+    assert.equal(reusedPr.reusedExisting, true);
+    assert.match(reusedPr.url, /\/pullrequest\/88$/);
+  } finally {
+    if (srv) await srv.stop();
+    process.env.PATH = prevPath;
+    if (prevHome === undefined) delete process.env.DEVDESK_HOME;
+    else process.env.DEVDESK_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -9,11 +9,13 @@ import { fileURLToPath } from 'node:url';
 const execFileAsync = promisify(execFile);
 import {
   appendTaskConversation,
+  clearTaskConversation,
   detectHighRisk,
   getSafeConfig,
   loadConfig,
   loadState,
   readTaskConversation,
+  renameTaskConversation,
   sanitizeRepos,
   saveConfig,
   saveState,
@@ -30,8 +32,8 @@ import {
   updateAzureWorkItemState,
 } from './azure.mjs';
 import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
-import { isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
-import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, startTaskRun, stopTaskRun } from './runner.mjs';
+import { isModelCompatibleWithEngine, isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
+import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
 import { checkForAppUpdate, downloadLatestUpdateDmg, getCurrentAppVersion } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -220,7 +222,7 @@ function createIncomingDingTalkTask({
     analysisReady: false,
     analysis: null,
     constraintNote: '',
-    engine: config.defaultEngine || 'agy',
+    engine: null,
     highRisk,
     riskReasons: risks,
     planVersion: 0,
@@ -267,11 +269,28 @@ const dingtalkClient = new DingTalkStreamClient({
   onOaTaskUpdated: async (externalId, parsed) => {
     const task = state.tasks.find((t) => t.externalId === externalId);
     if (!task || task.status === 'archived') return;
-    task.title = parsed.title || task.title;
+    const nextTitle = parsed.title || task.title;
+    const bodyChanged = task.title !== nextTitle || task.summary !== parsed.summary;
+    task.title = nextTitle;
     task.summary = parsed.summary;
     task.commentFingerprint = parsed.commentFingerprint;
     task.externalNotice = null;
     task.externalState = null;
+    if (
+      bodyChanged &&
+      task.analysisReady &&
+      !task.pr &&
+      !task.activeRunId &&
+      task.status !== 'running' &&
+      task.status !== 'queued'
+    ) {
+      task.analysisReady = false;
+      task.analyzedRepoFingerprint = null;
+      if (task.status === 'plan_ready') {
+        task.status = 'pending_analysis';
+      }
+      task.stopReason = '工单需求或补充评论已更新，请核对后重新查代码更新方案';
+    }
     task.updatedAt = new Date().toISOString();
     await recomputeTaskRisk(task);
     state.logs.unshift({
@@ -1023,7 +1042,7 @@ const server = http.createServer(async (req, res) => {
         const now = new Date().toISOString();
 
         for (const item of result.items) {
-          const existing = state.tasks.find((t) => t.id === item.id);
+          let existing = state.tasks.find((t) => t.id === item.id);
           if (existing) {
             const prevOrg = String(existing.organization || '').trim().replace(/\/+$/, '').toLowerCase();
             const prevProj = String(existing.project || '').trim().toLowerCase();
@@ -1032,44 +1051,74 @@ const server = http.createServer(async (req, res) => {
               (prevProj && syncedProj && prevProj !== syncedProj.toLowerCase());
 
             if (isCrossTenantCollision) {
-              // 若旧租户同号工单仍在运行或排队中，绝不覆写其租户归属与标题，仅将其移出当前迭代视图
-              if (existing.activeRunId || existing.status === 'running' || existing.status === 'queued') {
+              const hasUserHistory = Boolean(
+                existing.activeRunId ||
+                existing.status === 'running' ||
+                existing.status === 'queued' ||
+                existing.inInbox ||
+                existing.analysisReady ||
+                existing.pr ||
+                existing.failedWorktreePath ||
+                (existing.conversationCount || 0) > 0 ||
+                (Array.isArray(existing.authorizations) && existing.authorizations.length > 0)
+              );
+              if (hasUserHistory) {
+                const oldId = existing.id;
+                if (existing.activeRunId || existing.status === 'running' || existing.status === 'queued') {
+                  await stopTaskRun(oldId, () => state, persist, emit, () => config);
+                  existing.stopReason = '已切换 Azure 组织/项目，原运行任务已安全中止并独立保留';
+                }
+                const orgSeg = prevOrg.split('/').filter(Boolean).pop() || 'org';
+                const tenantSlug = `${orgSeg}-${prevProj || 'proj'}`.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 28);
+                const wiSuffix = String(existing.azureWorkItemId || oldId.replace(/^AZ-/i, '') || Date.now());
+                let parkedId = `AZ-${tenantSlug}-${wiSuffix}`;
+                let collisionSeq = 2;
+                while (state.tasks.some((t) => t.id === parkedId)) {
+                  parkedId = `AZ-${tenantSlug}-${wiSuffix}-${collisionSeq++}`;
+                }
+                existing.id = parkedId;
                 existing.inCurrentSprint = false;
-                continue;
+                renameTaskConversation(oldId, parkedId);
+                existing = null;
+              } else {
+                clearTaskConversation(existing.id);
+                existing.conversationCount = 0;
+                existing.analysisReady = false;
+                existing.analysis = null;
+                existing.analyzedRepoId = null;
+                existing.analyzedRepoFingerprint = null;
+                existing.investigation = null;
+                existing.plan = [];
+                existing.planVersion = 0;
+                existing.pr = null;
+                existing.branch = null;
+                existing.constraintNote = '';
+                existing.correctionHistory = [];
+                existing.revisionHistory = [];
+                existing.authorizations = [];
+                existing.liveLogs = [];
+                existing.highRisk = false;
+                existing.riskReasons = [];
+                existing.stopReason = null;
+                existing.lastError = null;
+                existing.externalNotice = null;
+                existing.externalState = null;
+                existing.inInbox = false;
+                existing.repoId = defaultRepo?.id || '';
+                existing.summary = item.summary || '';
+                existing.contentBlocks = [];
+                existing.attachments = [];
+                const shouldCrossArchive = Boolean(item.isArchived && isCurrentSprint);
+                existing.status = shouldCrossArchive ? 'archived' : 'not_started';
+                existing.archivedAt = shouldCrossArchive ? now : null;
+                existing.archiveReason = shouldCrossArchive ? `Azure 状态：${item.azureState}` : null;
               }
-              // 跨组织/跨项目同号工单（如组织 A 与组织 B 都有 AZ-8）：彻底隔离清空旧租户的分析方案、PR 与风险标记
-              await cleanupTaskWorktree(existing);
-              existing.analysisReady = false;
-              existing.analysis = null;
-              existing.analyzedRepoId = null;
-              existing.analyzedRepoFingerprint = null;
-              existing.investigation = null;
-              existing.plan = [];
-              existing.planVersion = 0;
-              existing.pr = null;
-              existing.branch = null;
-              existing.constraintNote = '';
-              existing.correctionHistory = [];
-              existing.revisionHistory = [];
-              existing.authorizations = [];
-              existing.liveLogs = [];
-              existing.highRisk = false;
-              existing.riskReasons = [];
-              existing.stopReason = null;
-              existing.lastError = null;
-              existing.externalNotice = null;
-              existing.externalState = null;
-              existing.inInbox = false;
-              existing.repoId = defaultRepo?.id || '';
-              existing.summary = item.summary || '';
-              existing.contentBlocks = [];
-              existing.attachments = [];
-              const shouldCrossArchive = Boolean(item.isArchived && isCurrentSprint);
-              existing.status = shouldCrossArchive ? 'archived' : 'not_started';
-              existing.archivedAt = shouldCrossArchive ? now : null;
-              existing.archiveReason = shouldCrossArchive ? `Azure 状态：${item.azureState}` : null;
             }
+          }
 
+          if (existing) {
+            const summaryChanged = Boolean(item.summary && item.summary !== existing.summary);
+            const titleChanged = Boolean(item.title && item.title !== existing.title);
             existing.title = item.title;
             existing.workItemType = item.workItemType;
             existing.shortType = item.shortType;
@@ -1089,8 +1138,21 @@ const server = http.createServer(async (req, res) => {
             existing.organization = syncedOrg || existing.organization || '';
             existing.contentBlocks = Array.isArray(item.contentBlocks) ? item.contentBlocks : [];
             existing.attachments = Array.isArray(item.attachments) ? item.attachments : [];
-            if (!existing.analysisReady && !existing.pr && item.summary) {
+            if (
+              item.summary &&
+              !existing.activeRunId &&
+              existing.status !== 'running' &&
+              existing.status !== 'queued'
+            ) {
               existing.summary = item.summary;
+              if ((summaryChanged || titleChanged) && existing.analysisReady && !existing.pr) {
+                existing.analysisReady = false;
+                existing.analyzedRepoFingerprint = null;
+                if (existing.status === 'plan_ready') {
+                  existing.status = 'pending_analysis';
+                }
+                existing.stopReason = 'Azure 卡片内容已更新，请核对最新内容后重新查代码';
+              }
             }
             await recomputeTaskRisk(existing, `${item.title || ''}\n${item.summary || ''}`);
             // 仅当前迭代自动将已完成卡片归档；浏览历史（past）或未来（future）迭代绝不污染「设置 → 已归档」
@@ -1131,7 +1193,7 @@ const server = http.createServer(async (req, res) => {
             analysisReady: false,
             analysis: null,
             constraintNote: '',
-            engine: config.defaultEngine || 'agy',
+            engine: null,
             highRisk: risks.length > 0,
             riskReasons: risks,
             planVersion: 0,
@@ -1286,7 +1348,10 @@ const server = http.createServer(async (req, res) => {
     const azStateMatch = pathname.match(/^\/api\/azure\/work-items\/([^/]+)\/state$/);
     if (method === 'POST' && azStateMatch) {
       const taskId = decodeURIComponent(azStateMatch[1]);
-      const task = state.tasks.find((t) => t.id === taskId || String(t.azureWorkItemId) === taskId);
+      const task =
+        state.tasks.find((t) => t.id === taskId) ||
+        state.tasks.find((t) => t.inCurrentSprint !== false && String(t.azureWorkItemId) === taskId) ||
+        state.tasks.find((t) => String(t.azureWorkItemId) === taskId);
       if (!task || !task.azureWorkItemId) {
         return json(res, 404, { ok: false, error: '未找到对应的 Azure 迭代卡片' });
       }
@@ -1460,9 +1525,17 @@ const server = http.createServer(async (req, res) => {
         if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
           return json(res, 409, { ok: false, error: '该任务已在执行或排队中，请勿重复点击' });
         }
+        const engine = (body.engine === 'agy' || body.engine === 'codex')
+          ? body.engine
+          : (task.engine === 'agy' || task.engine === 'codex'
+            ? task.engine
+            : (config.defaultEngine === 'codex' ? 'codex' : 'agy'));
         const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
         if (requestedModel && !isValidModelId(requestedModel)) {
           return json(res, 400, { ok: false, error: '模型 ID 不合法' });
+        }
+        if (requestedModel && !isModelCompatibleWithEngine(engine, requestedModel)) {
+          return json(res, 400, { ok: false, error: `所选模型（${requestedModel}）与 ${engine.toUpperCase()} 引擎不匹配` });
         }
         const requestedEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
         if (requestedEffort && !isValidReasoningEffort(requestedEffort)) {
@@ -1533,9 +1606,6 @@ const server = http.createServer(async (req, res) => {
           task.archivedAt = null;
           task.archiveReason = null;
         }
-        const engine = (body.engine === 'agy' || body.engine === 'codex')
-          ? body.engine
-          : (config.defaultEngine === 'codex' ? 'codex' : 'agy');
         const r = startTaskRun({
           task,
           mode,
@@ -1566,9 +1636,15 @@ const server = http.createServer(async (req, res) => {
             error: `纠正意见命中高风险敏感词（${feedbackRisks.join('、')}），禁止 AI 自动执行`,
           });
         }
+        const engine = (body.engine === 'agy' || body.engine === 'codex')
+          ? body.engine
+          : (task.engine === 'agy' || task.engine === 'codex' ? task.engine : (config.defaultEngine === 'codex' ? 'codex' : 'agy'));
         const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
         if (requestedModel && !isValidModelId(requestedModel)) {
           return json(res, 400, { ok: false, error: '模型 ID 不合法' });
+        }
+        if (requestedModel && !isModelCompatibleWithEngine(engine, requestedModel)) {
+          return json(res, 400, { ok: false, error: `所选模型（${requestedModel}）与 ${engine.toUpperCase()} 引擎不匹配` });
         }
         const requestedEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
         if (requestedEffort && !isValidReasoningEffort(requestedEffort)) {
@@ -1586,6 +1662,9 @@ const server = http.createServer(async (req, res) => {
         const convSaved = appendTaskConversation(task.id, {
           role: 'user',
           kind: 'correction',
+          engine,
+          ...(requestedModel ? { model: requestedModel } : {}),
+          ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
           planVersion: task.planVersion || 0,
           summary: feedback,
         });
@@ -1603,8 +1682,17 @@ const server = http.createServer(async (req, res) => {
           createdAt: new Date().toISOString(),
         });
 
-        // PR 待验收阶段提纠正：记入修订意见，切回方案待确认开发（保留原补充约束 constraintNote）
+        // PR 待验收阶段提纠正：记入修订意见与所选引擎/模型，切回方案待确认开发（保留原补充约束 constraintNote）
         if (task.status === 'pending_review' && task.pr) {
+          const engineChanged = task.engine && task.engine !== engine;
+          task.engine = engine;
+          if (requestedModel) {
+            task.model = requestedModel;
+            task.reasoningEffort = requestedEffort || null;
+          } else if (engineChanged || body.model === '') {
+            task.model = null;
+            task.reasoningEffort = requestedEffort || null;
+          }
           task.revisionHistory = task.revisionHistory || [];
           task.revisionHistory.push({ version: task.planVersion || 1, feedback, createdAt: new Date().toISOString() });
           task.plan = [
@@ -1622,9 +1710,6 @@ const server = http.createServer(async (req, res) => {
         }
 
         // 方案阶段纠正 AI：立即带着纠正意见重新只读查代码出新版方案
-        const engine = (body.engine === 'agy' || body.engine === 'codex')
-          ? body.engine
-          : (task.engine === 'agy' || task.engine === 'codex' ? task.engine : (config.defaultEngine === 'codex' ? 'codex' : 'agy'));
         const r = startTaskRun({
           task,
           mode: 'analyze',
@@ -1723,3 +1808,28 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`DevDesk AI 本地服务已启动：http://127.0.0.1:${PORT}`);
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    dingtalkClient.disconnect();
+  } catch {
+    // ignore
+  }
+  try {
+    shutdownAllActiveRuns();
+  } catch {
+    // ignore
+  }
+  const forceTimer = setTimeout(() => process.exit(0), 700);
+  forceTimer.unref?.();
+  server.close(() => {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  });
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

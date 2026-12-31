@@ -216,6 +216,9 @@ export class DingTalkStreamClient {
 
     this.tokenCache = { token: '', expiresAt: 0, key: '' };
     this.userNameCache = new Map();
+    this.activeConnToken = null;
+    this.approverUidCacheKey = '';
+    this.nonMineSkipUntil = new Map();
   }
 
   // 作废任何在途扫码或握手校验请求，并按需断开现有轮询/长连接
@@ -517,11 +520,17 @@ export class DingTalkStreamClient {
     if (snapSyncMode === 'stream') {
       const connRes = await this.connect();
       if (this.authEpoch !== myEpoch) {
-        this.disconnect();
+        if (connRes?.connToken && this.activeConnToken === connRes.connToken) {
+          this.disconnect();
+        }
         ensureCurrentEpoch();
       }
       if (!connRes?.ok) {
         recordFail(connRes?.error || '启动钉钉同步失败', 400);
+      }
+      if (this.approverUidCacheKey !== resolvedUid) {
+        this.nonMineSkipUntil.clear();
+        this.approverUidCacheKey = resolvedUid;
       }
       const latestCfg = this.getConfig();
       latestCfg.dingtalk.approverUserId = resolvedUid;
@@ -532,6 +541,10 @@ export class DingTalkStreamClient {
       this.saveConfig(latestCfg);
     } else {
       ensureCurrentEpoch();
+      if (this.approverUidCacheKey !== resolvedUid) {
+        this.nonMineSkipUntil.clear();
+        this.approverUidCacheKey = resolvedUid;
+      }
       const latestCfg = this.getConfig();
       latestCfg.dingtalk.approverUserId = resolvedUid;
       latestCfg.dingtalk.approverUserName = resolvedName;
@@ -540,6 +553,12 @@ export class DingTalkStreamClient {
       latestCfg.dingtalk.autoConnect = true;
       this.saveConfig(latestCfg);
       const connRes = await this.connect();
+      if (this.authEpoch !== myEpoch) {
+        if (connRes?.connToken && this.activeConnToken === connRes.connToken) {
+          this.disconnect();
+        }
+        ensureCurrentEpoch();
+      }
       if (!connRes?.ok) {
         recordFail(connRes?.error || '启动钉钉同步失败', 400);
       }
@@ -753,6 +772,7 @@ export class DingTalkStreamClient {
     }
     this.status = '未连接';
     this.lastError = '';
+    this.nonMineSkipUntil.clear();
     this.emit('dingtalk:status', this.getStatus());
     return { ok: true, status: this.getStatus() };
   }
@@ -845,7 +865,7 @@ export class DingTalkStreamClient {
     return data.result || data;
   }
 
-  parseOaInstance(processInstanceId, detail, submitterName, commentsWithNames = []) {
+  parseOaInstance(processInstanceId, detail, submitterName, commentsWithNames = [], { approverUserIdOverride = null } = {}) {
     const formValues = Array.isArray(detail.formComponentValues) ? detail.formComponentValues : [];
     const formLines = [];
     for (const f of formValues) {
@@ -873,7 +893,9 @@ export class DingTalkStreamClient {
     const riskReasons = detectHighRisk(fullText);
 
     const cfg = this.getConfig();
-    const approverUserId = String(cfg.dingtalk?.approverUserId || '').trim();
+    const approverUserId = approverUserIdOverride !== null
+      ? String(approverUserIdOverride || '').trim()
+      : String(cfg.dingtalk?.approverUserId || '').trim();
     const onlyMyPendingTask = cfg.dingtalk?.onlyMyPendingTask !== false;
     // 兼容真实钉钉 OA v1.0 字段 t.status 与旧示例字段 t.taskStatus
     const runningTasks = (Array.isArray(detail.tasks) ? detail.tasks : []).filter(
@@ -909,9 +931,12 @@ export class DingTalkStreamClient {
     };
   }
 
-  async syncInstanceById(processInstanceId, { expectedProcessCode = '' } = {}) {
+  async syncInstanceById(processInstanceId, { expectedProcessCode = '', expectedEpoch = null } = {}) {
     const id = String(processInstanceId || '').trim();
     if (!id) return { action: 'skipped', reason: 'empty_id' };
+
+    const startEpoch = expectedEpoch !== null ? expectedEpoch : this.authEpoch;
+    const isSessionValid = () => this.authEpoch === startEpoch;
 
     const cfg = this.getConfig();
     const allowedCodes = (cfg.dingtalk?.processCodes || []).map((s) => String(s).trim()).filter(Boolean);
@@ -922,27 +947,35 @@ export class DingTalkStreamClient {
     }
 
     const existing = this.getTasks().find((t) => t.externalId === id);
-    // 新入单必须在发起详情查询前后严格受限于显式配置的 ProcessCode 白名单
     if (!existing && allowedCodes.length === 0) {
       return { action: 'skipped', reason: 'no_process_code_configured' };
     }
+    if (existing && existing.processCode && allowedCodes.length > 0 && !allowedCodes.includes(String(existing.processCode).trim())) {
+      return { action: 'skipped', reason: 'process_code_not_allowed' };
+    }
 
     const detail = await this.fetchInstanceDetail(id);
+    if (!isSessionValid()) {
+      return { action: 'skipped', reason: 'session_changed' };
+    }
 
     // 已归档工单不再被后续轮询改写状态
     if (existing && existing.status === 'archived') {
       return { action: 'skipped', reason: 'already_archived' };
     }
 
+    const effectiveCode = String(detail.processCode || expectedProcessCode || existing?.processCode || '').trim();
     if (!existing) {
-      const effectiveCode = String(detail.processCode || expectedProcessCode || '').trim();
       if (!effectiveCode || !allowedCodes.includes(effectiveCode)) {
         return { action: 'skipped', reason: 'process_code_not_allowed' };
       }
+    } else if (effectiveCode && allowedCodes.length > 0 && !allowedCodes.includes(effectiveCode)) {
+      return { action: 'skipped', reason: 'process_code_not_allowed' };
     }
 
     // 钉钉原单已撤销：不在待办且未在运行/待审时直接自动归档；待办中或运行/待审中则中止并提示
     if (String(detail.status || '').toUpperCase() === 'TERMINATED') {
+      this.nonMineSkipUntil.delete(id);
       if (!existing) {
         return { action: 'skipped', reason: 'terminated' };
       }
@@ -961,6 +994,9 @@ export class DingTalkStreamClient {
     // 优先直接从 OA 标题提取发起人中文名（如「张三提交的需求工单」），免依赖通讯录权限
     const titleSubmitter = extractSubmitterFromTitle(detail.title);
     const submitterName = titleSubmitter || (await this.getUserName(detail.originatorUserId));
+    if (!isSessionValid()) {
+      return { action: 'skipped', reason: 'session_changed' };
+    }
     const records = (Array.isArray(detail.operationRecords) ? detail.operationRecords : []).filter(
       (r) => String(r.remark || '').trim().length > 0
     );
@@ -971,15 +1007,23 @@ export class DingTalkStreamClient {
         : r.userId
           ? await this.getUserName(r.userId)
           : '审批人';
+      if (!isSessionValid()) {
+        return { action: 'skipped', reason: 'session_changed' };
+      }
       commentsWithNames.push({ actor, remark: String(r.remark).trim(), date: r.date || '' });
     }
 
-    const parsed = this.parseOaInstance(id, detail, submitterName, commentsWithNames);
+    const parsed = this.parseOaInstance(id, detail, submitterName, commentsWithNames, {
+      approverUserIdOverride: approverUserId,
+    });
 
     // 已有工单：检查是否已办结/离开审批节点，或标题/内容/评论变化；绝不自动重跑
     if (existing) {
+      if (!isSessionValid()) {
+        return { action: 'skipped', reason: 'session_changed' };
+      }
       const isCompleted = parsed.oaStatus === 'COMPLETED' || parsed.oaStatus === 'ABORTED';
-      const leftMyQueue = onlyMyPendingTask && parsed.oaStatus === 'RUNNING' && !parsed.isMyPendingTask;
+      const leftMyQueue = onlyMyPendingTask && Boolean(approverUserId) && parsed.oaStatus === 'RUNNING' && !parsed.isMyPendingTask;
       const contentChanged =
         existing.title !== parsed.title ||
         existing.summary !== parsed.summary ||
@@ -1019,19 +1063,22 @@ export class DingTalkStreamClient {
       return { action: 'skipped', reason: 'unchanged' };
     }
 
-    // 口径 A：仅当当前审批节点流转到研发负责人（我）才拉入工作台
+    // 口径 A：仅当当前审批节点流转到研发负责人（我）才拉入工作台；非本人待办缓存 15 分钟免重复查详情耗额度
     if (parsed.oaStatus !== 'RUNNING' || !parsed.isMyPendingTask) {
+      this.nonMineSkipUntil.set(id, Date.now() + 15 * 60_000);
       return { action: 'skipped', reason: 'not_my_pending_task' };
     }
+    this.nonMineSkipUntil.delete(id);
 
     const created = this.onIncomingOaTask(parsed);
     return { action: 'synced', externalId: id, task: created };
   }
 
-  async syncAllTemplates() {
+  async syncAllTemplates({ skipCachedNonMine = false } = {}) {
     if (this.syncing) {
       return { ok: true, skipped: 0, synced: 0, updated: 0, archived: 0, canceled: 0, errors: [], message: '正在同步中' };
     }
+    const startEpoch = this.authEpoch;
     const cfg = this.getConfig();
     const onlyMyPendingTask = cfg.dingtalk?.onlyMyPendingTask !== false;
     const approverUserId = String(cfg.dingtalk?.approverUserId || '').trim();
@@ -1055,10 +1102,25 @@ export class DingTalkStreamClient {
     const summary = { ok: true, synced: 0, updated: 0, archived: 0, skipped: 0, canceled: 0, errors: [] };
     try {
       const idCodeMap = new Map();
+      const nowMs = Date.now();
+      const existingByExtId = new Map(
+        this.getTasks()
+          .filter((t) => t.externalId)
+          .map((t) => [t.externalId, t])
+      );
       for (const code of processCodes) {
+        if (this.authEpoch !== startEpoch || this.manualDisconnect) break;
         try {
           const ids = await this.queryInstanceIds(code, cfg.dingtalk?.lookbackDays || 7);
           for (const id of ids) {
+            if (
+              skipCachedNonMine &&
+              !existingByExtId.has(id) &&
+              (this.nonMineSkipUntil.get(id) || 0) > nowMs
+            ) {
+              summary.skipped += 1;
+              continue;
+            }
             if (!idCodeMap.has(id)) idCodeMap.set(id, code);
           }
         } catch (err) {
@@ -1066,16 +1128,24 @@ export class DingTalkStreamClient {
         }
       }
 
-      // 同时复查本机尚未归档的真实 OA 工单，感知办结、离岗、撤销、标题变更或新评论
+      // 仅复查当前仍在允许模板白名单内的未归档本地 OA 工单（兼容旧版无 processCode 历史单）
       for (const t of this.getTasks()) {
-        if (t.externalId && ['pending_analysis', 'plan_ready', 'queued', 'running', 'pending_review', 'stopped', 'failed'].includes(t.status)) {
+        if (
+          t.externalId &&
+          (!t.processCode || processCodes.includes(String(t.processCode).trim())) &&
+          ['pending_analysis', 'plan_ready', 'queued', 'running', 'pending_review', 'stopped', 'failed'].includes(t.status)
+        ) {
           if (!idCodeMap.has(t.externalId)) idCodeMap.set(t.externalId, t.processCode || '');
         }
       }
 
       for (const [id, expectedCode] of idCodeMap.entries()) {
+        if (this.authEpoch !== startEpoch) break;
         try {
-          const res = await this.syncInstanceById(id, { expectedProcessCode: expectedCode });
+          const res = await this.syncInstanceById(id, {
+            expectedProcessCode: expectedCode,
+            expectedEpoch: startEpoch,
+          });
           if (res.action === 'synced') summary.synced += 1;
           else if (res.action === 'updated') summary.updated += 1;
           else if (res.action === 'archived') summary.archived += 1;
@@ -1086,9 +1156,16 @@ export class DingTalkStreamClient {
         }
       }
 
-      cfg.dingtalk.lastSyncAt = new Date().toISOString();
-      this.saveConfig(cfg);
-      this.emit('dingtalk:status', this.getStatus());
+      if (this.authEpoch === startEpoch) {
+        const latestCfg = this.getConfig();
+        if (latestCfg.dingtalk) {
+          latestCfg.dingtalk.lastSyncAt = new Date().toISOString();
+          this.saveConfig(latestCfg);
+        }
+        this.emit('dingtalk:status', this.getStatus());
+      } else {
+        summary.aborted = true;
+      }
       if (summary.errors.length > 0 && summary.synced === 0 && summary.updated === 0 && summary.archived === 0) {
         summary.ok = false;
       }
@@ -1100,11 +1177,11 @@ export class DingTalkStreamClient {
 
   startPolling() {
     this.stopPolling();
-    const sec = Math.max(30, Number(this.getConfig().dingtalk?.pollIntervalSec || 120));
+    const sec = Math.max(30, Number(this.getConfig().dingtalk?.pollIntervalSec || 300));
     this.pollTimer = setInterval(() => {
       const codes = this.getConfig().dingtalk?.processCodes || [];
       if (codes.length > 0) {
-        this.syncAllTemplates().catch(() => {});
+        this.syncAllTemplates({ skipCachedNonMine: true }).catch(() => {});
       }
     }, sec * 1000);
   }
@@ -1118,6 +1195,7 @@ export class DingTalkStreamClient {
 
   disconnect() {
     this.manualDisconnect = true;
+    this.activeConnToken = null;
     this.stopPolling();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1147,7 +1225,7 @@ export class DingTalkStreamClient {
     }, delay);
   }
 
-  startPollingOnly() {
+  startPollingOnly(connToken = Symbol('dt-poll')) {
     this.stopPolling();
     const cfg = this.getConfig();
     const { clientId, clientSecret, processCodes } = cfg.dingtalk || {};
@@ -1159,20 +1237,24 @@ export class DingTalkStreamClient {
       this.setStatus('未配置', '请先填写指定工单模板 ProcessCode');
       return { ok: false, error: '请先在「设置 → 钉钉 OA」填写指定工单模板的 ProcessCode' };
     }
+    this.activeConnToken = connToken;
     this.startPolling();
     this.setStatus('只读轮询中');
-    this.syncAllTemplates().catch(() => {});
-    return { ok: true, status: this.getStatus() };
+    this.syncAllTemplates({ skipCachedNonMine: true }).catch(() => {});
+    return { ok: true, connToken, status: this.getStatus() };
   }
 
   async connect() {
     this.disconnect();
     this.manualDisconnect = false;
+    const connToken = Symbol('dt-conn');
+    this.activeConnToken = connToken;
+    const connectEpoch = this.authEpoch;
     const cfg = this.getConfig();
     const mode = cfg.dingtalk?.syncMode === 'stream' ? 'stream' : 'polling';
     // 复用线上已发布应用时，默认绝不连 Stream WebSocket，避免抢线上事件
     if (mode === 'polling') {
-      return this.startPollingOnly();
+      return this.startPollingOnly(connToken);
     }
     const { clientId, clientSecret, processCodes } = cfg.dingtalk || {};
     if (!clientId || !clientSecret) {
@@ -1188,6 +1270,9 @@ export class DingTalkStreamClient {
     this.setStatus('连接中');
     try {
       const accessToken = await this.getAccessToken();
+      if (this.activeConnToken !== connToken || this.authEpoch !== connectEpoch) {
+        return { ok: false, connToken, error: '连接会话已变更' };
+      }
       const openRes = await fetch(`${this.apiBase}/v1.0/gateway/connections/open`, {
         method: 'POST',
         headers: {
@@ -1210,35 +1295,42 @@ export class DingTalkStreamClient {
       if (typeof WebSocket !== 'function') {
         const msg = '当前 Node.js 版本未提供原生 WebSocket（Stream 长连接需 Node.js 22+），请切换为「仅只读定时轮询」或升级 Node.js';
         this.setStatus('连接失败', msg);
-        return { ok: false, error: msg };
+        return { ok: false, connToken, error: msg };
       }
       const { endpoint, ticket } = await openRes.json();
+      if (this.activeConnToken !== connToken || this.authEpoch !== connectEpoch) {
+        return { ok: false, connToken, error: '连接会话已变更' };
+      }
       const wsUrl = `${endpoint}?ticket=${encodeURIComponent(ticket)}`;
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
 
       ws.addEventListener('open', () => {
-        this.reconnectAttempt = 0;
-        this.setStatus('已连接');
-        this.startPolling();
-        notifyMacOS('DevDesk AI', '钉钉 OA Stream 长连接已就绪');
-        if ((this.getConfig().dingtalk?.processCodes || []).length > 0) {
-          this.syncAllTemplates().catch(() => {});
+        if (this.ws !== ws || this.activeConnToken !== connToken) {
+          try { ws.close(); } catch { /* ignore */ }
+          return;
         }
+        this.reconnectAttempt = 0;
+        // 纯 Stream 实时推送模式：绝不启动后台定时轮询、绝不在重连时全量扫模板，平时 0 API 消耗
+        this.stopPolling();
+        this.setStatus('已连接');
+        notifyMacOS('DevDesk AI', '钉钉 OA Stream 纯推送已连接（0 定时轮询）');
       });
 
       ws.addEventListener('message', (event) => {
+        if (this.ws !== ws || this.activeConnToken !== connToken) return;
         this.handleMessage(ws, String(event.data || '')).catch((err) => {
           console.error('[dingtalk] Stream 消息处理异常：', err?.message || err);
         });
       });
 
       ws.addEventListener('error', () => {
+        if (this.ws !== ws || this.activeConnToken !== connToken) return;
         this.setStatus('连接异常', 'WebSocket 通信失败');
       });
 
       ws.addEventListener('close', () => {
-        if (this.ws === ws) {
+        if (this.ws === ws && this.activeConnToken === connToken) {
           this.ws = null;
           this.stopPolling();
           if (!this.manualDisconnect) {
@@ -1248,10 +1340,12 @@ export class DingTalkStreamClient {
         }
       });
 
-      return { ok: true, status: this.getStatus() };
+      return { ok: true, connToken, status: this.getStatus() };
     } catch (err) {
-      this.setStatus('连接失败', err.message || String(err));
-      return { ok: false, error: err.message || String(err) };
+      if (this.activeConnToken === connToken) {
+        this.setStatus('连接失败', err.message || String(err));
+      }
+      return { ok: false, connToken, error: err.message || String(err) };
     }
   }
 
@@ -1298,14 +1392,30 @@ export class DingTalkStreamClient {
       inner = payload.data;
     }
 
-    // 仅处理已显式配置在 ProcessCode 白名单内的 OA 审批事件，非白名单模板一律丢弃
+    // 仅处理已显式配置在 ProcessCode 白名单内的 OA 审批事件，非白名单或非本人新单直接零 API 丢弃
     if (eventType === 'bpms_task_change' || eventType === 'bpms_instance_change') {
-      const instanceId = inner.processInstanceId || payload.processInstanceId;
+      const instanceId = String(inner.processInstanceId || payload.processInstanceId || '').trim();
       const processCode = String(inner.processCode || payload.processCode || '').trim();
-      const allowedCodes = (this.getConfig().dingtalk?.processCodes || []).map((s) => String(s).trim()).filter(Boolean);
+      const dtCfg = this.getConfig().dingtalk || {};
+      const allowedCodes = (dtCfg.processCodes || []).map((s) => String(s).trim()).filter(Boolean);
       if (!instanceId || allowedCodes.length === 0) return;
       if (processCode && !allowedCodes.includes(processCode)) return;
-      await this.syncInstanceById(instanceId).catch(() => {});
+      const existingTask = this.getTasks().find((t) => t.externalId === instanceId);
+      const onlyMine = dtCfg.onlyMyPendingTask !== false;
+      const myUid = String(dtCfg.approverUserId || '').trim();
+      const eventStaffId = String(inner.staffId || payload.staffId || '').trim();
+      if (
+        eventType === 'bpms_task_change' &&
+        !existingTask &&
+        onlyMine &&
+        myUid &&
+        eventStaffId &&
+        eventStaffId !== myUid
+      ) {
+        return;
+      }
+      this.nonMineSkipUntil.delete(instanceId);
+      await this.syncInstanceById(instanceId, { expectedProcessCode: processCode }).catch(() => {});
     }
   }
 }
