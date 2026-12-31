@@ -6012,3 +6012,45 @@ body {
     min-height: 36px;
   }
 }
+
+/* Azure 迭代卡片。类型看图标和左边线，底色跟随人员规则。 */
+.swimlane-row .swim-pbi-cell {
+  align-self: start;
+  min-width: 0;
+  gap: 5px;
+}
+.swimlane-row .swim-pbi-cell:not(.orphan-lane) {
+  background: #ffdfe0;
+  border-color: #efcacc;
+  border-left-color: #3970dd;
+}
+.swimlane-row .az-card {
+  background: var(--sprint-card-bg, white);
+  border-left-color: #edb120;
+  gap: 5px;
+  padding: 9px 10px;
+}
+.swimlane-row .az-card.is-bug-card { border-left-color: #da465c; }
+.swimlane-row :is(.az-card-top,.az-card-title,.person-name,.az-card-meta,.az-card-id-group) {
+  color: var(--card-ink, #20273b);
+}
+.swimlane-row .az-card-top, .swimlane-row .az-card-meta {
+  font-size: 11px;
+  font-weight: 500;
+  flex-wrap: wrap;
+}
+.swimlane-row .az-card-id-group { gap: 4px; font-variant-numeric: tabular-nums; }
+.sprint-path { color: #75565e; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swimlane-row .az-card-title { overflow-wrap: anywhere; -webkit-line-clamp: 3; }
+.swimlane-row .person-chip { min-width: 0; max-width: 100%; }
+.swimlane-row .person-avatar { width: 18px; height: 18px; font-size: 10px; }
+.swimlane-row .person-name { font-size: 11.5px; }
+.swimlane-row .az-card[draggable="false"] { cursor: progress; opacity: .7; }
+.sprint-parent-line button.sprint-parent-val { background: none; border: none; padding: 0; text-align: left; overflow-wrap: anywhere; }
+.sprint-parent-line button.sprint-parent-val:enabled:hover { text-decoration: underline; }
+.sprint-tabs { display: flex; gap: 20px; margin: 18px 0; border-bottom: 1px solid #e5e8f1; }
+.sprint-tabs button { padding: 8px 0; border: none; background: transparent; color: #58657f; font-size: 13px; }
+.sprint-tabs button[aria-pressed="true"] { color: #444de0; box-shadow: 0 2px #444de0; font-weight: 600; }
+.sprint-parent-quote { background: #f5f6ff; border-radius: 8px; padding: 14px; margin: 10px 0; }
+.sprint-heading { margin: 14px 0 4px; font-size: 14px; }
+[data-sprint-section] { overflow-wrap: anywhere; }
