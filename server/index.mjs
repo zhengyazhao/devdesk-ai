@@ -9,11 +9,13 @@ import { fileURLToPath } from 'node:url';
 const execFileAsync = promisify(execFile);
 import {
   appendTaskConversation,
+  clearTaskConversation,
   detectHighRisk,
   getSafeConfig,
   loadConfig,
   loadState,
   readTaskConversation,
+  renameTaskConversation,
   sanitizeRepos,
   saveConfig,
   saveState,
@@ -22,6 +24,7 @@ import {
 import { createSeedState } from './seed.mjs';
 import {
   configureAzureDefaults,
+  fetchAzureAttachmentImage,
   fetchAzureSprintBoard,
   getAzureStatus,
   triggerAzureLogin,
@@ -29,8 +32,8 @@ import {
   updateAzureWorkItemState,
 } from './azure.mjs';
 import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
-import { isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
-import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, startTaskRun, stopTaskRun } from './runner.mjs';
+import { isModelCompatibleWithEngine, isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
+import { cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
 import { checkForAppUpdate, downloadLatestUpdateDmg, getCurrentAppVersion } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -219,7 +222,7 @@ function createIncomingDingTalkTask({
     analysisReady: false,
     analysis: null,
     constraintNote: '',
-    engine: config.defaultEngine || 'agy',
+    engine: null,
     highRisk,
     riskReasons: risks,
     planVersion: 0,
@@ -266,11 +269,28 @@ const dingtalkClient = new DingTalkStreamClient({
   onOaTaskUpdated: async (externalId, parsed) => {
     const task = state.tasks.find((t) => t.externalId === externalId);
     if (!task || task.status === 'archived') return;
-    task.title = parsed.title || task.title;
+    const nextTitle = parsed.title || task.title;
+    const bodyChanged = task.title !== nextTitle || task.summary !== parsed.summary;
+    task.title = nextTitle;
     task.summary = parsed.summary;
     task.commentFingerprint = parsed.commentFingerprint;
     task.externalNotice = null;
     task.externalState = null;
+    if (
+      bodyChanged &&
+      task.analysisReady &&
+      !task.pr &&
+      !task.activeRunId &&
+      task.status !== 'running' &&
+      task.status !== 'queued'
+    ) {
+      task.analysisReady = false;
+      task.analyzedRepoFingerprint = null;
+      if (task.status === 'plan_ready') {
+        task.status = 'pending_analysis';
+      }
+      task.stopReason = '工单需求或补充评论已更新，请核对后重新查代码更新方案';
+    }
     task.updatedAt = new Date().toISOString();
     await recomputeTaskRisk(task);
     state.logs.unshift({
@@ -386,7 +406,50 @@ const dingtalkClient = new DingTalkStreamClient({
     notifyMacOS('DevDesk AI · 工单已撤销', task.title);
   },
   emit,
+  ...(process.env.DEVDESK_DINGTALK_API_BASE ? { apiBase: process.env.DEVDESK_DINGTALK_API_BASE } : {}),
+  ...(process.env.DEVDESK_DINGTALK_OAPI_BASE ? { oapiBase: process.env.DEVDESK_DINGTALK_OAPI_BASE } : {}),
+  ...(process.env.DEVDESK_DINGTALK_LOGIN_BASE ? { loginBase: process.env.DEVDESK_DINGTALK_LOGIN_BASE } : {}),
 });
+
+function escCallbackHtml(s) {
+  return String(s ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function sendOAuthHtml(res, statusCode, { ok, title, detail }) {
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DevDesk AI · 钉钉登录</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #f5f6f8; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; color: #191c25; }
+    .card { width: min(420px, 90vw); background: #fff; border: 1px solid #e2e5ec; border-radius: 16px; padding: 28px 26px; box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08); text-align: center; }
+    .badge { width: 44px; height: 44px; border-radius: 50%; margin: 0 auto 14px; display: flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 700; background: ${ok ? '#ecfdf5' : '#fef2f2'}; color: ${ok ? '#059669' : '#dc2626'}; }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+    p { margin: 0; font-size: 13.5px; line-height: 1.55; color: #5b6270; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${ok ? '✓' : '!'}</div>
+    <h1>${escCallbackHtml(title)}</h1>
+    <p>${escCallbackHtml(detail)}</p>
+  </div>
+</body>
+</html>`;
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+  });
+  res.end(html);
+}
 
 if (config.dingtalk?.autoConnect && config.dingtalk?.clientId && config.dingtalk?.clientSecret) {
   dingtalkClient.connect().catch(() => {});
@@ -518,6 +581,29 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'GET' && pathname === '/api/health') {
       return json(res, 200, { ok: true, pid: process.pid, port: PORT, version: getCurrentAppVersion() });
+    }
+
+    // 钉钉 OAuth2 浏览器扫码回调（由浏览器跨站顶层导航触发，强制通过单次加密 state 令牌防重放与防登录 CSRF）
+    if (method === 'GET' && pathname === '/api/dingtalk/oauth/callback') {
+      const code = url.searchParams.get('authCode') || url.searchParams.get('code') || '';
+      const oauthState = url.searchParams.get('state') || '';
+      try {
+        const r = await dingtalkClient.completeOAuthCallback({ code, state: oauthState });
+        emit('state:changed', { reason: 'dingtalk-oauth' });
+        const displayWho = r.userName ? `${r.userName}（${r.userId}）` : r.userId;
+        return sendOAuthHtml(res, 200, {
+          ok: true,
+          title: '钉钉登录成功',
+          detail: `已绑定账号：${displayWho}，售后工单自动同步已开启。你可以直接关闭此浏览器标签页返回 DevDesk AI。`,
+        });
+      } catch (err) {
+        emit('state:changed', { reason: 'dingtalk-oauth-error' });
+        return sendOAuthHtml(res, err.statusCode || 400, {
+          ok: false,
+          title: '钉钉扫码登录未完成',
+          detail: err.message || '扫码校验失败，请返回 DevDesk AI 重试或改用手机号 / UserID 验证登录。',
+        });
+      }
     }
 
     // 所有非健康检查 /api/* 接口校验 Origin / Sec-Fetch-Site；写接口额外校验 CSRF token 与 JSON Content-Type
@@ -654,6 +740,38 @@ const server = http.createServer(async (req, res) => {
       dingtalkClient.disconnect();
       return json(res, 200, { ok: true, status: dingtalkClient.getStatus() });
     }
+    if (method === 'POST' && pathname === '/api/dingtalk/logout') {
+      const r = dingtalkClient.logoutPersonal();
+      emit('state:changed', { reason: 'dingtalk-logout' });
+      return json(res, 200, { ...r, config: getSafeConfig(config) });
+    }
+    if (method === 'POST' && pathname === '/api/dingtalk/verify') {
+      const body = await readBody(req);
+      try {
+        const identityInput = typeof body.identity === 'string' ? body.identity.trim() : '';
+        const r = await dingtalkClient.verifyAndActivate({ identityInput });
+        emit('state:changed', { reason: 'dingtalk-verified' });
+        return json(res, 200, { ...r, config: getSafeConfig(config) });
+      } catch (err) {
+        emit('state:changed', { reason: 'dingtalk-verify-failed' });
+        return json(res, err.statusCode || 400, {
+          ok: false,
+          error: err.message || '钉钉连接与身份验证失败',
+          config: getSafeConfig(config),
+        });
+      }
+    }
+    if (method === 'POST' && pathname === '/api/dingtalk/oauth/start') {
+      const body = await readBody(req);
+      try {
+        const redirectUri = `http://127.0.0.1:${PORT}/api/dingtalk/oauth/callback`;
+        const openBrowser = body.openBrowser !== false;
+        const r = dingtalkClient.startOAuthLogin({ redirectUri, openBrowser });
+        return json(res, 200, r);
+      } catch (err) {
+        return json(res, err.statusCode || 400, { ok: false, error: err.message || '拉起钉钉扫码登录失败' });
+      }
+    }
     if (method === 'POST' && pathname === '/api/dingtalk/sync') {
       try {
         const r = await dingtalkClient.syncAllTemplates();
@@ -685,8 +803,12 @@ const server = http.createServer(async (req, res) => {
         const imported = decodeTeamBundle(body.bundle);
         const prev = config.dingtalk;
         const clientChanged = prev.clientId !== imported.clientId;
+        const nextSecret = imported.clientSecret || (clientChanged ? '' : prev.clientSecret);
+        const secretChanged = nextSecret !== (prev.clientSecret || '');
+        const codesChanged = (imported.processCodes || []).join(',') !== (prev.processCodes || []).join(',');
+        const credsOrCodesChanged = clientChanged || secretChanged || codesChanged;
         const connChanged =
-          clientChanged ||
+          credsOrCodesChanged ||
           prev.syncMode !== imported.syncMode ||
           prev.pollIntervalSec !== imported.pollIntervalSec;
         const wasConnected = Boolean(dingtalkClient.getStatus().connected);
@@ -694,17 +816,23 @@ const server = http.createServer(async (req, res) => {
           ...prev,
           clientId: imported.clientId,
           // 切换成新应用且导入串未携带 Secret 时，严禁沿用旧应用 Secret
-          clientSecret: imported.clientSecret || (clientChanged ? '' : prev.clientSecret),
+          clientSecret: nextSecret,
           syncMode: imported.syncMode,
           processCodes: imported.processCodes,
           onlyMyPendingTask: imported.onlyMyPendingTask,
           pollIntervalSec: imported.pollIntervalSec,
           lookbackDays: imported.lookbackDays,
-          // 保留接收方本机已有的 approverUserId / lastSyncAt / lastStatus
+          // 保留接收方本机已有的 approverUserId / lastSyncAt / lastStatus；一旦应用凭证或模板白名单变更，立即清空旧验证标记并停止旧同步
           approverUserId: prev.approverUserId || '',
+          approverUserName: clientChanged ? '' : (prev.approverUserName || ''),
+          verifiedAt: credsOrCodesChanged ? null : (prev.verifiedAt || null),
+          verifyError: '',
+          autoConnect: credsOrCodesChanged ? false : Boolean(prev.autoConnect),
         };
         saveConfig(config);
-        if (wasConnected && connChanged) {
+        if (credsOrCodesChanged) {
+          dingtalkClient.invalidateAuthSession({ disconnect: true });
+        } else if (wasConnected && connChanged) {
           dingtalkClient.disconnect();
           if (config.dingtalk.clientId && config.dingtalk.clientSecret && config.dingtalk.processCodes.length > 0) {
             dingtalkClient.connect().catch(() => {});
@@ -767,7 +895,28 @@ const server = http.createServer(async (req, res) => {
       return status;
     };
 
-    // Azure 状态、浏览器登录、配置写回与 Sprint 同步
+    // Azure 状态、浏览器登录、配置写回、安全图片附件代理与 Sprint 同步
+    if (method === 'GET' && pathname === '/api/azure/image') {
+      const rawImgUrl = url.searchParams.get('url') || '';
+      try {
+        const activeOrg = String(config.azure?.organization || state.sprint?.organization || '').trim();
+        const allowedOrgs = activeOrg ? [activeOrg] : [];
+        const img = await fetchAzureAttachmentImage({ rawUrl: rawImgUrl, allowedOrgs });
+        res.writeHead(200, {
+          'Content-Type': img.mime,
+          'Content-Length': String(img.buffer.length),
+          'Cache-Control': 'private, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; img-src 'self'",
+        });
+        return res.end(img.buffer);
+      } catch (err) {
+        return json(res, err.statusCode || 502, {
+          ok: false,
+          error: err.message || '加载 Azure 工作项图片失败',
+        });
+      }
+    }
     if (method === 'GET' && pathname === '/api/azure/status') {
       const status = await syncAzureStatusToConfig();
       return json(res, 200, status);
@@ -893,7 +1042,7 @@ const server = http.createServer(async (req, res) => {
         const now = new Date().toISOString();
 
         for (const item of result.items) {
-          const existing = state.tasks.find((t) => t.id === item.id);
+          let existing = state.tasks.find((t) => t.id === item.id);
           if (existing) {
             const prevOrg = String(existing.organization || '').trim().replace(/\/+$/, '').toLowerCase();
             const prevProj = String(existing.project || '').trim().toLowerCase();
@@ -902,42 +1051,74 @@ const server = http.createServer(async (req, res) => {
               (prevProj && syncedProj && prevProj !== syncedProj.toLowerCase());
 
             if (isCrossTenantCollision) {
-              // 若旧租户同号工单仍在运行或排队中，绝不覆写其租户归属与标题，仅将其移出当前迭代视图
-              if (existing.activeRunId || existing.status === 'running' || existing.status === 'queued') {
+              const hasUserHistory = Boolean(
+                existing.activeRunId ||
+                existing.status === 'running' ||
+                existing.status === 'queued' ||
+                existing.inInbox ||
+                existing.analysisReady ||
+                existing.pr ||
+                existing.failedWorktreePath ||
+                (existing.conversationCount || 0) > 0 ||
+                (Array.isArray(existing.authorizations) && existing.authorizations.length > 0)
+              );
+              if (hasUserHistory) {
+                const oldId = existing.id;
+                if (existing.activeRunId || existing.status === 'running' || existing.status === 'queued') {
+                  await stopTaskRun(oldId, () => state, persist, emit, () => config);
+                  existing.stopReason = '已切换 Azure 组织/项目，原运行任务已安全中止并独立保留';
+                }
+                const orgSeg = prevOrg.split('/').filter(Boolean).pop() || 'org';
+                const tenantSlug = `${orgSeg}-${prevProj || 'proj'}`.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 28);
+                const wiSuffix = String(existing.azureWorkItemId || oldId.replace(/^AZ-/i, '') || Date.now());
+                let parkedId = `AZ-${tenantSlug}-${wiSuffix}`;
+                let collisionSeq = 2;
+                while (state.tasks.some((t) => t.id === parkedId)) {
+                  parkedId = `AZ-${tenantSlug}-${wiSuffix}-${collisionSeq++}`;
+                }
+                existing.id = parkedId;
                 existing.inCurrentSprint = false;
-                continue;
+                renameTaskConversation(oldId, parkedId);
+                existing = null;
+              } else {
+                clearTaskConversation(existing.id);
+                existing.conversationCount = 0;
+                existing.analysisReady = false;
+                existing.analysis = null;
+                existing.analyzedRepoId = null;
+                existing.analyzedRepoFingerprint = null;
+                existing.investigation = null;
+                existing.plan = [];
+                existing.planVersion = 0;
+                existing.pr = null;
+                existing.branch = null;
+                existing.constraintNote = '';
+                existing.correctionHistory = [];
+                existing.revisionHistory = [];
+                existing.authorizations = [];
+                existing.liveLogs = [];
+                existing.highRisk = false;
+                existing.riskReasons = [];
+                existing.stopReason = null;
+                existing.lastError = null;
+                existing.externalNotice = null;
+                existing.externalState = null;
+                existing.inInbox = false;
+                existing.repoId = defaultRepo?.id || '';
+                existing.summary = item.summary || '';
+                existing.contentBlocks = [];
+                existing.attachments = [];
+                const shouldCrossArchive = Boolean(item.isArchived && isCurrentSprint);
+                existing.status = shouldCrossArchive ? 'archived' : 'not_started';
+                existing.archivedAt = shouldCrossArchive ? now : null;
+                existing.archiveReason = shouldCrossArchive ? `Azure 状态：${item.azureState}` : null;
               }
-              // 跨组织/跨项目同号工单（如组织 A 与组织 B 都有 AZ-8）：彻底隔离清空旧租户的分析方案、PR 与风险标记
-              await cleanupTaskWorktree(existing);
-              existing.analysisReady = false;
-              existing.analysis = null;
-              existing.analyzedRepoId = null;
-              existing.analyzedRepoFingerprint = null;
-              existing.investigation = null;
-              existing.plan = [];
-              existing.planVersion = 0;
-              existing.pr = null;
-              existing.branch = null;
-              existing.constraintNote = '';
-              existing.correctionHistory = [];
-              existing.revisionHistory = [];
-              existing.authorizations = [];
-              existing.liveLogs = [];
-              existing.highRisk = false;
-              existing.riskReasons = [];
-              existing.stopReason = null;
-              existing.lastError = null;
-              existing.externalNotice = null;
-              existing.externalState = null;
-              existing.inInbox = false;
-              existing.repoId = defaultRepo?.id || '';
-              existing.summary = item.summary || '';
-              const shouldCrossArchive = Boolean(item.isArchived && isCurrentSprint);
-              existing.status = shouldCrossArchive ? 'archived' : 'not_started';
-              existing.archivedAt = shouldCrossArchive ? now : null;
-              existing.archiveReason = shouldCrossArchive ? `Azure 状态：${item.azureState}` : null;
             }
+          }
 
+          if (existing) {
+            const summaryChanged = Boolean(item.summary && item.summary !== existing.summary);
+            const titleChanged = Boolean(item.title && item.title !== existing.title);
             existing.title = item.title;
             existing.workItemType = item.workItemType;
             existing.shortType = item.shortType;
@@ -955,8 +1136,23 @@ const server = http.createServer(async (req, res) => {
             existing.parentTitle = item.parentTitle;
             existing.webUrl = item.webUrl;
             existing.organization = syncedOrg || existing.organization || '';
-            if (!existing.analysisReady && !existing.pr && item.summary) {
+            existing.contentBlocks = Array.isArray(item.contentBlocks) ? item.contentBlocks : [];
+            existing.attachments = Array.isArray(item.attachments) ? item.attachments : [];
+            if (
+              item.summary &&
+              !existing.activeRunId &&
+              existing.status !== 'running' &&
+              existing.status !== 'queued'
+            ) {
               existing.summary = item.summary;
+              if ((summaryChanged || titleChanged) && existing.analysisReady && !existing.pr) {
+                existing.analysisReady = false;
+                existing.analyzedRepoFingerprint = null;
+                if (existing.status === 'plan_ready') {
+                  existing.status = 'pending_analysis';
+                }
+                existing.stopReason = 'Azure 卡片内容已更新，请核对最新内容后重新查代码';
+              }
             }
             await recomputeTaskRisk(existing, `${item.title || ''}\n${item.summary || ''}`);
             // 仅当前迭代自动将已完成卡片归档；浏览历史（past）或未来（future）迭代绝不污染「设置 → 已归档」
@@ -997,7 +1193,7 @@ const server = http.createServer(async (req, res) => {
             analysisReady: false,
             analysis: null,
             constraintNote: '',
-            engine: config.defaultEngine || 'agy',
+            engine: null,
             highRisk: risks.length > 0,
             riskReasons: risks,
             planVersion: 0,
@@ -1067,8 +1263,12 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(body.repos)) {
         config.repos = sanitizeRepos(body.repos);
       }
+      let dingtalkCredsOrTargetChanged = false;
       if (body.dingtalk) {
         const prevClientId = config.dingtalk.clientId;
+        const prevSecret = config.dingtalk.clientSecret;
+        const prevCodesKey = (config.dingtalk.processCodes || []).join(',');
+        const prevUid = config.dingtalk.approverUserId || '';
         const nextClientId = String(body.dingtalk.clientId ?? prevClientId).trim();
         config.dingtalk.clientId = nextClientId;
         if (body.dingtalk.clientSecret && body.dingtalk.clientSecret.trim() !== '') {
@@ -1085,8 +1285,17 @@ const server = http.createServer(async (req, res) => {
           ];
         }
         if (typeof body.dingtalk.approverUserId === 'string') {
-          config.dingtalk.approverUserId = body.dingtalk.approverUserId.trim();
+          const nextUid = body.dingtalk.approverUserId.trim();
+          if (nextUid !== prevUid) {
+            config.dingtalk.approverUserName = '';
+          }
+          config.dingtalk.approverUserId = nextUid;
         }
+        dingtalkCredsOrTargetChanged =
+          config.dingtalk.clientId !== prevClientId ||
+          config.dingtalk.clientSecret !== prevSecret ||
+          (config.dingtalk.processCodes || []).join(',') !== prevCodesKey ||
+          (config.dingtalk.approverUserId || '') !== prevUid;
         if (typeof body.dingtalk.onlyMyPendingTask === 'boolean') {
           config.dingtalk.onlyMyPendingTask = body.dingtalk.onlyMyPendingTask;
         }
@@ -1098,6 +1307,13 @@ const server = http.createServer(async (req, res) => {
         }
         if (typeof body.dingtalk.autoConnect === 'boolean') {
           config.dingtalk.autoConnect = body.dingtalk.autoConnect;
+        }
+        if (dingtalkCredsOrTargetChanged) {
+          config.dingtalk.verifiedAt = null;
+          config.dingtalk.verifyError = '';
+          if (typeof body.dingtalk.autoConnect !== 'boolean') {
+            config.dingtalk.autoConnect = false;
+          }
         }
       }
       if (body.azure?.prMode) {
@@ -1113,7 +1329,9 @@ const server = http.createServer(async (req, res) => {
         config.azure.team = body.azure.team.trim();
       }
       saveConfig(config);
-      if (body.dingtalk && dingtalkClient.getStatus().connected && (config.dingtalk.processCodes || []).length === 0) {
+      if (dingtalkCredsOrTargetChanged) {
+        dingtalkClient.invalidateAuthSession({ disconnect: true });
+      } else if (body.dingtalk && dingtalkClient.getStatus().connected && (config.dingtalk.processCodes || []).length === 0) {
         dingtalkClient.disconnect();
       }
       if (body.azure) {
@@ -1130,7 +1348,10 @@ const server = http.createServer(async (req, res) => {
     const azStateMatch = pathname.match(/^\/api\/azure\/work-items\/([^/]+)\/state$/);
     if (method === 'POST' && azStateMatch) {
       const taskId = decodeURIComponent(azStateMatch[1]);
-      const task = state.tasks.find((t) => t.id === taskId || String(t.azureWorkItemId) === taskId);
+      const task =
+        state.tasks.find((t) => t.id === taskId) ||
+        state.tasks.find((t) => t.inCurrentSprint !== false && String(t.azureWorkItemId) === taskId) ||
+        state.tasks.find((t) => String(t.azureWorkItemId) === taskId);
       if (!task || !task.azureWorkItemId) {
         return json(res, 404, { ok: false, error: '未找到对应的 Azure 迭代卡片' });
       }
@@ -1304,9 +1525,17 @@ const server = http.createServer(async (req, res) => {
         if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
           return json(res, 409, { ok: false, error: '该任务已在执行或排队中，请勿重复点击' });
         }
+        const engine = (body.engine === 'agy' || body.engine === 'codex')
+          ? body.engine
+          : (task.engine === 'agy' || task.engine === 'codex'
+            ? task.engine
+            : (config.defaultEngine === 'codex' ? 'codex' : 'agy'));
         const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
         if (requestedModel && !isValidModelId(requestedModel)) {
           return json(res, 400, { ok: false, error: '模型 ID 不合法' });
+        }
+        if (requestedModel && !isModelCompatibleWithEngine(engine, requestedModel)) {
+          return json(res, 400, { ok: false, error: `所选模型（${requestedModel}）与 ${engine.toUpperCase()} 引擎不匹配` });
         }
         const requestedEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
         if (requestedEffort && !isValidReasoningEffort(requestedEffort)) {
@@ -1377,9 +1606,6 @@ const server = http.createServer(async (req, res) => {
           task.archivedAt = null;
           task.archiveReason = null;
         }
-        const engine = (body.engine === 'agy' || body.engine === 'codex')
-          ? body.engine
-          : (config.defaultEngine === 'codex' ? 'codex' : 'agy');
         const r = startTaskRun({
           task,
           mode,
@@ -1410,9 +1636,15 @@ const server = http.createServer(async (req, res) => {
             error: `纠正意见命中高风险敏感词（${feedbackRisks.join('、')}），禁止 AI 自动执行`,
           });
         }
+        const engine = (body.engine === 'agy' || body.engine === 'codex')
+          ? body.engine
+          : (task.engine === 'agy' || task.engine === 'codex' ? task.engine : (config.defaultEngine === 'codex' ? 'codex' : 'agy'));
         const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
         if (requestedModel && !isValidModelId(requestedModel)) {
           return json(res, 400, { ok: false, error: '模型 ID 不合法' });
+        }
+        if (requestedModel && !isModelCompatibleWithEngine(engine, requestedModel)) {
+          return json(res, 400, { ok: false, error: `所选模型（${requestedModel}）与 ${engine.toUpperCase()} 引擎不匹配` });
         }
         const requestedEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
         if (requestedEffort && !isValidReasoningEffort(requestedEffort)) {
@@ -1430,6 +1662,9 @@ const server = http.createServer(async (req, res) => {
         const convSaved = appendTaskConversation(task.id, {
           role: 'user',
           kind: 'correction',
+          engine,
+          ...(requestedModel ? { model: requestedModel } : {}),
+          ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
           planVersion: task.planVersion || 0,
           summary: feedback,
         });
@@ -1447,8 +1682,17 @@ const server = http.createServer(async (req, res) => {
           createdAt: new Date().toISOString(),
         });
 
-        // PR 待验收阶段提纠正：记入修订意见，切回方案待确认开发（保留原补充约束 constraintNote）
+        // PR 待验收阶段提纠正：记入修订意见与所选引擎/模型，切回方案待确认开发（保留原补充约束 constraintNote）
         if (task.status === 'pending_review' && task.pr) {
+          const engineChanged = task.engine && task.engine !== engine;
+          task.engine = engine;
+          if (requestedModel) {
+            task.model = requestedModel;
+            task.reasoningEffort = requestedEffort || null;
+          } else if (engineChanged || body.model === '') {
+            task.model = null;
+            task.reasoningEffort = requestedEffort || null;
+          }
           task.revisionHistory = task.revisionHistory || [];
           task.revisionHistory.push({ version: task.planVersion || 1, feedback, createdAt: new Date().toISOString() });
           task.plan = [
@@ -1466,9 +1710,6 @@ const server = http.createServer(async (req, res) => {
         }
 
         // 方案阶段纠正 AI：立即带着纠正意见重新只读查代码出新版方案
-        const engine = (body.engine === 'agy' || body.engine === 'codex')
-          ? body.engine
-          : (task.engine === 'agy' || task.engine === 'codex' ? task.engine : (config.defaultEngine === 'codex' ? 'codex' : 'agy'));
         const r = startTaskRun({
           task,
           mode: 'analyze',
@@ -1567,3 +1808,28 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`DevDesk AI 本地服务已启动：http://127.0.0.1:${PORT}`);
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    dingtalkClient.disconnect();
+  } catch {
+    // ignore
+  }
+  try {
+    shutdownAllActiveRuns();
+  } catch {
+    // ignore
+  }
+  const forceTimer = setTimeout(() => process.exit(0), 700);
+  forceTimer.unref?.();
+  server.close(() => {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  });
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

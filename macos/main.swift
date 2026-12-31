@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private var window: NSWindow?
     private var webView: WKWebView?
     private var serverProcess: Process?
+    private var adoptedServerPid: Int32 = 0
     private lazy var serverPort: Int = Self.resolveConfiguredPort()
     private var serverURL: URL { URL(string: "http://127.0.0.1:\(serverPort)")! }
     private var healthURL: URL { URL(string: "http://127.0.0.1:\(serverPort)/api/health")! }
@@ -24,8 +25,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     private static func resolveConfiguredPort() -> Int {
+        let env = ProcessInfo.processInfo.environment
+        if let rawEnvPort = env["PORT"],
+           let envPort = Int(rawEnvPort.trimmingCharacters(in: .whitespacesAndNewlines)),
+           (1024...65535).contains(envPort) {
+            return envPort
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let cfgPath = "\(home)/.devdesk-ai/config.json"
+        let dataDir = (env["DEVDESK_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "\(home)/.devdesk-ai"
+        let cfgPath = "\(dataDir)/config.json"
         if let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let rawPort = obj["port"] as? Int,
@@ -102,6 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     func applicationWillTerminate(_ notification: Notification) {
         if let proc = serverProcess, proc.isRunning {
             proc.terminate()
+        } else if adoptedServerPid > 1 {
+            _ = kill(adoptedServerPid, SIGTERM)
         }
     }
 
@@ -263,6 +273,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             }
             let runningVer = (obj["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if allowAnyVersion || runningVer == self.bundleVersion {
+                if self.serverProcess == nil && pid > 1 {
+                    self.adoptedServerPid = Int32(pid)
+                }
                 completion(.healthyMatching)
             } else {
                 completion(.staleDevDesk(pid: Int32(pid), version: runningVer))
@@ -280,20 +293,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                     self.webView?.load(req)
                 }
             case .staleDevDesk(let oldPid, _):
-                // 升级新 .app 后检测到同用户旧版本孤儿后端进程：平滑通知旧进程退出并拉起当前版本内置服务
+                // 升级新 .app 后检测到同用户旧版本孤儿后端进程：平滑通知旧进程退出并轮询确认端口释放后再拉起新服务
                 if oldPid > 1 {
                     _ = kill(oldPid, SIGTERM)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    self.startLocalServer()
-                    self.pollUntilReady(attempts: 25)
-                }
+                self.waitForPidExitAndStart(pid: oldPid, remainingChecks: 20)
             case .foreignService:
                 self.showStartupErrorPage(reason: "本地端口 \(self.serverPort) 已被其他非 DevDesk AI 程序占用，请释放该端口或在 ~/.devdesk-ai/config.json 中修改 port。")
             case .unreachable:
                 self.startLocalServer()
                 self.pollUntilReady(attempts: 25)
             }
+        }
+    }
+
+    private func waitForPidExitAndStart(pid: Int32, remainingChecks: Int) {
+        if pid <= 1 || kill(pid, 0) != 0 || remainingChecks <= 0 {
+            if pid > 1 && kill(pid, 0) == 0 {
+                _ = kill(pid, SIGKILL)
+            }
+            self.startLocalServer()
+            self.pollUntilReady(attempts: 25)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.waitForPidExitAndStart(pid: pid, remainingChecks: remainingChecks - 1)
         }
     }
 
@@ -486,6 +510,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     @objc private func quitApp() {
         if let proc = serverProcess, proc.isRunning {
             proc.terminate()
+        } else if adoptedServerPid > 1 {
+            _ = kill(adoptedServerPid, SIGTERM)
         }
         NSApp.terminate(nil)
     }

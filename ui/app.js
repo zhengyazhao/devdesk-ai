@@ -20,6 +20,8 @@
     settingsTab: 'general', // general | archived
     settingsSheet: null, // null | 'azure' | 'dingtalk' | 'team' | 'add-repo' | `repo:${id}`
     settingsDirty: false,
+    dtShowReplaceBundle: false,
+    dtAdminOpen: false,
     _azEventSeq: 0,
     archiveSearch: '',
     archiveSource: 'all', // all | dingtalk | azure
@@ -34,11 +36,20 @@
       codex: { defaultModel: '', defaultReasoningEffort: 'medium', source: 'fallback', models: [], families: [] },
     },
     expandedDiffIds: new Set(),
+    drawerTabByTask: {}, // `${taskId}` -> 'plan' | 'chat'
+    originOpenByTask: {}, // `${taskId}:${tab}` -> boolean
+    convCacheByTask: {}, // `${taskId}` -> { syncKey, loading, items }
+    convInputDrafts: {}, // `${taskId}` -> string
+    expandedRawTurnIds: new Set(),
+    expandedHistoryTasks: new Set(),
     constraintDrafts: {},
     planDrafts: {},
+    planDraftVersions: {},
+    engineDrafts: {},
     modelDrafts: {},
     modelFamilyDrafts: {},
     modelLevelDrafts: {},
+    imeComposing: false,
     appVersion: '',
     updateInfo: null,
     updateChecking: false,
@@ -61,7 +72,733 @@
     modalInput: document.getElementById('modalInput'),
     modalCancel: document.getElementById('modalCancel'),
     modalConfirm: document.getElementById('modalConfirm'),
+    imgLightboxBackdrop: document.getElementById('imgLightboxBackdrop'),
+    imgLightboxImg: document.getElementById('imgLightboxImg'),
+    imgLightboxClose: document.getElementById('imgLightboxClose'),
+    imgLightboxCaption: document.getElementById('imgLightboxCaption'),
   };
+
+  let lastLightboxTrigger = null;
+
+  const RASTER_DATA_IMG_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
+  const ICON_ZOOM_IN = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>`;
+  const ICON_PAPERCLIP = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg>`;
+  const ICON_AI_SPARKLE = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4Q11 12 18 13Q11 14 10 22Q9 14 2 13Q9 12 10 4Z"></path><path d="M19 2v6M16 5h6"></path></svg>`;
+  const ICON_CHAT_BUBBLE = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>`;
+  const ICON_PERSON_MINI = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"></circle><path d="M4 20a8 7 0 0 1 16 0"></path></svg>`;
+  const ICON_FOLDER_MINI = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h5l2 2.5h7a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"></path></svg>`;
+  const ICON_DING_PLANE = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none"><path fill="#118dfb" d="M2 5.2 12.2 9l9.8-5.4-5.4 13.8-5.4-2.7-3.6 4.5-.9-7.2Z"></path><path fill="#5cc3ff" d="M2 5.2 12.2 9 22 3.6 6.7 12Z"></path><path fill="#0568db" d="M6.7 12 22 3.6 10.8 14.5l-3.2 4.7Z"></path></svg>`;
+  const ICON_COPY_MINI = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+  const ICON_SYNC_MINI = `<svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>`;
+
+  // 稳定按姓名分配柔和色彩姓氏圆头像（跨迭代看板、待办看板与抽屉保持同一人同色）
+  function cleanPersonDisplayName(rawName) {
+    const raw = String(rawName || '').trim();
+    if (!raw) return '未指派';
+    const noAngle = raw.replace(/<[^>]+>/g, '').trim();
+    if (noAngle.includes('@')) {
+      return noAngle.split('@')[0].trim() || noAngle;
+    }
+    return noAngle;
+  }
+
+  function renderPersonBadge(rawName, { compact = false } = {}) {
+    const display = cleanPersonDisplayName(rawName);
+    const ch = [...display][0] || '?';
+    let hash = 0;
+    for (let i = 0; i < display.length; i += 1) {
+      hash = (hash * 31 + display.charCodeAt(i)) >>> 0;
+    }
+    const tone = hash % 5;
+    return `<span class="person-chip${compact ? ' is-compact' : ''}" title="${esc(rawName || display)}"><i class="person-avatar tone-${tone}" aria-hidden="true">${esc(ch.toUpperCase())}</i><span class="person-name">${esc(display)}</span></span>`;
+  }
+
+  function formatShortClock(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    if (sameDay) return `${hh}:${mm}`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+  }
+
+  function formatModelShortBadge(engine, model, effort) {
+    const eng = engine ? String(engine).toUpperCase() : '';
+    const cleanModel = String(model || '')
+      .replace(/^gemini-4-/i, '')
+      .replace(/^claude-/i, 'Claude ')
+      .replace(/-/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase())
+      .trim();
+    const cleanEffort = effort && !cleanModel.toLowerCase().includes(String(effort).toLowerCase())
+      ? String(effort).replace(/^\w/, (c) => c.toUpperCase())
+      : '';
+    return [eng, cleanModel, cleanEffort].filter(Boolean).join(' · ');
+  }
+
+  // 读取并缓存单个任务的多轮 AI 对话记录（兼容历史无 jsonl 任务自动回填）
+  function buildSynthesizedConversation(task) {
+    const out = [];
+    const auths = Array.isArray(task.authorizations) ? task.authorizations : [];
+    const corrs = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
+    for (const a of auths) {
+      out.push({
+        id: a.id || `auth-${out.length}`,
+        ts: a.authorizedAt || task.createdAt,
+        role: 'user',
+        kind: a.action === 'develop' ? 'develop_request' : 'analyze_request',
+        engine: a.engine || task.engine,
+        model: a.model || task.model,
+        reasoningEffort: a.reasoningEffort || task.reasoningEffort,
+        planVersion: a.planVersion || 0,
+        summary: a.action === 'develop'
+          ? '确认按方案隔离开发并提 PR'
+          : (a.constraintNote ? `只读排查：${a.constraintNote}` : '发起 AI 只读查代码'),
+      });
+    }
+    for (const c of corrs) {
+      out.push({
+        id: `corr-${c.version || 0}-${c.createdAt || out.length}`,
+        ts: c.createdAt || task.updatedAt,
+        role: 'user',
+        kind: 'correction',
+        planVersion: c.version || 0,
+        summary: c.feedback || '',
+      });
+    }
+    const analysis = task.analysis || task.investigation;
+    if (analysis?.headline) {
+      out.push({
+        id: `ana-cur-${task.planVersion || 1}`,
+        ts: task.updatedAt,
+        role: 'assistant',
+        kind: 'analysis_result',
+        engine: task.engine,
+        model: task.model,
+        reasoningEffort: task.reasoningEffort,
+        planVersion: task.planVersion || 1,
+        summary: analysis.headline,
+        details: Array.isArray(task.plan) ? task.plan : [],
+        rawOutput: analysis.rawOutput || '',
+      });
+    }
+    if (task.pr) {
+      out.push({
+        id: `pr-${task.pr.number}`,
+        ts: task.updatedAt,
+        role: 'assistant',
+        kind: 'develop_result',
+        engine: task.engine,
+        model: task.model,
+        planVersion: task.planVersion || 1,
+        summary: `PR #${task.pr.number} · 分支 ${task.pr.branch || ''} · ${task.pr.testSummary || '开发完成'}`,
+        details: Array.isArray(task.pr.highlights) ? task.pr.highlights : [],
+      });
+    }
+    if (task.lastError) {
+      out.push({
+        id: `err-latest`,
+        ts: task.updatedAt,
+        role: 'system',
+        kind: 'run_failed',
+        engine: task.engine,
+        model: task.model,
+        summary: task.lastError,
+      });
+    }
+    return out;
+  }
+
+  function normalizeConversationTimeline(task, rawItems = []) {
+    const source = Array.isArray(rawItems) && rawItems.length > 0 ? rawItems : buildSynthesizedConversation(task);
+    const merged = [];
+    for (let i = 0; i < source.length; i += 1) {
+      const cur = source[i];
+      if (!cur) continue;
+      // 紧跟在「纠正 AI」后的自动重查请求合并模型元信息，不重复渲染一条冗余的“发起只读查代码”气泡
+      if (
+        cur.kind === 'correction' &&
+        source[i + 1]?.kind === 'analyze_request'
+      ) {
+        const nextReq = source[i + 1];
+        merged.push({
+          ...cur,
+          engine: cur.engine || nextReq.engine,
+          model: cur.model || nextReq.model,
+          reasoningEffort: cur.reasoningEffort || nextReq.reasoningEffort,
+        });
+        i += 1;
+        continue;
+      }
+      merged.push(cur);
+    }
+    return merged;
+  }
+
+  function bindRawTurnToggles(container) {
+    if (!container) return;
+    container.querySelectorAll('[data-raw-turn]').forEach((det) => {
+      det.addEventListener('toggle', () => {
+        const tid = det.dataset.rawTurn;
+        if (!tid) return;
+        if (det.open) state.expandedRawTurnIds.add(tid);
+        else state.expandedRawTurnIds.delete(tid);
+      });
+    });
+    container.querySelectorAll('[data-history-fold]').forEach((det) => {
+      det.addEventListener('toggle', () => {
+        const tid = det.dataset.historyFold;
+        if (!tid) return;
+        if (det.open) state.expandedHistoryTasks.add(tid);
+        else state.expandedHistoryTasks.delete(tid);
+      });
+    });
+    container.querySelectorAll('[data-quick-prompt]').forEach((btn) => {
+      btn.onclick = () => {
+        const text = btn.dataset.quickPrompt || '';
+        const inp = els.drawerPanel?.querySelector('#convInlineInput');
+        if (!inp || inp.disabled) return;
+        const cur = inp.value.trim();
+        inp.value = cur ? (cur.includes(text) ? cur : `${cur}\n${text}`) : text;
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.focus();
+        try {
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        } catch {
+          // ignore
+        }
+      };
+    });
+  }
+
+  function snapshotDrawerScroll(nextKey) {
+    const prevKey = state._drawerScrollKey || '';
+    const bodyEl = els.drawerPanel?.querySelector('.drawer-body');
+    const prevTop = bodyEl ? bodyEl.scrollTop : 0;
+    state._drawerScrollKey = nextKey;
+    return { preserve: Boolean(nextKey && prevKey === nextKey), scrollTop: prevTop };
+  }
+
+  function restoreDrawerScroll(snap) {
+    if (!snap?.preserve || !(snap.scrollTop > 0)) return;
+    const bodyEl = els.drawerPanel?.querySelector('.drawer-body');
+    if (bodyEl) bodyEl.scrollTop = snap.scrollTop;
+  }
+
+  async function ensureTaskConversationLoaded(task, { force = false } = {}) {
+    if (!task?.id) return;
+    const syncKey = `${task.conversationCount || 0}:${task.updatedAt || ''}:${task.status || ''}`;
+    const cached = state.convCacheByTask[task.id];
+    if (!force && cached && (cached.loading || cached.syncKey === syncKey)) {
+      return;
+    }
+    state.convCacheByTask[task.id] = {
+      syncKey,
+      loading: true,
+      items: cached?.items || [],
+    };
+    try {
+      const res = await api(`/api/tasks/${encodeURIComponent(task.id)}/conversation?limit=80`);
+      state.convCacheByTask[task.id] = {
+        syncKey,
+        loading: false,
+        items: Array.isArray(res?.items) ? res.items : [],
+      };
+    } catch {
+      state.convCacheByTask[task.id] = {
+        syncKey,
+        loading: false,
+        items: cached?.items || [],
+      };
+    }
+    // 就地轻量刷新一体化对话流，仅在未处于步骤内联编辑时更新消息区，绝不冲掉输入草稿与滚动位置
+    if (state.drawerTaskId === task.id && state.drawerMode === 'inbox') {
+      const latestTask = state.tasks.find((t) => t.id === task.id) || task;
+      const wrap = els.drawerPanel.querySelector('#convTimelineList');
+      const editingInsideStream = Boolean(
+        wrap &&
+        wrap.contains(document.activeElement) &&
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+      );
+      if (wrap && !editingInsideStream && !state.editingPlanKey) {
+        const bodyEl = els.drawerPanel.querySelector('.drawer-body');
+        const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
+        wrap.innerHTML = renderConversationStreamHtml(latestTask);
+        bindRawTurnToggles(wrap);
+        bindRichTaskActions(els.drawerPanel, latestTask, {
+          inDrawer: true,
+          onReRender: () => renderDrawer(),
+        });
+        if (bodyEl && prevScrollTop > 0) {
+          bodyEl.scrollTop = prevScrollTop;
+        }
+      }
+    }
+  }
+
+  function getTaskDisplayTurnCount(task) {
+    const cached = state.convCacheByTask[task.id];
+    if (cached && Array.isArray(cached.items) && (cached.items.length > 0 || !cached.loading)) {
+      return normalizeConversationTimeline(task, cached.items).length;
+    }
+    if (task.conversationCount > 0) {
+      const corrCount = Array.isArray(task.correctionHistory) ? task.correctionHistory.length : 0;
+      return Math.max(1, task.conversationCount - corrCount);
+    }
+    return normalizeConversationTimeline(task, []).length;
+  }
+
+  function renderPlanStepsCardHtml(task, analysis) {
+    const ver = task.planVersion || 1;
+    if (state.planDraftVersions[task.id] !== undefined && state.planDraftVersions[task.id] !== ver) {
+      delete state.planDrafts[task.id];
+      delete state.planDraftVersions[task.id];
+    }
+    const currentPlan = Array.isArray(state.planDrafts[task.id])
+      ? state.planDrafts[task.id]
+      : (Array.isArray(task.plan) ? [...task.plan] : []);
+    const planAtLimit = currentPlan.length >= MAX_PLAN_STEPS;
+    const facts = Array.isArray(analysis?.facts) ? analysis.facts.filter(Boolean) : [];
+    const factsOpen = state.expandedRawTurnIds.has(`facts:${task.id}:${ver}`);
+    return `
+      <section class="chat-plan-current ai-proposal-card" id="planEditor">
+        <header class="chat-plan-head">
+          <span class="chat-plan-title-group">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M3 5l1.5 1.5L7 4M3 11l1.5 1.5L7 10M3 17l1.5 1.5L7 16"/></svg>
+            <strong class="ai-proposal-badge">执行方案 v${ver}</strong>
+            <span class="chat-current-pill">当前</span>
+          </span>
+          <span class="chat-plan-head-right">
+            <span class="plan-card-tip"><span id="planSaveHint"></span></span>
+            <button class="chat-ghost-btn" id="editFirstStepBtn" type="button">✎ 编辑步骤</button>
+          </span>
+        </header>
+        <div class="ai-proposal-steps">
+          <div class="plan-step-list">
+            ${currentPlan.map((step, idx) => {
+              const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
+              return `
+                <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
+                  <span class="plan-step-badge">${idx + 1}</span>
+                  ${isEditing
+                    ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
+                    : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
+                  <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          <button class="plan-add-btn" id="addPlanStepBtn" type="button" ${planAtLimit ? 'disabled' : ''}>${planAtLimit ? `已达 ${MAX_PLAN_STEPS} 步上限` : '+ 添加步骤'}</button>
+        </div>
+        ${facts.length > 0 ? `
+          <details class="chat-facts-fold" data-raw-turn="${esc(`facts:${task.id}:${ver}`)}" ${factsOpen ? 'open' : ''}>
+            <summary><span class="origin-caret">▸</span>查看排查依据与代码定位（${facts.length}）</summary>
+            <ul class="chat-facts-list">
+              ${facts.map((f) => `<li>${formatRichInline(f)}</li>`).join('')}
+            </ul>
+          </details>
+        ` : ''}
+      </section>
+    `;
+  }
+
+  function renderPrDeliveryCardHtml(task) {
+    const pr = task.pr;
+    if (!pr) return '';
+    const expanded = state.expandedDiffIds.has(task.id);
+    const unverifiedHint = pr.isSimulated
+      ? '本地隔离分支演练提交，未推送远端仓库'
+      : '尚未联调线上/测试服真实环境，合并前请在 PR 页核对改动明细';
+    return `
+      <section class="chat-pr-card pr-card">
+        <div class="chat-pr-top">
+          <div class="chat-pr-title-row">
+            <span class="chat-pr-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5V9a3 3 0 0 0-3-3h-4m2.5-2.5L11 6l2.5 2.5"/></svg>
+            </span>
+            <strong class="chat-pr-num">PR #${esc(pr.number)}</strong>
+            <span class="chat-pr-status-pill">${pr.isSimulated ? '本地预览' : '待评审'}</span>
+            ${pr.url ? `<a class="btn btn-primary btn-sm chat-pr-open-btn" href="${esc(pr.url)}" target="_blank" rel="noreferrer">打开 PR ↗</a>` : ''}
+          </div>
+          <div class="chat-pr-branch-row">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><path d="M6 15.5V4"/><circle cx="18" cy="6" r="2.5"/><path d="M18 8.5c0 5.5-4.5 8-9.5 8"/></svg>
+            <span class="branch-code">${esc(pr.branch || task.branch || 'feat/task')} → ${esc(pr.baseBranch || 'main')}</span>
+            <button class="chat-icon-mini" id="copyBranchBtn" type="button" title="复制开发分支名">${ICON_COPY_MINI}</button>
+          </div>
+        </div>
+        <div class="chat-pr-files-bar">
+          <span>改动 <strong>${esc(pr.filesChanged ?? 0)}</strong> 个文件　<b class="diff-plus">+${esc(pr.insertions ?? 0)}</b> <b class="diff-minus">−${esc(pr.deletions ?? 0)}</b></span>
+          <button class="diff-toggle" id="toggleDiffBtn" type="button">${expanded ? '收起 Diff ▾' : '查看 Diff ▸'}</button>
+        </div>
+        ${expanded ? `<div class="diff-view chat-pr-diff">${esc(pr.diff || '暂无 Diff 内容')}</div>` : ''}
+        ${(() => {
+          const customHighlights = (Array.isArray(pr.highlights) ? pr.highlights : []).filter(
+            (h) => !/^(?:已完成隔离分支开发|自动验证：|未验证：|仅本地隔离分支提交)/.test(String(h || '').trim())
+          );
+          return customHighlights.length > 0
+            ? `<ul class="chat-pr-highlights">${customHighlights.slice(0, 3).map((h) => `<li>${esc(h)}</li>`).join('')}</ul>`
+            : '';
+        })()}
+        <div class="chat-pr-checks">
+          <div class="chat-check-ok">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="m8 12.2 2.7 2.8 5.5-5.6"/></svg>
+            <span>${esc(pr.testSummary || '测试已完成')}</span>
+          </div>
+          <div class="chat-check-warn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v4.8l3 1.8"/></svg>
+            <span>${esc(unverifiedHint)}</span>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderSingleTurnHtml(task, item, idx, { latestPlanIdx = -1, latestDevIdx = -1 } = {}) {
+    const turnId = item.id || `turn-${idx}`;
+    const isFailed = item.kind === 'run_failed';
+    const isStopped = item.kind === 'run_stopped';
+    const engLabel = (item.engine || task.engine || 'AGY').toLowerCase() === 'codex' ? 'Codex' : 'AGY';
+    const clock = formatShortClock(item.ts);
+    const analysis = task.analysis || task.investigation;
+
+    if (item.role === 'user') {
+      let userText = String(item.summary || '').trim();
+      if (item.kind === 'analyze_request') {
+        const cleanNote = userText.replace(/^(?:只读排查：|发起 AI 只读查代码)/, '').trim();
+        userText = cleanNote || '只读定位根因，给出最小改动方案';
+      } else if (item.kind === 'develop_request') {
+        const vLabel = item.planVersion > 0 ? ` v${item.planVersion}` : '';
+        userText = `✓ 确认按方案${vLabel} 开发`;
+      } else if (isStopped) {
+        userText = '已手动中止本次执行';
+      }
+      return `<div class="chat-user-row"><div class="chat-user-msg conv-bubble">${esc(userText)}</div></div>`;
+    }
+
+    if (isFailed) {
+      return `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+          <div class="chat-ai-body">
+            <div class="conv-bubble is-error">${esc(item.summary || '执行失败')}</div>
+          </div>
+        </article>
+      `;
+    }
+
+    if (item.kind === 'develop_result') {
+      const isLatestPr = idx === latestDevIdx && task.pr;
+      const leadText = analysis?.headline
+        ? `已按方案${item.planVersion > 0 ? ` v${item.planVersion}` : ''} 完成隔离分支修改：${analysis.headline}`
+        : (item.summary || '已完成隔离分支开发并生成 PR。');
+      return `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+          <div class="chat-ai-body">
+            <p class="chat-ai-lead">${formatRichInline(leadText)}</p>
+            ${isLatestPr ? renderPrDeliveryCardHtml(task) : ''}
+          </div>
+        </article>
+      `;
+    }
+
+    if (item.kind === 'analysis_result') {
+      const ver = item.planVersion || 1;
+      const isCurrentActivePlan = idx === latestPlanIdx && task.status === 'plan_ready' && Boolean(analysis);
+      const detailsList = Array.isArray(item.details) ? item.details.filter(Boolean) : [];
+      if (isCurrentActivePlan) {
+        return `
+          <article class="chat-ai-turn">
+            <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+            <div class="chat-ai-body">
+              <p class="chat-ai-lead ai-proposal-conclusion-text">${formatRichInline(analysis.headline || item.summary || '')}</p>
+              ${renderPlanStepsCardHtml(task, analysis)}
+            </div>
+          </article>
+        `;
+      }
+      const oldOpen = state.expandedRawTurnIds.has(turnId);
+      const replacedHint = (task.planVersion || 1) > ver
+        ? `已被 v${task.planVersion} 替代`
+        : (task.status === 'pending_review' ? '已执行' : '');
+      return `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+          <div class="chat-ai-body">
+            <details class="chat-plan-old" data-raw-turn="${esc(turnId)}" ${oldOpen ? 'open' : ''}>
+              <summary>
+                <div class="chat-plan-old-head">
+                  <strong class="conv-bubble-title">${ver > 1 ? `方案 v${ver}` : `初版方案 v${ver}`}</strong>
+                  ${replacedHint ? `<small>${esc(replacedHint)}</small>` : ''}
+                  <span class="origin-caret chat-old-caret">▸</span>
+                </div>
+                <p>${formatRichInline(item.summary || '')}</p>
+              </summary>
+              ${detailsList.length > 0 ? `
+                <ol class="chat-plan-old-steps">
+                  ${detailsList.map((d) => `<li>${formatRichInline(d)}</li>`).join('')}
+                </ol>
+              ` : ''}
+            </details>
+          </div>
+        </article>
+      `;
+    }
+
+    return `
+      <article class="chat-ai-turn">
+        <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc(engLabel)}</strong>${clock ? `<time>${esc(clock)}</time>` : ''}</div>
+        <div class="chat-ai-body"><p class="chat-ai-lead">${formatRichInline(item.summary || '')}</p></div>
+      </article>
+    `;
+  }
+
+  function renderConversationStreamHtml(task) {
+    const cached = state.convCacheByTask[task.id];
+    const items = normalizeConversationTimeline(task, cached?.items || []);
+    const analysis = task.analysis || task.investigation;
+    const isBusy = task.status === 'running' || task.status === 'queued';
+
+    if (items.length === 0 && !task.analysisReady && !task.pr && !isBusy && !task.highRisk) {
+      const isBugLike = task.shortType === 'Bug' || /报错|超时|异常|失败|不生效|白屏|崩溃/.test(`${task.title} ${task.summary || ''}`);
+      const quickPrompts = isBugLike
+        ? [
+            '只读定位根因，给出最小改动方案',
+            '重点排查接口超时与前端错误兜底',
+            '梳理相关调用链路，找出可能的失败点',
+          ]
+        : [
+            '只读梳理涉及的模块与接口，给出最小实施步骤',
+            '重点核对现有数据结构与边界兼容要求',
+            '列出需要改动的文件清单与回归测试点',
+          ];
+      return `
+        <section class="chat-starter">
+          <h3 class="chat-starter-title">${ICON_AI_SPARKLE}<span>想先从哪里查起？</span></h3>
+          <p class="chat-starter-desc">我会先只读查清代码原因并拟定方案，等你确认方案后再在独立分支改代码。</p>
+          <div class="chat-quick-list">
+            ${quickPrompts.map((p, idx) => `
+              <button class="chat-quick-prompt" type="button" data-quick-prompt="${esc(p)}">
+                <span class="chat-quick-ico">${idx === 0 ? '⌕' : idx === 1 ? '⚡' : '☰'}</span>
+                <span>${esc(p)}</span>
+                <span class="chat-quick-fill" aria-hidden="true">↙</span>
+              </button>
+            `).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    let latestPlanIdx = -1;
+    let latestDevIdx = -1;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (latestPlanIdx === -1 && items[i].kind === 'analysis_result') latestPlanIdx = i;
+      if (latestDevIdx === -1 && items[i].kind === 'develop_result') latestDevIdx = i;
+    }
+
+    if (task.status === 'pending_review' && task.pr && latestDevIdx > 0) {
+      let splitIdx = latestDevIdx;
+      if (items[latestDevIdx - 1]?.kind === 'develop_request') {
+        splitIdx = latestDevIdx - 1;
+      }
+      if (splitIdx >= 2) {
+        const priorItems = items.slice(0, splitIdx);
+        const tailItems = items.slice(splitIdx);
+        const priorRounds = Math.max(1, priorItems.filter((x) => x.role === 'assistant').length);
+        const histOpen = state.expandedHistoryTasks.has(task.id);
+        return `
+          <details class="chat-history-fold" data-history-fold="${esc(task.id)}" ${histOpen ? 'open' : ''}>
+            <summary>
+              <span class="chat-history-line"></span>
+              <span class="chat-history-label"><span class="origin-caret">▸</span>查看之前的 ${priorRounds} 轮对话</span>
+              <span class="chat-history-line"></span>
+            </summary>
+            <div class="chat-history-body">
+              ${priorItems.map((it, i) => renderSingleTurnHtml(task, it, i, { latestPlanIdx, latestDevIdx })).join('')}
+            </div>
+          </details>
+          <div class="chat-talk-list">
+            ${tailItems.map((it, i) => renderSingleTurnHtml(task, it, splitIdx + i, { latestPlanIdx, latestDevIdx })).join('')}
+          </div>
+        `;
+      }
+    }
+
+    let html = `<div class="chat-talk-list">${items.map((it, i) => renderSingleTurnHtml(task, it, i, { latestPlanIdx, latestDevIdx })).join('')}</div>`;
+    if (task.status === 'plan_ready' && analysis && latestPlanIdx === -1) {
+      html += `
+        <article class="chat-ai-turn">
+          <div class="chat-byline">${ICON_AI_SPARKLE}<strong>${esc((task.engine || 'AGY').toLowerCase() === 'codex' ? 'Codex' : 'AGY')}</strong></div>
+          <div class="chat-ai-body">
+            <p class="chat-ai-lead ai-proposal-conclusion-text">${formatRichInline(analysis.headline || '')}</p>
+            ${renderPlanStepsCardHtml(task, analysis)}
+          </div>
+        </article>
+      `;
+    } else if (task.status === 'pending_review' && task.pr && latestDevIdx === -1) {
+      html += renderPrDeliveryCardHtml(task);
+    }
+    return html;
+  }
+
+  function resolveTaskImageSrc(rawUrl) {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    if (RASTER_DATA_IMG_RE.test(clean)) return clean;
+    return `/api/azure/image?url=${encodeURIComponent(clean)}`;
+  }
+
+  function collectTaskImages(task) {
+    const blocks = Array.isArray(task?.contentBlocks) ? task.contentBlocks : [];
+    const attachments = Array.isArray(task?.attachments) ? task.attachments : [];
+    const seen = new Set();
+    const all = [];
+    for (const b of blocks) {
+      if (b?.type === 'image' && b.url) {
+        const key = b.guid || b.url;
+        if (!seen.has(key)) {
+          seen.add(key);
+          all.push({ url: b.url, name: b.name || '卡片截图', guid: b.guid || '' });
+        }
+      }
+    }
+    for (const a of attachments) {
+      if (a?.url) {
+        const key = a.guid || a.url;
+        if (!seen.has(key)) {
+          seen.add(key);
+          all.push({ url: a.url, name: a.name || '附件截图', guid: a.guid || '' });
+        }
+      }
+    }
+    return { blocks, attachments, allImages: all };
+  }
+
+  function renderTaskPicButton(imgItem, { showCaption = false } = {}) {
+    const src = resolveTaskImageSrc(imgItem?.url);
+    if (!src) return '';
+    const name = String(imgItem?.name || '卡片截图').trim() || '卡片截图';
+    return `
+      <button class="task-pic-btn" type="button" data-lightbox-src="${esc(src)}" data-lightbox-name="${esc(name)}" title="点击查看大图：${esc(name)}">
+        <span class="task-pic-frame">
+          <img src="${esc(src)}" alt="${esc(name)}" loading="lazy" />
+          <i class="task-pic-zoom" aria-hidden="true">${ICON_ZOOM_IN}</i>
+        </span>
+        ${showCaption ? `<span class="task-pic-caption">${esc(name)}</span>` : ''}
+      </button>
+    `;
+  }
+
+  function formatRichTextBlockHtml(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return '';
+    const subheadMatch = text.match(/^(重现步骤|验收标准)\n([\s\S]*)$/);
+    if (subheadMatch) {
+      const rest = subheadMatch[2].trim();
+      return `<div class="task-rich-subhead">${esc(subheadMatch[1])}</div>${rest ? `<div class="task-rich-text">${esc(rest)}</div>` : ''}`;
+    }
+    return `<div class="task-rich-text">${esc(text)}</div>`;
+  }
+
+  function renderSprintTaskRichContent(task) {
+    const { blocks, attachments } = collectTaskImages(task);
+    if (blocks.length === 0 && attachments.length === 0) {
+      return `<p class="section-body-text" style="font-size:14px">${esc(task.summary || '暂无描述')}</p>`;
+    }
+
+    const parts = [];
+    for (let i = 0; i < blocks.length; i += 1) {
+      const blk = blocks[i];
+      if (!blk) continue;
+      if (blk.type === 'text') {
+        const html = formatRichTextBlockHtml(blk.text);
+        if (html) parts.push(html);
+      } else if (blk.type === 'image' && blk.url) {
+        const group = [blk];
+        while (blocks[i + 1]?.type === 'image' && blocks[i + 1]?.url) {
+          group.push(blocks[i + 1]);
+          i += 1;
+        }
+        if (group.length === 1) {
+          parts.push(`<div class="task-inline-pic-wrap">${renderTaskPicButton(group[0])}</div>`);
+        } else {
+          parts.push(`<div class="task-pic-gallery is-inline-group">${group.map((g) => renderTaskPicButton(g)).join('')}</div>`);
+        }
+      }
+    }
+
+    if (parts.length === 0 && task.summary) {
+      parts.push(`<div class="task-rich-text">${esc(task.summary)}</div>`);
+    }
+
+    if (attachments.length > 0) {
+      parts.push(`
+        <div class="task-attach-section">
+          <div class="task-attach-head">${ICON_PAPERCLIP}<span>附件截图（${attachments.length}）</span></div>
+          <div class="task-pic-gallery">
+            ${attachments.map((att) => renderTaskPicButton(att, { showCaption: true })).join('')}
+          </div>
+        </div>
+      `);
+    }
+
+    return `<div class="task-rich-content">${parts.join('')}</div>`;
+  }
+
+  function renderInboxOriginRichBody(task) {
+    const { allImages } = collectTaskImages(task);
+    const text = String(task.summary || '暂无描述').trim() || '暂无描述';
+    if (allImages.length === 0) {
+      return esc(text);
+    }
+    const primaryImages = allImages.slice(0, 2);
+    const extraImages = allImages.slice(2);
+    return `
+      <div class="drawer-origin-rich">
+        <div class="drawer-origin-text">${esc(text)}</div>
+        <div class="task-pic-gallery is-origin-compact${primaryImages.length === 1 ? ' is-single' : ''}">
+          ${primaryImages.map((img) => renderTaskPicButton(img)).join('')}
+        </div>
+        ${extraImages.length > 0 ? `
+          <details class="origin-more-pics">
+            <summary>查看其余 ${extraImages.length} 张截图</summary>
+            <div class="task-pic-gallery is-origin-compact" style="margin-top:8px">
+              ${extraImages.map((img) => renderTaskPicButton(img)).join('')}
+            </div>
+          </details>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  function openImageLightbox({ src, name = '卡片截图', triggerEl = null } = {}) {
+    if (!src || !els.imgLightboxBackdrop || !els.imgLightboxImg) return;
+    lastLightboxTrigger = triggerEl || null;
+    els.imgLightboxImg.src = src;
+    els.imgLightboxImg.alt = name;
+    if (els.imgLightboxCaption) {
+      els.imgLightboxCaption.textContent = `${name} · 点击图片外任意区域或按 Esc 关闭`;
+    }
+    els.imgLightboxBackdrop.hidden = false;
+    els.imgLightboxClose?.focus();
+  }
+
+  function closeImageLightbox({ restoreFocus = true } = {}) {
+    if (!els.imgLightboxBackdrop || els.imgLightboxBackdrop.hidden) return;
+    els.imgLightboxBackdrop.hidden = true;
+    if (els.imgLightboxImg) {
+      els.imgLightboxImg.removeAttribute('src');
+      els.imgLightboxImg.alt = '';
+    }
+    const prevTrigger = lastLightboxTrigger;
+    lastLightboxTrigger = null;
+    if (restoreFocus && prevTrigger && document.contains(prevTrigger)) {
+      prevTrigger.focus();
+    }
+  }
 
   function esc(str) {
     return String(str ?? '')
@@ -383,6 +1120,68 @@
     return data;
   }
 
+  const SEARCH_INPUT_IDS = new Set(['inboxSearchInput', 'dtSearchInput', 'boardSearch', 'archSearch']);
+
+  function isActiveSearchComposing() {
+    const el = state.imeComposingEl;
+    if (!el || !el.isConnected || document.activeElement !== el) {
+      state.imeComposing = false;
+      state.imeComposingEl = null;
+      return false;
+    }
+    return Boolean(state.imeComposing);
+  }
+
+  function bindComposingSearchInput(inputId, stateKey, rerenderFn) {
+    const el = document.getElementById(inputId);
+    if (!el) return;
+    let localComposing = false;
+    const applySearch = () => {
+      state[stateKey] = el.value;
+      state._pendingDetailRender = false;
+      const startPos = el.selectionStart;
+      const endPos = el.selectionEnd;
+      rerenderFn();
+      const next = document.getElementById(inputId);
+      if (next) {
+        next.focus();
+        try {
+          next.setSelectionRange(startPos, endPos);
+        } catch {
+          // ignore
+        }
+      }
+    };
+    el.addEventListener('compositionstart', () => {
+      localComposing = true;
+      state.imeComposing = true;
+      state.imeComposingEl = el;
+    });
+    el.addEventListener('compositionend', () => {
+      localComposing = false;
+      if (state.imeComposingEl === el) {
+        state.imeComposing = false;
+        state.imeComposingEl = null;
+      }
+      applySearch();
+    });
+    el.addEventListener('blur', () => {
+      localComposing = false;
+      if (state.imeComposingEl === el) {
+        state.imeComposing = false;
+        state.imeComposingEl = null;
+      }
+      if (state._pendingDetailRender) {
+        state._pendingDetailRender = false;
+        renderDetail();
+      }
+    });
+    el.addEventListener('input', (e) => {
+      if (e.isComposing || localComposing) return;
+      applySearch();
+    });
+  }
+
   async function loadState(preserveSelection = true, { fromEvent = false, forceSettingsRender = false } = {}) {
     const data = await api('/api/state');
     if (data.version) {
@@ -421,9 +1220,11 @@
     if (protectSettingsDraft) {
       updateMacSettingsRowsInPlace();
     } else if (!inDrawerEdit || state.nav !== 'inbox') {
-      renderDetail();
+      renderDetail({ fromBackground: fromEvent });
+    } else if (isActiveSearchComposing()) {
+      state._pendingDetailRender = true;
     } else {
-      renderInboxBoard();
+      renderDetail({ fromBackground: fromEvent });
     }
     if (state.drawerTaskId && !inDrawerEdit) {
       renderDrawer();
@@ -442,7 +1243,12 @@
           renderDetail();
         } else {
           const azCard = document.getElementById('azSettingsCard');
-          if (azCard && !azCard.contains(document.activeElement)) {
+          const hasAzInputFocus = Boolean(
+            azCard &&
+            azCard.contains(document.activeElement) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+          );
+          if (azCard && !hasAzInputFocus) {
             azCard.innerHTML = renderAzureSettingsCardInner();
             bindAzureSettingsCardActions();
           }
@@ -513,6 +1319,74 @@
     return levels
       .map((l) => `<option value="${esc(l.level)}" ${l.level === activeLevel ? 'selected' : ''}>${esc(l.label)}</option>`)
       .join('');
+  }
+
+  function isModelIdForEngine(engine, modelId) {
+    const id = String(modelId || '').trim();
+    if (!id) return false;
+    if (engine === 'codex') return !/^(?:gemini|claude)-/i.test(id);
+    if (engine === 'agy') return !/^(?:gpt-|o[134](?:-|$)|codex-)/i.test(id);
+    return true;
+  }
+
+  function inferFamilyAndLevelFromTask(engine, modelId, reasoningEffort) {
+    const cleanModel = String(modelId || '').trim();
+    if (!cleanModel || !isModelIdForEngine(engine, cleanModel)) {
+      return { familyId: '', level: '' };
+    }
+    const families = getEngineFamilies(engine);
+    for (const fam of families) {
+      const levels = Array.isArray(fam.levels) ? fam.levels : [];
+      if (engine === 'codex' && fam.id === cleanModel) {
+        const cleanEff = String(reasoningEffort || '').trim().toLowerCase();
+        const matchedLv = levels.find((l) => l.level === cleanEff);
+        return {
+          familyId: fam.id,
+          level: matchedLv ? matchedLv.level : (fam.defaultLevel || levels[0]?.level || ''),
+        };
+      }
+      const byModel = levels.find((l) => l.modelId === cleanModel);
+      if (byModel) {
+        return { familyId: fam.id, level: byModel.level };
+      }
+    }
+    return { familyId: '', level: '' };
+  }
+
+  function getTaskEffectiveSelection(task) {
+    const engine = state.engineDrafts[task.id] || task.engine || state.config?.defaultEngine || 'agy';
+    const cleanEng = engine === 'codex' ? 'codex' : 'agy';
+    let familyId = state.modelFamilyDrafts[task.id];
+    let level = state.modelLevelDrafts[task.id];
+    if (familyId === undefined) {
+      if (!state.engineDrafts[task.id] || state.engineDrafts[task.id] === task.engine) {
+        const inferred = inferFamilyAndLevelFromTask(cleanEng, task.model, task.reasoningEffort);
+        familyId = inferred.familyId;
+        if (level === undefined) level = inferred.level;
+      } else {
+        familyId = '';
+        level = '';
+      }
+    }
+    const resolved = resolveSelectedModelPayload(cleanEng, familyId || '', level || '');
+    let effectiveModel = resolved.model;
+    let effectiveEffort = resolved.reasoningEffort;
+    if (
+      !effectiveModel &&
+      state.modelFamilyDrafts[task.id] === undefined &&
+      (!state.engineDrafts[task.id] || state.engineDrafts[task.id] === task.engine) &&
+      isModelIdForEngine(cleanEng, task.model)
+    ) {
+      effectiveModel = task.model || '';
+      effectiveEffort = task.reasoningEffort || '';
+    }
+    return {
+      engine: cleanEng,
+      familyId: familyId || '',
+      level: level || '',
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort,
+    };
   }
 
   function resolveSelectedModelPayload(engine, familyId = '', level = '') {
@@ -640,9 +1514,9 @@
     if (engineSelect) {
       engineSelect.onchange = () => {
         const nextEng = engineSelect.value === 'codex' ? 'codex' : 'agy';
-        task.engine = nextEng;
-        delete state.modelFamilyDrafts[task.id];
-        delete state.modelLevelDrafts[task.id];
+        state.engineDrafts[task.id] = nextEng;
+        state.modelFamilyDrafts[task.id] = '';
+        state.modelLevelDrafts[task.id] = '';
         delete state.modelDrafts[task.id];
         if (familySelect) {
           familySelect.innerHTML = renderModelFamilyOptions(nextEng, '');
@@ -652,10 +1526,13 @@
     }
     if (familySelect) {
       familySelect.onchange = () => {
-        const curEng = engineSelect?.value === 'codex' ? 'codex' : (task.engine === 'codex' ? 'codex' : 'agy');
+        const curEng = engineSelect?.value === 'codex'
+          ? 'codex'
+          : ((state.engineDrafts[task.id] || task.engine || state.config?.defaultEngine) === 'codex' ? 'codex' : 'agy');
         const famId = familySelect.value;
+        state.engineDrafts[task.id] = curEng;
         state.modelFamilyDrafts[task.id] = famId;
-        delete state.modelLevelDrafts[task.id];
+        state.modelLevelDrafts[task.id] = '';
         syncLevelControl(curEng, famId, '');
         if (levelSelect) {
           state.modelLevelDrafts[task.id] = levelSelect.value;
@@ -671,14 +1548,20 @@
     const repoSelect = q('#repoSelect');
     if (repoSelect) {
       repoSelect.onchange = async () => {
-        task.repoId = repoSelect.value;
+        const prevRepoId = task.repoId;
+        const nextRepoId = repoSelect.value;
+        task.repoId = nextRepoId;
         try {
           await api(`/api/tasks/${encodeURIComponent(task.id)}/repo`, {
             method: 'POST',
-            body: JSON.stringify({ repoId: repoSelect.value }),
+            body: JSON.stringify({ repoId: nextRepoId }),
           });
-          if (state.nav === 'inbox') renderInboxBoard();
+          delete state.planDrafts[task.id];
+          delete state.planDraftVersions[task.id];
+          await loadState(true);
         } catch (err) {
+          task.repoId = prevRepoId;
+          repoSelect.value = prevRepoId;
           toast(err.message, 'error');
         }
       };
@@ -717,6 +1600,24 @@
         ? [...state.planDrafts[task.id]]
         : (Array.isArray(task.plan) ? [...task.plan] : []);
 
+      const editFirstBtn = q('#editFirstStepBtn');
+      if (editFirstBtn) {
+        editFirstBtn.onclick = () => {
+          state.editingPlanKey = `${task.id}:0`;
+          if (!Array.isArray(state.planDrafts[task.id])) {
+            state.planDrafts[task.id] = getCurrentPlan();
+            state.planDraftVersions[task.id] = task.planVersion || 1;
+          }
+          onReRender?.();
+          const input = root.querySelector('.plan-edit-input[data-plan-idx="0"]');
+          if (input) {
+            autoSizeTextarea(input);
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+          }
+        };
+      }
+
       // 阅读态点击某一步切入编辑态
       planEditor.querySelectorAll('[data-plan-edit]').forEach((viewEl) => {
         viewEl.onclick = () => {
@@ -724,6 +1625,7 @@
           state.editingPlanKey = `${task.id}:${idx}`;
           if (!Array.isArray(state.planDrafts[task.id])) {
             state.planDrafts[task.id] = getCurrentPlan();
+            state.planDraftVersions[task.id] = task.planVersion || 1;
           }
           onReRender?.();
           const input = root.querySelector(`.plan-edit-input[data-plan-idx="${idx}"]`);
@@ -735,7 +1637,7 @@
         };
       });
 
-      // 编辑态输入、失焦自动保存并切回阅读态
+      // 编辑态输入、失焦自动保存并切回阅读态（不打断抽屉内其他按钮点击或新聚焦输入框）
       planEditor.querySelectorAll('.plan-edit-input').forEach((ta) => {
         autoSizeTextarea(ta);
         const idx = Number(ta.dataset.planIdx);
@@ -744,6 +1646,7 @@
           const steps = getCurrentPlan();
           steps[idx] = ta.value;
           state.planDrafts[task.id] = steps;
+          state.planDraftVersions[task.id] = task.planVersion || 1;
         });
         ta.addEventListener('keydown', (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -756,11 +1659,29 @@
           const steps = getCurrentPlan();
           steps[idx] = ta.value;
           state.planDrafts[task.id] = steps;
+          state.planDraftVersions[task.id] = task.planVersion || 1;
           if (state.editingPlanKey === `${task.id}:${idx}`) {
             state.editingPlanKey = null;
           }
+          if (
+            nextEl &&
+            (nextEl.closest('#developBtn') || nextEl.closest('#analyzeBtn') || nextEl.closest('[data-plan-del]'))
+          ) {
+            return;
+          }
+          const movedToInteractiveInDrawer = Boolean(
+            nextEl &&
+            els.drawerPanel?.contains(nextEl) &&
+            nextEl.closest('button, summary, a, input, textarea, select, [data-plan-edit]')
+          );
           await persistPlanDraft(steps);
-          if (!nextEl || !nextEl.closest('[data-plan-del]')) {
+          const activeNow = document.activeElement;
+          const hasActiveDrawerField = Boolean(
+            activeNow &&
+            els.drawerPanel?.contains(activeNow) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeNow.tagName)
+          );
+          if (!movedToInteractiveInDrawer && !hasActiveDrawerField && !state.editingPlanKey) {
             onReRender?.();
           }
         });
@@ -803,12 +1724,18 @@
       if (state.pendingAction) return;
       state.pendingAction = true;
       try {
-        const chosenEngine = q('#engineSelect')?.value || task.engine || 'agy';
-        const chosenFam = q('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
-        const chosenLv = q('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
-        const { model: chosenModel, reasoningEffort } = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+        const effSel = getTaskEffectiveSelection(task);
+        const chosenEngine = q('#engineSelect')?.value || effSel.engine;
+        const chosenFam = q('#modelFamilySelect')?.value ?? effSel.familyId;
+        const chosenLv = q('#modelLevelSelect')?.value ?? effSel.level;
+        const resolved = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+        const chosenModel = resolved.model || (chosenEngine === effSel.engine ? effSel.model : '');
+        const reasoningEffort = resolved.reasoningEffort || (chosenEngine === effSel.engine && !chosenFam ? effSel.reasoningEffort : '');
         const chosenRepo = q('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId;
-        const note = state.constraintDrafts[task.id] ?? task.constraintNote ?? '';
+        const composerText = q('#convInlineInput')?.value?.trim() || state.convInputDrafts[task.id]?.trim() || '';
+        const note = mode === 'analyze' && composerText
+          ? composerText
+          : (state.constraintDrafts[task.id] ?? task.constraintNote ?? '');
         const latestPlan = Array.isArray(state.planDrafts[task.id])
           ? state.planDrafts[task.id].map((s) => String(s || '').trim()).filter(Boolean)
           : (task.plan || []);
@@ -832,6 +1759,12 @@
           body: JSON.stringify(payload),
         });
         delete state.planDrafts[task.id];
+        delete state.planDraftVersions[task.id];
+        delete state.engineDrafts[task.id];
+        if (mode === 'analyze') {
+          delete state.convInputDrafts[task.id];
+          delete state.convCacheByTask[task.id];
+        }
         if (r.queued) {
           toast(`当前并发已满，已加入排队（第 ${r.queuePosition || 1} 位），前序完成后自动启动`);
         } else {
@@ -875,6 +1808,13 @@
     const correctBtn = q('#correctBtn');
     if (correctBtn) {
       correctBtn.onclick = () => {
+        if (inDrawer && state.drawerMode === 'inbox') {
+          state.drawerTabByTask[task.id] = 'chat';
+          onReRender?.();
+          const inpNow = document.getElementById('convInlineInput');
+          if (inpNow && !inpNow.disabled) inpNow.focus();
+          return;
+        }
         const chosenEngine = q('#engineSelect')?.value || task.engine || 'agy';
         const chosenFam = q('#modelFamilySelect')?.value ?? state.modelFamilyDrafts[task.id] ?? '';
         const chosenLv = q('#modelLevelSelect')?.value ?? state.modelLevelDrafts[task.id] ?? '';
@@ -1016,97 +1956,93 @@
 
     const cardHtml = (t, colKey) => {
       const isAz = t.source === 'azure';
+      const laneClass = colKey === 'running' ? 'is-lane-running' : (colKey === 'done' ? 'is-lane-done' : 'is-lane-todo');
       const srcClass = isAz ? 'is-azure' : 'is-dingtalk';
       const selectedClass = state.drawerTaskId === t.id && state.drawerMode === 'inbox' ? 'is-selected' : '';
-      const srcBadge = `<span class="src-badge ${isAz ? 'azure' : 'dingtalk'}">${isAz ? `迭代 · ${esc(t.shortType || 'Task')}` : '钉钉'}</span>`;
+      const azSubType = t.shortType || 'Task';
+      const srcBadge = isAz
+        ? `<span class="src-badge ${azSubType === 'Bug' ? 'azure-bug' : 'azure'}">迭代 · ${esc(azSubType)}</span>`
+        : `<span class="src-badge dingtalk">${ICON_DING_PLANE}<span>钉钉</span></span>`;
       const person = t.assignee || t.submitter || '未知';
       const repoName = getRepoName(t.repoId, t);
-      const analysis = t.analysis || t.investigation;
 
-      let midHtml = '';
-      let footLeft = '';
-      let footActions = '';
+      let rightChip = '';
+      let extraBodyHtml = '';
+      let footRightHtml = `<time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>`;
 
       if (colKey === 'todo') {
         if (t.highRisk) {
-          midHtml = `<span class="kanban-status-pill is-failed"><span class="status-dot dot-red"></span>高风险拦截</span>`;
-          footLeft = '仅支持人工处理';
-          footActions = `<button class="kanban-btn" data-card-finish="${esc(t.id)}" type="button">结束</button>`;
+          rightChip = `<span class="kanban-state-chip is-danger">高风险拦截</span>`;
+          footRightHtml = `<button class="kanban-btn" data-card-finish="${esc(t.id)}" type="button">结束</button>`;
         } else {
-          footLeft = relTime(t.updatedAt);
-          footActions = `<button class="kanban-btn primary" data-card-analyze="${esc(t.id)}" type="button">▷ 启动 AI</button>`;
+          rightChip = `<span class="kanban-state-chip is-todo">待分析</span>`;
+          footRightHtml = `
+            <time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>
+            <button class="kanban-btn primary is-compact-btn" data-card-analyze="${esc(t.id)}" type="button">启动 AI</button>
+          `;
         }
       } else if (colKey === 'running') {
         if (t.status === 'queued') {
-          midHtml = `<span class="kanban-status-pill is-running" data-stage-id="${esc(t.id)}"><span class="status-dot dot-indigo"></span>${esc(t.runStage || '排队等待中…')}</span>`;
-          footLeft = `${esc((t.engine || 'agy').toUpperCase())}${t.model ? ` · ${esc(t.model)}` : ''}`;
-          footActions = `<button class="kanban-btn" data-card-stop="${esc(t.id)}" type="button">取消排队</button>`;
+          rightChip = `<span class="kanban-state-chip is-running" data-stage-id="${esc(t.id)}">${esc(t.runStage || '排队中')}</span>`;
+          footRightHtml = `<button class="kanban-btn is-compact-btn" data-card-stop="${esc(t.id)}" type="button">取消排队</button>`;
         } else if (t.status === 'running') {
           const startedIso = getRunningStartIso(t);
-          midHtml = `<span class="kanban-status-pill is-running" data-stage-id="${esc(t.id)}"><span class="status-dot dot-indigo"></span>${esc(t.runStage || 'AI 执行中…')}</span>`;
-          footLeft = `<span data-elapsed-since="${esc(startedIso || '')}">${formatElapsed(startedIso)}</span>`;
-          footActions = `<button class="kanban-btn danger" data-card-stop="${esc(t.id)}" type="button">中止</button>`;
-        } else {
-          // failed：极简错误展示，不渲染多步伪进度，也不放查看日志
-          midHtml = `<span class="kanban-status-pill is-failed"><span class="status-dot dot-red"></span>执行失败</span>
-            ${t.lastError ? `<div class="kanban-error-line">${esc(t.lastError)}</div>` : ''}`;
-          footLeft = relTime(t.updatedAt);
-          footActions = `
-            <button class="kanban-btn" data-card-open="${esc(t.id)}" type="button">查看详情</button>
-            <button class="kanban-btn primary" data-card-analyze="${esc(t.id)}" type="button">↻ 重新执行</button>
+          const shortStage = String(t.runStage || '正在分析代码').replace(/…|\.\.\.$/g, '');
+          rightChip = `<span class="kanban-state-chip is-running" data-stage-id="${esc(t.id)}">${esc(shortStage)}</span>`;
+          footRightHtml = `
+            <span class="kanban-card-time" data-elapsed-since="${esc(startedIso || '')}">${formatElapsed(startedIso)}</span>
+            <button class="kanban-btn danger is-compact-btn" data-card-stop="${esc(t.id)}" type="button">中止</button>
           `;
+        } else {
+          rightChip = `<span class="kanban-state-chip is-danger">执行失败</span>`;
+          if (t.lastError) {
+            extraBodyHtml = `<div class="kanban-error-line">${esc(t.lastError)}</div>`;
+          }
+          footRightHtml = `<button class="kanban-btn primary is-compact-btn" data-card-analyze="${esc(t.id)}" type="button">重试</button>`;
         }
+      } else if (t.status === 'pending_review' && t.pr) {
+        rightChip = `<span class="kanban-state-chip is-done">${esc(t.pr.testSummary?.includes('通过') ? '单测通过' : '待审')} · PR #${esc(t.pr.number)}</span>`;
+        footRightHtml = `
+          <time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>
+          <button class="kanban-btn primary is-compact-btn" data-card-finish="${esc(t.id)}" data-finish-reason="确认完成" type="button">验收</button>
+        `;
       } else {
-        // 已完成（plan_ready / pending_review）
-        if (t.status === 'pending_review' && t.pr) {
-          midHtml = `<span class="kanban-status-pill is-done"><span class="status-dot dot-green"></span>${esc(t.pr.testSummary || '单测通过')} · PR #${esc(t.pr.number)}</span>`;
-          footLeft = esc(t.pr.branch || '');
-          footActions = `
-            <button class="kanban-btn" data-card-correct="${esc(t.id)}" type="button">纠正 AI</button>
-            <button class="kanban-btn primary" data-card-finish="${esc(t.id)}" data-finish-reason="确认完成" type="button">验收并归档</button>
-          `;
-        } else {
-          midHtml = `<span class="kanban-status-pill is-done"><span class="status-dot dot-green"></span>分析方案已生成</span>
-            ${analysis?.headline ? `<div class="kanban-headline-preview"><div class="kanban-headline-preview-text">${esc(analysis.headline)}</div></div>` : ''}`;
-          footLeft = t.planVersion > 0 ? `方案 v${t.planVersion}` : relTime(t.updatedAt);
-          footActions = `
-            <button class="kanban-btn" data-card-open="${esc(t.id)}" type="button">查看方案</button>
-            <button class="kanban-btn" data-card-finish="${esc(t.id)}" data-finish-reason="已结束" type="button">归档</button>
-          `;
-        }
+        rightChip = `<span class="kanban-state-chip is-plan">待确认方案${t.planVersion > 1 ? ` v${t.planVersion}` : ''}</span>`;
+        footRightHtml = `
+          <time class="kanban-card-time">${esc(formatShortClock(t.updatedAt) || relTime(t.updatedAt))}</time>
+          ${!t.highRisk ? `<button class="kanban-btn is-compact-btn" data-card-correct="${esc(t.id)}" type="button">纠正</button>` : ''}
+          <button class="kanban-btn primary is-compact-btn" data-card-open="${esc(t.id)}" type="button">查看方案</button>
+        `;
       }
 
       if (t.externalNotice) {
-        midHtml += `<div class="correction-note" style="margin-top:8px;font-size:12px;line-height:1.45">${esc(t.externalNotice)}</div>`;
+        extraBodyHtml += `<div class="correction-note" style="margin-top:4px;padding:6px 9px;font-size:11.5px;line-height:1.4">${esc(t.externalNotice)}</div>`;
       }
 
       return `
-        <div class="kanban-card ${srcClass} ${selectedClass}" data-inbox-card="${esc(t.id)}" role="button" tabindex="0">
+        <div class="kanban-card ${srcClass} ${laneClass} ${selectedClass}" data-inbox-card="${esc(t.id)}" role="button" tabindex="0">
           <div class="kanban-card-top">
-            <div class="kanban-card-top-left">
-              ${srcBadge}
-              <span class="kanban-card-id">${esc(t.id)}</span>
-            </div>
-            ${t.status === 'running' || t.status === 'queued' ? `<span class="status-dot dot-indigo" title="${t.status === 'queued' ? '排队中' : '后台执行中'}"></span>` : ''}
+            <div class="kanban-card-top-left">${srcBadge}</div>
+            ${rightChip}
           </div>
           <div class="kanban-card-title">${esc(t.title)}</div>
-          <div class="kanban-card-meta">
-            <span>${isAz ? '负责人' : '提交人'}：${esc(person)}</span>
-            ${repoName ? `<span class="kanban-repo-tag">${esc(repoName)}</span>` : '<span class="kanban-repo-tag" style="color:var(--text-subtle)">未选项目</span>'}
+          <div class="kanban-card-repo-row">
+            <span class="kanban-repo-inline">${ICON_FOLDER_MINI}<span>${esc(repoName || '未选项目')}</span></span>
+            <span class="kanban-card-id">${esc(t.id)}</span>
           </div>
-          ${midHtml}
+          ${extraBodyHtml}
           <div class="kanban-card-foot">
-            <div class="kanban-foot-left">${footLeft}</div>
-            <div class="kanban-foot-actions">${footActions}</div>
+            <div class="kanban-foot-left">${renderPersonBadge(person, { compact: true })}</div>
+            <div class="kanban-foot-actions">${footRightHtml}</div>
           </div>
         </div>
       `;
     };
 
-    const colHtml = (title, dotCls, items, colKey, emptyText) => `
+    const colHtml = (title, dotColor, items, colKey, emptyText) => `
       <section class="kanban-col" data-kanban-col="${colKey}">
         <div class="kanban-col-head">
-          <span class="kanban-col-title"><span class="status-dot ${dotCls}"></span>${title}</span>
+          <span class="kanban-col-title"><span class="col-color-dot" style="background:${dotColor}"></span>${title}</span>
           <span class="kanban-col-count">${items.length}</span>
         </div>
         <div class="kanban-col-body">
@@ -1117,50 +2053,36 @@
 
     els.detailPane.innerHTML = `
       <div class="inbox-board-page">
-        <header class="inbox-board-header">
-          <div class="inbox-header-left">
-            <h1 class="inbox-header-title">任务看板</h1>
-            <span class="inbox-header-sep">|</span>
-            <span class="inbox-header-sub">DevDesk AI</span>
+        <header class="unified-top-header">
+          <div class="unified-header-left">
+            <h1 class="unified-page-title">待办</h1>
+            <div class="inbox-source-seg" id="inboxSourceSeg">
+              <button type="button" data-isrc="all" class="${state.inboxSource === 'all' ? 'active' : ''}">全部 ${allInbox.length}</button>
+              <button type="button" data-isrc="dingtalk" class="${state.inboxSource === 'dingtalk' ? 'active' : ''}">钉钉 ${dtCount}</button>
+              <button type="button" data-isrc="azure" class="${state.inboxSource === 'azure' ? 'active' : ''}">迭代 ${azCount}</button>
+            </div>
           </div>
-          <div class="inbox-header-right">
-            <span class="sync-pill"><span class="status-dot ${syncDot}"></span>${esc(syncText)}</span>
-            <button class="archive-jump-btn" id="jumpArchiveBtn" type="button">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="4" width="20" height="5" rx="1"></rect>
-                <path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"></path>
-                <line x1="10" y1="13" x2="14" y2="13"></line>
-              </svg>
-              归档记录
-            </button>
-          </div>
-        </header>
-
-        <div class="inbox-toolbar">
-          <div class="inbox-source-seg" id="inboxSourceSeg">
-            <button type="button" data-isrc="all" class="${state.inboxSource === 'all' ? 'active' : ''}">全部 ${allInbox.length}</button>
-            <button type="button" data-isrc="dingtalk" class="${state.inboxSource === 'dingtalk' ? 'active' : ''}"><span class="seg-dot dingtalk"></span>钉钉 ${dtCount}</button>
-            <button type="button" data-isrc="azure" class="${state.inboxSource === 'azure' ? 'active' : ''}"><span class="seg-dot azure"></span>迭代 ${azCount}</button>
-          </div>
-          <div class="inbox-filter-right">
+          <div class="unified-header-right">
             <div class="inbox-search-box">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="11" cy="11" r="8"></circle>
                 <path d="m21 21-4.3-4.3"></path>
               </svg>
-              <input id="inboxSearchInput" type="text" value="${esc(state.inboxSearch)}" placeholder="搜索任务标题、编号或负责人..." autocomplete="off" />
+              <input id="inboxSearchInput" type="text" value="${esc(state.inboxSearch)}" placeholder="搜索任务标题或编号..." autocomplete="off" />
             </div>
             <select class="board-select" id="inboxRepoSelect" aria-label="按项目筛选">
               <option value="all">全部项目</option>
               ${repos.map((r) => `<option value="${esc(r.id)}" ${state.inboxRepo === r.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('')}
             </select>
+            <span class="sync-pill"><span class="status-dot ${syncDot}"></span>${esc(syncText)}</span>
+            <button class="archive-jump-btn" id="jumpArchiveBtn" type="button" title="查看归档记录">归档</button>
           </div>
-        </div>
+        </header>
 
         <div class="inbox-kanban">
-          ${colHtml('待开始', 'dot-gray', colTodo, 'todo', '没有待启动的任务')}
-          ${colHtml('执行中', 'dot-indigo', colRunning, 'running', '当前没有执行中或失败的任务')}
-          ${colHtml('已完成', 'dot-green', colDone, 'done', '还没有已出方案或待审 PR 的任务')}
+          ${colHtml('待处理', '#5962ee', colTodo, 'todo', '没有待启动的任务')}
+          ${colHtml('执行中', '#359ef5', colRunning, 'running', '当前没有执行中或失败的任务')}
+          ${colHtml('已完成', '#16bb90', colDone, 'done', '还没有已出方案或待审 PR 的任务')}
         </div>
       </div>
     `;
@@ -1185,21 +2107,7 @@
       renderInboxBoard();
     };
 
-    const searchEl = document.getElementById('inboxSearchInput');
-    searchEl.addEventListener('input', () => {
-      state.inboxSearch = searchEl.value;
-      const pos = searchEl.selectionStart;
-      renderInboxBoard();
-      const next = document.getElementById('inboxSearchInput');
-      if (next) {
-        next.focus();
-        try {
-          next.setSelectionRange(pos, pos);
-        } catch {
-          // ignore
-        }
-      }
-    });
+    bindComposingSearchInput('inboxSearchInput', 'inboxSearch', renderInboxBoard);
 
     // 点击卡片打开右侧抽屉
     els.detailPane.querySelectorAll('[data-inbox-card]').forEach((card) => {
@@ -1232,17 +2140,19 @@
           return;
         }
         const targetRepoId = resolveTaskRepo(tk)?.id || tk.repoId;
+        const effSel = getTaskEffectiveSelection(tk);
         try {
           const r = await api(`/api/tasks/${encodeURIComponent(id)}/authorize`, {
             method: 'POST',
             body: JSON.stringify({
               mode: 'analyze',
-              engine: tk.engine || state.config?.defaultEngine || 'agy',
-              model: tk.model || '',
-              reasoningEffort: tk.reasoningEffort || '',
+              engine: effSel.engine,
+              model: effSel.model || '',
+              reasoningEffort: effSel.reasoningEffort || '',
               repoId: targetRepoId,
             }),
           });
+          delete state.engineDrafts[id];
           toast(r.queued ? `当前并发已满，已加入排队（第 ${r.queuePosition || 1} 位）` : '已启动 AI 只读查代码并拟定方案');
           await loadState(true);
         } catch (err) {
@@ -1267,8 +2177,14 @@
     els.detailPane.querySelectorAll('[data-card-correct]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const tk = state.tasks.find((x) => x.id === btn.dataset.cardCorrect);
-        if (tk) openCorrectModal(tk);
+        const id = btn.dataset.cardCorrect;
+        const tk = state.tasks.find((x) => x.id === id);
+        if (tk) {
+          state.drawerTabByTask[id] = 'chat';
+          openDrawer(id, 'inbox');
+          const inpNow = document.getElementById('convInlineInput');
+          if (inpNow && !inpNow.disabled) inpNow.focus();
+        }
       });
     });
 
@@ -1294,14 +2210,18 @@
 
   // ============ 右侧滑出抽屉（待办任务完整三层抽屉 & 迭代卡片抽屉） ============
   function closeDrawer() {
+    closeImageLightbox({ restoreFocus: false });
     state.drawerTaskId = null;
     state.drawerMode = null;
     state.editingPlanKey = null;
     state._lastDrawerStatus = null;
+    state._drawerScrollKey = '';
     els.drawerBackdrop.hidden = true;
     els.drawerPanel.classList.remove('drawer-wide');
     els.drawerPanel.innerHTML = '';
-    els.detailPane.querySelectorAll('.kanban-card.is-selected, .dt-row.is-selected').forEach((c) => c.classList.remove('is-selected'));
+    els.detailPane
+      .querySelectorAll('.kanban-card.is-selected, .dt-row.is-selected, .az-card.is-selected, .swim-pbi-cell.is-selected')
+      .forEach((c) => c.classList.remove('is-selected'));
   }
 
   function openDrawer(taskId, mode = 'sprint') {
@@ -1319,6 +2239,10 @@
       els.detailPane.querySelectorAll('.dt-row').forEach((r) => {
         r.classList.toggle('is-selected', r.dataset.dtRow === taskId && mode === 'dingtalk');
       });
+    } else if (state.nav === 'sprint') {
+      els.detailPane.querySelectorAll('[data-drawer-id]').forEach((el) => {
+        el.classList.toggle('is-selected', el.dataset.drawerId === taskId);
+      });
     }
   }
 
@@ -1326,47 +2250,49 @@
     els.drawerPanel.classList.add('drawer-wide');
     const st = statusInfo(task);
     const isAz = task.source === 'azure';
-    const personLabel = isAz ? '负责人' : '提交人';
     const person = task.assignee || task.submitter || '未知';
-    const engineVal = task.engine || state.config?.defaultEngine || 'agy';
-    const draftNote = state.constraintDrafts[task.id] ?? task.constraintNote ?? '';
-    const analysis = task.analysis || task.investigation;
-    const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
-    const isResultReady = task.status === 'plan_ready' || task.status === 'pending_review';
-    const originOpen = !isResultReady;
+    const effSel = getTaskEffectiveSelection(task);
+    const engineVal = effSel.engine;
+    const isBusy = task.status === 'running' || task.status === 'queued';
+    const hasExistingResult = Boolean(task.analysisReady || (task.status === 'pending_review' && task.pr));
+    const isStarterStage = !hasExistingResult && !(task.conversationCount > 0) && !isBusy;
 
-    // 顶部一体化任务卡片：标题 + 元信息条 + 可展开的原始需求（融在卡片内）
-    let tier1Html = `
-      <div class="drawer-task-card">
-        <div class="drawer-task-card-main">
-          <h2 class="drawer-hero-title">${esc(task.title)}</h2>
-          <div class="drawer-meta-bar">
-            <span>${personLabel}：<strong>${esc(person)}</strong></span>
-            ${task.parentTitle ? `<span>所属 PBI：<strong>${esc(task.parentTitle)}</strong></span>` : ''}
-            <span style="display:inline-flex;align-items:center;gap:4px">项目：${renderRepoPicker(task) || '<strong>未配置仓库</strong>'}</span>
-          </div>
-        </div>
-        <details class="drawer-origin-inline" ${originOpen ? 'open' : ''}>
-          <summary>
-            <span class="drawer-origin-toggle-label"><span class="origin-caret">▸</span>原始需求</span>
-            <button class="diff-toggle" id="copySummaryBtn" type="button">复制</button>
-          </summary>
-          <div class="drawer-origin-body">${esc(task.summary || '暂无描述')}</div>
-        </details>
-      </div>
-    `;
+    void ensureTaskConversationLoaded(task);
 
+    const stageBucket = isStarterStage ? 'start' : 'active';
+    const originStateKey = `${task.id}:${stageBucket}`;
+    const originOpen = state.originOpenByTask[originStateKey] !== undefined
+      ? Boolean(state.originOpenByTask[originStateKey])
+      : isStarterStage;
+    const { allImages: originImages } = collectTaskImages(task);
+    const originImgBadge = originImages.length > 0
+      ? `<span class="chat-origin-pic-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/></svg>${originImages.length} 张截图</span>`
+      : '';
+
+    const azSubType = task.shortType || 'Task';
+    const srcChipHtml = isAz
+      ? `<span class="src-badge ${azSubType === 'Bug' ? 'azure-bug' : 'azure'}">迭代 · ${esc(azSubType)}</span>`
+      : `<span class="src-badge dingtalk">${ICON_DING_PLANE}<span>钉钉</span></span>`;
+
+    const headChipCls = task.status === 'pending_review'
+      ? 'is-done'
+      : (task.status === 'failed' || task.highRisk ? 'is-danger' : (task.status === 'plan_ready' ? 'is-plan' : (isBusy ? 'is-running' : 'is-todo')));
+    const issueIconHtml = isAz && azSubType === 'Bug'
+      ? `<svg class="chat-issue-ico is-bug" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="9" width="10" height="10" rx="5"/><path d="M9 9V7a3 3 0 0 1 6 0v2M4 13h3m10 0h3M5 7l2.5 2.5M19 7l-2.5 2.5M5 19l2.5-2.5M19 19l-2.5-2.5"/></svg>`
+      : (isAz
+        ? `<svg class="chat-issue-ico is-task" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.2 2.5 2.6 4.8-5.2"/></svg>`
+        : ICON_DING_PLANE);
+
+    let statusAlertHtml = '';
     if (task.highRisk) {
-      tier1Html += `<div class="risk-banner" style="margin-bottom:16px">安全红线拦截：命中敏感操作（${esc((task.riskReasons || []).join('、'))}）。系统禁止 AI 自动执行或改库，请人工处理后点「结束」归档。</div>`;
+      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:12px">安全红线拦截：命中敏感操作（${esc((task.riskReasons || []).join('、'))}）。系统禁止 AI 自动执行或改库，请人工处理后点「结束」归档。</div>`;
     }
-
     if (task.externalNotice && task.status !== 'archived') {
-      tier1Html += `<div class="risk-banner" style="margin-bottom:16px">${esc(task.externalNotice)}</div>`;
+      statusAlertHtml += `<div class="risk-banner" style="margin-bottom:12px">${esc(task.externalNotice)}</div>`;
     }
-
     if (task.status === 'running') {
       const startedIso = getRunningStartIso(task);
-      tier1Html += `
+      statusAlertHtml += `
         <div class="live-stage-bar" id="liveStageBar">
           <span class="status-dot dot-indigo"></span>
           <span>${esc(task.runStage || `${engineVal.toUpperCase()} 执行中…`)}</span>
@@ -1374,7 +2300,7 @@
         </div>
       `;
     } else if (task.status === 'queued') {
-      tier1Html += `
+      statusAlertHtml += `
         <div class="live-stage-bar" id="liveStageBar">
           <span class="status-dot dot-indigo"></span>
           <span>${esc(task.runStage || '排队等待中…')}</span>
@@ -1386,202 +2312,302 @@
       const showRetainedHint = Boolean(
         task.failedWorktreePath && !(task.lastError || '').includes(task.failedWorktreePath)
       );
-      tier1Html += `
-        <div class="risk-banner" style="margin-bottom:16px">
+      statusAlertHtml += `
+        <div class="risk-banner" style="margin-bottom:12px">
           ${mainMsg ? `<div>${esc(mainMsg)}</div>` : ''}
           ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止或归档时自动清理）</div>` : ''}
         </div>
       `;
-    } else if (task.status === 'pending_review' && task.pr) {
-      const pr = task.pr;
-      tier1Html += `
-        <div class="pr-card" style="margin-bottom:18px">
-          <div class="pr-card-top">
-            <div class="pr-card-left">
-              <span class="pr-num"><span class="status-dot dot-green"></span>PR #${esc(pr.number)} · ${esc(pr.status || 'Open')}</span>
-              <span class="branch-code">${esc(pr.branch)} → ${esc(pr.baseBranch || 'main')}</span>
-            </div>
-            <div class="pr-card-actions">
-              <button class="btn btn-secondary btn-sm" id="copyBranchBtn" type="button">复制分支</button>
-              ${pr.url ? `<a class="btn btn-secondary btn-sm" href="${esc(pr.url)}" target="_blank" rel="noreferrer" style="text-decoration:none">打开 PR ↗</a>` : ''}
-            </div>
-          </div>
-          <div class="pr-card-bottom">
-            <span>改动 ${esc(pr.filesChanged)} 个文件 (+${esc(pr.insertions)} / -${esc(pr.deletions)})</span>
-            <span>${esc(pr.testSummary || '测试完成')}</span>
-            <span>${pr.isSimulated ? '本地沙箱演练 PR' : '已推送 Azure PR'}</span>
-          </div>
-        </div>
-      `;
     }
 
-    // 第二层：一体化「AI 核心结论 + 建议方案」主卡片 + 代码位置 + 回复草稿
-    let tier2Html = '';
-    if (task.status === 'plan_ready' && analysis) {
-      const currentPlan = Array.isArray(state.planDrafts[task.id])
-        ? state.planDrafts[task.id]
-        : (Array.isArray(task.plan) ? [...task.plan] : []);
-      const planAtLimit = currentPlan.length >= MAX_PLAN_STEPS;
-      tier2Html += `
-        <div class="ai-proposal-card" id="planEditor">
-          <div class="ai-proposal-conclusion">
-            <div class="ai-proposal-conclusion-head">
-              <div class="plan-card-title-wrap">
-                <span class="ai-proposal-badge">AI 核心结论</span>
-                ${task.planVersion > 0 ? `<span class="plan-version-pill">v${task.planVersion}</span>` : ''}
-              </div>
-              <span class="plan-card-tip"><span id="planSaveHint"></span>点任意步骤可直接改</span>
-            </div>
-            <div class="ai-proposal-conclusion-text">${formatRichInline(analysis.headline)}</div>
-          </div>
-          <div class="ai-proposal-steps">
-            <div class="ai-proposal-steps-label">建议执行步骤</div>
-            <div class="plan-step-list">
-              ${currentPlan.map((step, idx) => {
-                const isEditing = state.editingPlanKey === `${task.id}:${idx}`;
-                return `
-                  <div class="plan-step-card ${isEditing ? 'is-editing' : ''}" data-plan-row="${idx}">
-                    <span class="plan-step-badge">${idx + 1}</span>
-                    ${isEditing
-                      ? `<textarea class="plan-edit-input" data-plan-idx="${idx}" rows="1" placeholder="输入步骤内容...">${esc(step)}</textarea>`
-                      : `<div class="plan-step-view" data-plan-edit="${idx}" title="点击修改此步骤">${formatPlanStepHtml(step)}</div>`}
-                    <button class="plan-del-btn" data-plan-del="${idx}" type="button" title="删除此步骤">×</button>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-            <button class="plan-add-btn" id="addPlanStepBtn" type="button" ${planAtLimit ? 'disabled' : ''}>${planAtLimit ? `已达 ${MAX_PLAN_STEPS} 步上限` : '+ 添加步骤'}</button>
-          </div>
-        </div>
-        <div class="drawer-tier-section">
-          <div class="section-head"><span class="section-label">代码位置与排查依据</span></div>
-          <ol class="plan-list">
-            ${(analysis.facts || []).map((f) => `<li>${formatRichInline(f)}</li>`).join('')}
-          </ol>
-        </div>
-      `;
-    } else if (task.status === 'pending_review' && task.pr) {
-      const pr = task.pr;
-      const expanded = state.expandedDiffIds.has(task.id);
-      tier2Html += `
-        <div class="drawer-tier-section">
-          <div class="section-head">
-            <span class="section-label">改动要点与未验证项</span>
-            <button class="diff-toggle" id="toggleDiffBtn" type="button">${expanded ? '收起 Diff ▾' : '展开 Diff ▸'}</button>
-          </div>
-          <ol class="plan-list">
-            ${(pr.highlights || []).map((h) => `<li>${esc(h)}</li>`).join('')}
-          </ol>
-          ${expanded ? `<div class="diff-view">${esc(pr.diff || '暂无 Diff 内容')}</div>` : ''}
-        </div>
-      `;
-    } else if (task.status !== 'running' && task.status !== 'archived' && !task.highRisk) {
-      tier2Html += `
-        <div class="drawer-tier-section">
-          <div class="section-head"><span class="section-label">补充排查方向（可选）</span></div>
-          <textarea class="constraint-box" id="constraintInput" style="min-height:74px" placeholder="例如：重点看一下某页面、表名或接口...">${esc(draftNote)}</textarea>
-        </div>
-      `;
-    }
-
-    // 底部操作栏
-    const iconCode = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>`;
-    const iconPR = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><path d="M13 6h3a2 2 0 0 1 2 2v7"></path><line x1="6" y1="9" x2="6" y2="21"></line></svg>`;
-    const draftFamily = state.modelFamilyDrafts[task.id] ?? '';
-    const draftLevel = state.modelLevelDrafts[task.id] ?? '';
+    const draftFamily = effSel.familyId;
+    const draftLevel = effSel.level;
     const levelOptsHtml = renderModelLevelOptions(engineVal, draftFamily, draftLevel);
     const levelDisabled = !draftFamily || (levelOptsHtml.match(/<option/g) || []).length <= 1;
     const enginePicker = `
-      <div class="engine-picker-pills">
+      <div class="engine-picker-pills is-connected-capsule chat-model-capsule">
         <div class="picker-pill">
-          <svg class="picker-pill-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"></path>
-          </svg>
-          <select class="picker-pill-select" id="engineSelect" aria-label="选择执行引擎">
+          <select class="picker-pill-select" id="engineSelect" aria-label="选择执行引擎" ${isBusy ? 'disabled' : ''}>
             <option value="agy" ${engineVal === 'agy' ? 'selected' : ''}>AGY</option>
             <option value="codex" ${engineVal === 'codex' ? 'selected' : ''}>Codex</option>
           </select>
-          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
         </div>
+        <span class="picker-capsule-sep"></span>
         <div class="picker-pill">
-          <select class="picker-pill-select picker-pill-family" id="modelFamilySelect" aria-label="选择模型">
+          <select class="picker-pill-select picker-pill-family" id="modelFamilySelect" aria-label="选择模型" ${isBusy ? 'disabled' : ''}>
             ${renderModelFamilyOptions(engineVal, draftFamily)}
           </select>
-          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
         </div>
-        <div class="picker-pill ${levelDisabled ? 'is-disabled' : ''}">
-          <select class="picker-pill-select picker-pill-level" id="modelLevelSelect" aria-label="选择思考强度" ${levelDisabled ? 'disabled' : ''}>
+        <span class="picker-capsule-sep"></span>
+        <div class="picker-pill ${levelDisabled || isBusy ? 'is-disabled' : ''}">
+          <select class="picker-pill-select picker-pill-level" id="modelLevelSelect" aria-label="选择思考强度" ${levelDisabled || isBusy ? 'disabled' : ''}>
             ${levelOptsHtml}
           </select>
-          <svg class="picker-pill-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
+          <svg class="picker-pill-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
         </div>
       </div>
     `;
 
-    let footerLeft = enginePicker;
-    let footerActions = '';
+    let decisionHtml = '';
     if (task.status === 'queued') {
-      footerLeft = `<span class="footer-hint">排队中，关闭抽屉不影响队列</span>`;
-      footerActions = `<button class="btn btn-secondary" id="stopBtn" type="button">取消排队</button>`;
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip"><span class="status-dot dot-indigo"></span>排队等待中，关闭抽屉不影响队列</span>
+          <div class="chat-decision-actions"><button class="btn btn-secondary btn-sm" id="stopBtn" type="button">取消排队</button></div>
+        </div>
+      `;
     } else if (task.status === 'running') {
-      footerLeft = `<span class="footer-hint">后台执行中，关闭抽屉不影响运行</span>`;
-      footerActions = `<button class="btn btn-danger" id="stopBtn" type="button">中止任务</button>`;
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip"><span class="status-dot dot-indigo"></span>后台执行中，关闭抽屉不影响运行</span>
+          <div class="chat-decision-actions"><button class="btn btn-danger btn-sm" id="stopBtn" type="button">中止任务</button></div>
+        </div>
+      `;
     } else if (task.highRisk) {
-      footerLeft = `<span class="footer-hint">高风险红线拦截</span>`;
-      footerActions = `
-        <button class="btn btn-secondary" id="removeInboxBtn" type="button">移出待办</button>
-        <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip">高风险红线拦截，仅支持人工处理后归档</span>
+          <div class="chat-decision-actions">
+            <button class="btn btn-secondary btn-sm" id="removeInboxBtn" type="button">移出待办</button>
+            <button class="btn btn-secondary btn-sm" id="finishBtn" type="button">结束</button>
+          </div>
+        </div>
       `;
     } else if (task.status === 'plan_ready') {
-      footerActions = `
-        <button class="btn btn-primary" id="developBtn" type="button">${iconPR} 确认开发</button>
-        <button class="btn btn-secondary" id="correctBtn" type="button">纠正 AI</button>
-        <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
+      const verSuffix = task.planVersion > 0 ? ` v${task.planVersion}` : '';
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><path d="M6 15.5V4"/><circle cx="18" cy="6" r="2.5"/><path d="M18 8.5c0 5.5-4.5 8-9.5 8"/></svg>
+            <span>将在独立分支开发</span>
+          </span>
+          <div class="chat-decision-actions">
+            <button class="chat-ghost-btn" id="finishBtn" type="button">结束</button>
+            <button class="btn btn-primary btn-sm" id="developBtn" type="button">✓ 确认开发${esc(verSuffix)}</button>
+          </div>
+        </div>
       `;
     } else if (task.status === 'pending_review') {
-      footerLeft = `<span class="footer-hint">不会自动合并主干</span>`;
-      footerActions = `
-        <button class="btn btn-primary" id="finishBtn" type="button">确认完成</button>
-        <button class="btn btn-secondary" id="correctBtn" type="button">纠正 AI</button>
-        <button class="btn btn-secondary" id="endBtn" type="button">结束</button>
-      `;
-    } else {
-      footerActions = `
-        <button class="btn btn-primary" id="analyzeBtn" type="button">${iconCode} ${task.status === 'failed' ? '重新查代码给方案' : '让 AI 查代码给方案'}</button>
-        <button class="btn btn-secondary" id="removeInboxBtn" type="button">移出待办</button>
-        <button class="btn btn-secondary" id="finishBtn" type="button">结束</button>
+      decisionHtml = `
+        <div class="chat-decision">
+          <span class="chat-decision-tip">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>
+            <span>确认完成后归档，PR 保持开放</span>
+          </span>
+          <div class="chat-decision-actions">
+            <button class="btn btn-secondary btn-sm" id="finishBtn" type="button">✓ 确认完成</button>
+          </div>
+        </div>
       `;
     }
 
+    const convDraft = state.convInputDrafts[task.id] ?? (!hasExistingResult ? (state.constraintDrafts[task.id] ?? task.constraintNote ?? '') : '');
+    const hasDraftText = Boolean(String(convDraft || '').trim());
+    const composerPlaceholder = isBusy
+      ? 'AI 正在后台处理中，请稍候…'
+      : (task.status === 'pending_review'
+        ? `还需要改哪里？给 PR${task.pr?.number ? ` #${task.pr.number}` : ''} 追加修订要求…`
+        : (hasExistingResult
+          ? '继续补充要求，或告诉我哪里需要调整…'
+          : '想重点查什么？留空可直接按卡片需求排查…'));
+    const dockCaption = task.status === 'pending_review'
+      ? '发送后先生成修订方案'
+      : (hasExistingResult ? '发送后将更新方案' : '只读排查');
+
+    const scrollSnap = snapshotDrawerScroll(`inbox:${task.id}`);
     els.drawerPanel.innerHTML = `
-      <div class="drawer-head">
-        <div class="drawer-head-left">
-          <span class="src-badge ${isAz ? 'azure' : 'dingtalk'}">${isAz ? `迭代 · ${esc(task.shortType || 'Task')}` : '钉钉'}</span>
-          <span class="board-card-id">${esc(task.id)}</span>
-          <span class="status-pill-plain" style="font-size:12px;margin-left:4px"><span class="status-dot ${st.dot}"></span>${esc(st.text)}</span>
+      <header class="chat-identity">
+        <div class="chat-toolbar">
+          <button class="chat-issue-id" id="copyTaskIdBtn" type="button" title="点击复制卡片编号">
+            ${issueIconHtml}
+            <strong>${esc(task.id)}</strong>
+          </button>
+          <span class="kanban-state-chip ${headChipCls}">${esc(st.text)}</span>
+          <div class="chat-toolbar-right">
+            ${task.webUrl ? `<a class="chat-icon-btn" href="${esc(task.webUrl)}" target="_blank" rel="noreferrer" title="在原平台打开">↗</a>` : ''}
+            ${!isBusy && !task.highRisk ? `
+              <details class="chat-more-menu" id="chatMoreMenu">
+                <summary class="chat-icon-btn" title="更多操作" aria-label="更多操作">···</summary>
+                <div class="chat-more-popover">
+                  <button type="button" id="removeInboxBtn">移出待办</button>
+                  <button type="button" class="is-danger" id="endBtn">直接结束归档</button>
+                </div>
+              </details>
+            ` : ''}
+            <span class="meta-v-sep"></span>
+            <button class="drawer-close" id="drawerCloseBtn" type="button" title="关闭（Esc）">×</button>
+          </div>
         </div>
-        <button class="drawer-close" id="drawerCloseBtn" type="button" title="关闭（Esc）">×</button>
-      </div>
-      <div class="drawer-body">
-        ${tier1Html}
-        ${tier2Html}
-      </div>
-      <div class="drawer-footer">
-        <div class="drawer-footer-wrap ${footerLeft === enginePicker ? 'is-stacked' : ''}">
-          <div class="footer-left">${footerLeft}</div>
-          <div class="footer-actions">${footerActions}</div>
+        <h2 class="drawer-hero-title">${esc(task.title)}</h2>
+        <div class="inbox-meta-strip">
+          ${renderPersonBadge(person)}
+          <span class="meta-v-sep"></span>
+          ${srcChipHtml}
+          <span class="meta-v-sep"></span>
+          <span class="inbox-repo-pick-wrap">${renderRepoPicker(task) || '<strong>未配置仓库</strong>'}</span>
+          ${task.sprintName ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label">${esc(task.sprintName)}</span>` : (task.parentTitle ? `<span class="meta-v-sep"></span><span class="inbox-sprint-label" title="${esc(task.parentTitle)}">${esc(task.parentTitle)}</span>` : '')}
+        </div>
+      </header>
+
+      <div class="drawer-body chat-stream">
+        <details class="chat-origin drawer-origin-inline" id="drawerOriginDetails" ${originOpen ? 'open' : ''}>
+          <summary>
+            <span class="drawer-origin-toggle-label">
+              <span class="origin-caret">▸</span>
+              <strong>原始需求</strong>
+              ${originImgBadge}
+            </span>
+            <button class="diff-toggle copy-inline-btn" id="copySummaryBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
+          </summary>
+          <div class="drawer-origin-body">${renderInboxOriginRichBody(task)}</div>
+        </details>
+
+        ${statusAlertHtml}
+
+        <div class="chat-stream-content" id="convTimelineList">
+          ${renderConversationStreamHtml(task)}
         </div>
       </div>
+
+      <footer class="chat-dock drawer-footer ${!hasExistingResult ? 'is-starter-dock' : ''}">
+        <div class="chat-composer ${isBusy ? 'is-disabled' : ''}">
+          ${decisionHtml}
+          ${!task.highRisk ? `
+            <div class="chat-compose-area">
+              <textarea
+                id="convInlineInput"
+                class="chat-compose-textarea ${!hasExistingResult ? 'is-starter-ta' : ''}"
+                rows="1"
+                placeholder="${esc(composerPlaceholder)}"
+                ${isBusy ? 'disabled' : ''}
+              >${esc(convDraft)}</textarea>
+              <div class="chat-compose-tools">
+                ${enginePicker}
+                ${!hasExistingResult
+                  ? `<button class="btn btn-primary btn-sm chat-send-pill" id="analyzeBtn" type="button" ${isBusy ? 'disabled' : ''}><span>${task.status === 'failed' ? '重新排查' : '开始排查'}</span><span aria-hidden="true">↑</span></button>`
+                  : `<button class="chat-send-round ${hasDraftText ? 'is-ready' : ''}" id="convInlineSendBtn" type="button" ${isBusy || !hasDraftText ? 'disabled' : ''} title="${esc(dockCaption)}" aria-label="发送">↑</button>`}
+              </div>
+            </div>
+          ` : ''}
+        </div>
+        ${!task.highRisk ? `
+          <div class="chat-dock-hints">
+            <span>${esc(dockCaption)}</span>
+            <span class="chat-kbd-hint"><kbd>↵ 发送</kbd><kbd>⇧↵ 换行</kbd></span>
+          </div>
+        ` : ''}
+      </footer>
     `;
 
     els.drawerBackdrop.hidden = false;
+    restoreDrawerScroll(scrollSnap);
     els.drawerPanel.querySelector('#drawerCloseBtn').onclick = closeDrawer;
+
+    const copyIdBtn = els.drawerPanel.querySelector('#copyTaskIdBtn');
+    if (copyIdBtn) {
+      copyIdBtn.onclick = async () => {
+        const ok = await copyText(task.id);
+        toast(ok ? `已复制编号 ${task.id}` : '复制失败', ok ? 'info' : 'error');
+      };
+    }
+
+    const originDetails = els.drawerPanel.querySelector('#drawerOriginDetails');
+    if (originDetails) {
+      originDetails.addEventListener('toggle', () => {
+        state.originOpenByTask[originStateKey] = originDetails.open;
+      });
+    }
+
+    bindRawTurnToggles(els.drawerPanel);
+
+    const convInput = els.drawerPanel.querySelector('#convInlineInput');
+    const convSendBtn = els.drawerPanel.querySelector('#convInlineSendBtn');
+    const syncComposerAppearance = () => {
+      if (!convInput) return;
+      convInput.style.height = 'auto';
+      convInput.style.height = `${Math.min(132, convInput.scrollHeight)}px`;
+      state.convInputDrafts[task.id] = convInput.value;
+      if (!hasExistingResult) {
+        state.constraintDrafts[task.id] = convInput.value;
+      }
+      if (convSendBtn && !isBusy) {
+        const ready = Boolean(convInput.value.trim());
+        convSendBtn.disabled = !ready;
+        convSendBtn.classList.toggle('is-ready', ready);
+      }
+    };
+    if (convInput) {
+      syncComposerAppearance();
+      convInput.addEventListener('input', syncComposerAppearance);
+    }
+
+    const submitInlineConversation = async () => {
+      if (!convInput || convInput.disabled || state.pendingAction) return;
+      const text = convInput.value.trim();
+      if (hasExistingResult && !text) {
+        toast('请先输入补充要求或调整意见', 'error');
+        convInput.focus();
+        return;
+      }
+      if (!hasExistingResult) {
+        const analyzeTrigger = els.drawerPanel.querySelector('#analyzeBtn');
+        if (analyzeTrigger) {
+          analyzeTrigger.click();
+          return;
+        }
+      }
+      const curSel = getTaskEffectiveSelection(task);
+      const chosenEngine = els.drawerPanel.querySelector('#engineSelect')?.value || curSel.engine;
+      const chosenFam = els.drawerPanel.querySelector('#modelFamilySelect')?.value ?? curSel.familyId;
+      const chosenLv = els.drawerPanel.querySelector('#modelLevelSelect')?.value ?? curSel.level;
+      const resolved = resolveSelectedModelPayload(chosenEngine, chosenFam, chosenLv);
+      const model = resolved.model || (chosenEngine === curSel.engine ? curSel.model : '');
+      const reasoningEffort = resolved.reasoningEffort || (chosenEngine === curSel.engine && !chosenFam ? curSel.reasoningEffort : '');
+      const chosenRepo = els.drawerPanel.querySelector('#repoSelect')?.value || resolveTaskRepo(task)?.id || task.repoId;
+
+      state.pendingAction = true;
+      if (convSendBtn) convSendBtn.disabled = true;
+      try {
+        const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/correct`, {
+          method: 'POST',
+          body: JSON.stringify({
+            feedback: text,
+            engine: chosenEngine,
+            model,
+            reasoningEffort,
+            repoId: chosenRepo,
+          }),
+        });
+        delete state.convInputDrafts[task.id];
+        delete state.convCacheByTask[task.id];
+        delete state.planDrafts[task.id];
+        delete state.planDraftVersions[task.id];
+        delete state.engineDrafts[task.id];
+        toast(
+          r.mode === 'revise_pr'
+            ? '已生成 PR 修订方案，核对步骤后点「确认开发」即可更新 PR'
+            : (r.queued ? `已加入队列（第 ${r.queuePosition || 1} 位）等待重算` : '已发送调整要求，AI 正在重新查代码更新方案')
+        );
+        await loadState(true);
+      } catch (err) {
+        toast(err.message, 'error');
+        if (convSendBtn) convSendBtn.disabled = false;
+      } finally {
+        state.pendingAction = false;
+      }
+    };
+    if (convSendBtn) convSendBtn.onclick = submitInlineConversation;
+    if (convInput) {
+      convInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !state.imeComposing) {
+          e.preventDefault();
+          submitInlineConversation();
+        }
+      });
+    }
+
     bindRichTaskActions(els.drawerPanel, task, {
       inDrawer: true,
       onReRender: () => renderDrawer(),
@@ -1640,6 +2666,67 @@
       `;
     }).join('');
 
+    const dtCfg = state.config?.dingtalk || {};
+    const dtSt = state.dingtalkStatus || {};
+    const hasTeamCreds = Boolean(
+      dtSt.hasTeamCredentials ||
+      (dtCfg.clientId && dtCfg.hasSecret && Array.isArray(dtCfg.processCodes) && dtCfg.processCodes.length > 0)
+    );
+    const isDtLoggedIn = Boolean(
+      dtSt.loggedIn ||
+      (hasTeamCreds && dtCfg.approverUserId && dtCfg.verifiedAt)
+    );
+    const dtUserDisplay = dtCfg.approverUserName
+      ? `${dtCfg.approverUserName}（${dtCfg.approverUserId}）`
+      : (dtCfg.approverUserId || '');
+
+    const onboardingCardHtml = `
+      <div class="dt-onboard-card">
+        <div class="dt-onboard-head">
+          ${macLogo('ding', 28)}
+          <div>
+            <h2 class="dt-onboard-title">两步登录钉钉，同步流转到你的售后工单</h2>
+            <p class="dt-onboard-sub">只读拉取本部门指定售后工单，绝不自动回写或误抢其他部门审批。</p>
+          </div>
+        </div>
+        <div class="dt-onboard-steps">
+          <div class="dt-step-box ${hasTeamCreds ? 'is-done' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">${hasTeamCreds ? '✓' : '1'}</span>
+              <span>第一步：载入团队接入码</span>
+              ${hasTeamCreds ? `<span class="dt-step-tag">已就绪（${esc((dtCfg.processCodes || []).join(', '))}）</span>` : ''}
+            </div>
+            ${!hasTeamCreds ? `
+              <div class="field-inline" style="margin-top:8px">
+                <input class="dt-inline-input" id="dtPageBundleInput" placeholder="粘贴管理员发在群里的 DEVDESK-DT1:... 接入码" />
+                <button class="btn btn-primary btn-sm" id="dtPageImportBtn" type="button">导入接入码</button>
+              </div>
+            ` : ''}
+          </div>
+          <div class="dt-step-box ${!hasTeamCreds ? 'is-locked' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">2</span>
+              <span>第二步：登录绑定你本人的钉钉账号</span>
+            </div>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <button class="btn btn-primary btn-sm" id="dtPageQrBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>${dtSt.oauthInProgress ? '等待浏览器扫码…' : '钉钉扫码登录'}</button>
+                <span style="font-size:12px;color:var(--text-subtle)">或直接用手机号 / UserID 验证登录：</span>
+              </div>
+              <div class="field-inline">
+                <input class="dt-inline-input" id="dtPageIdentityInput" value="${esc(dtCfg.approverUserId || '')}" placeholder="输入你的 11 位手机号或钉钉 UserID" ${!hasTeamCreds ? 'disabled' : ''} />
+                <button class="btn btn-secondary btn-sm" id="dtPageVerifyBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>验证并登录</button>
+              </div>
+              ${dtCfg.verifyError ? `<div class="dt-verify-error">${esc(dtCfg.verifyError)}</div>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="dt-onboard-foot">
+          <button class="mac-plain-btn is-action" id="dtPageAdminBtn" type="button">我是管理员：手动配置企业应用凭证 / 生成团队接入码 →</button>
+        </div>
+      </div>
+    `;
+
     els.detailPane.innerHTML = `
       <div class="dt-page">
         <header class="dt-header">
@@ -1648,8 +2735,12 @@
             <span class="inbox-header-sep">|</span>
             <span class="inbox-header-sub">${allDt.length} 条未归档工单（只读浏览，需处理的点「加入待办」）</span>
           </div>
-          <div class="inbox-header-right">
-            <button class="mini-action" id="syncDtPageBtn" type="button">同步 OA</button>
+          <div class="inbox-header-right" style="display:inline-flex;align-items:center;gap:10px">
+            <button class="dt-login-status-chip ${isDtLoggedIn ? 'is-ok' : 'is-off'}" id="dtHeaderAccountBtn" type="button" title="点击打开钉钉账号与接入设置">
+              <span class="status-dot ${isDtLoggedIn ? 'dot-green' : 'dot-gray'}"></span>
+              <span>${isDtLoggedIn ? `已登录：${esc(dtCfg.approverUserName || dtCfg.approverUserId)}` : (hasTeamCreds ? '待登录个人账号' : '未登录钉钉')}</span>
+            </button>
+            <button class="mini-action" id="syncDtPageBtn" type="button" ${!isDtLoggedIn ? 'disabled title="请先完成钉钉登录验证"' : ''}>同步 OA</button>
           </div>
         </header>
         <div class="dt-toolbar">
@@ -1667,10 +2758,83 @@
           </div>
         </div>
         <div class="dt-list-wrap">
-          ${rowsHtml ? `<div class="dt-list-card">${rowsHtml}</div>` : `<div class="kanban-empty" style="padding:64px">当前筛选下没有钉钉工单</div>`}
+          ${rowsHtml
+            ? `<div class="dt-list-card">${rowsHtml}</div>`
+            : (!isDtLoggedIn && allDt.length === 0
+              ? onboardingCardHtml
+              : `<div class="kanban-empty" style="padding:64px">${isDtLoggedIn ? `当前暂无流转到你（${esc(dtUserDisplay)}）名下的售后工单` : '当前筛选下没有钉钉工单'}</div>`)}
         </div>
       </div>
     `;
+
+    const dtHeaderAccountBtn = document.getElementById('dtHeaderAccountBtn');
+    if (dtHeaderAccountBtn) {
+      dtHeaderAccountBtn.onclick = () => {
+        state.nav = 'settings';
+        state.settingsTab = 'general';
+        state.settingsSheet = 'dingtalk';
+        render();
+      };
+    }
+    const dtPageAdminBtn = document.getElementById('dtPageAdminBtn');
+    if (dtPageAdminBtn) {
+      dtPageAdminBtn.onclick = () => {
+        state.nav = 'settings';
+        state.settingsTab = 'general';
+        state.dtAdminOpen = true;
+        state.settingsSheet = 'dingtalk';
+        render();
+      };
+    }
+    const dtPageImportBtn = document.getElementById('dtPageImportBtn');
+    if (dtPageImportBtn) {
+      dtPageImportBtn.onclick = async () => {
+        const bundle = document.getElementById('dtPageBundleInput')?.value.trim() || '';
+        if (!bundle) return toast('请先粘贴管理员发给你的 DEVDESK-DT1:... 团队接入码', 'error');
+        dtPageImportBtn.disabled = true;
+        try {
+          await api('/api/dingtalk/import-bundle', { method: 'POST', body: JSON.stringify({ bundle }) });
+          toast('团队接入码已载入！继续完成第二步登录你的钉钉账号即可');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+          dtPageImportBtn.disabled = false;
+        }
+      };
+    }
+    const dtPageQrBtn = document.getElementById('dtPageQrBtn');
+    if (dtPageQrBtn) {
+      dtPageQrBtn.onclick = async () => {
+        dtPageQrBtn.disabled = true;
+        dtPageQrBtn.textContent = '拉起扫码页…';
+        try {
+          await api('/api/dingtalk/oauth/start', { method: 'POST', body: '{}' });
+          toast('已在浏览器打开钉钉扫码登录页，手机扫码确认后将自动完成绑定');
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+          dtPageQrBtn.disabled = false;
+          dtPageQrBtn.textContent = '钉钉扫码登录';
+        }
+      };
+    }
+    const dtPageVerifyBtn = document.getElementById('dtPageVerifyBtn');
+    if (dtPageVerifyBtn) {
+      dtPageVerifyBtn.onclick = async () => {
+        const identity = document.getElementById('dtPageIdentityInput')?.value.trim() || '';
+        if (!identity) return toast('请输入你的 11 位手机号或钉钉 UserID', 'error');
+        dtPageVerifyBtn.disabled = true;
+        dtPageVerifyBtn.textContent = '验证中…';
+        try {
+          const r = await api('/api/dingtalk/verify', { method: 'POST', body: JSON.stringify({ identity }) });
+          toast(`钉钉登录成功：${r.userName ? `${r.userName}（${r.userId}）` : r.userId} · 已开启售后工单同步`);
+          await loadState(true);
+        } catch (err) {
+          toast(err.message, 'error');
+          await loadState(true);
+        }
+      };
+    }
 
     const syncBtn = document.getElementById('syncDtPageBtn');
     syncBtn.onclick = async () => {
@@ -1695,21 +2859,7 @@
       };
     });
 
-    const searchEl = document.getElementById('dtSearchInput');
-    searchEl.addEventListener('input', () => {
-      state.dtSearch = searchEl.value;
-      const pos = searchEl.selectionStart;
-      renderDingTalkPage();
-      const next = document.getElementById('dtSearchInput');
-      if (next) {
-        next.focus();
-        try {
-          next.setSelectionRange(pos, pos);
-        } catch {
-          // ignore
-        }
-      }
-    });
+    bindComposingSearchInput('dtSearchInput', 'dtSearch', renderDingTalkPage);
 
     els.detailPane.querySelectorAll('[data-dt-row]').forEach((row) => {
       const id = row.dataset.dtRow;
@@ -1770,6 +2920,7 @@
       ? '<span class="dt-tag-risk">高风险拦截</span>'
       : (task.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : '<span class="dt-tag-new">新单</span>');
 
+    const dtScrollSnap = snapshotDrawerScroll(`dingtalk:${task.id}`);
     els.drawerPanel.innerHTML = `
       <div class="drawer-head">
         <div class="drawer-head-left">
@@ -1822,6 +2973,7 @@
     `;
 
     els.drawerBackdrop.hidden = false;
+    restoreDrawerScroll(dtScrollSnap);
     els.drawerPanel.querySelector('#drawerCloseBtn').onclick = closeDrawer;
     els.drawerPanel.querySelector('#dtCopyBtn').onclick = async () => {
       const ok = await copyText(`${task.title}\n\n${task.summary}`);
@@ -1900,17 +3052,22 @@
         : '');
 
     const stateSelectHtml = isPbi
-      ? `<select class="board-select" id="drawerStateSelect" style="width:100%;height:30px;margin-top:2px">
+      ? `<select class="sprint-inline-select" id="drawerStateSelect">
           ${allowedPbiStates.map((s) => `<option value="${esc(s)}" ${task.azureState === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
         </select>`
-      : `<select class="board-select" id="drawerColumnSelect" style="width:100%;height:30px;margin-top:2px">
+      : `<select class="sprint-inline-select ${azStateClass(curCol)}" id="drawerColumnSelect">
           ${getAzureColumns().map((c) => `<option value="${esc(c.name)}" ${curCol === c.name ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
         </select>`;
 
+    const shortTypeLabel = task.shortType || 'Task';
+    const sprintScrollSnap = snapshotDrawerScroll(`sprint:${task.id}`);
     els.drawerPanel.innerHTML = `
       <div class="drawer-head">
-        <div class="drawer-head-left">
-          <span class="src-badge azure">迭代 · ${esc(task.shortType || 'Task')}</span>
+        <div class="drawer-head-left sprint-head-crumb">
+          <span>迭代</span>
+          <span class="crumb-dot">·</span>
+          <span class="crumb-type ${shortTypeLabel === 'Bug' ? 'is-bug' : ''}">${esc(shortTypeLabel)}</span>
+          <span class="crumb-dot">·</span>
           <span class="board-card-id">${esc(task.id)}</span>
           ${task.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : ''}
         </div>
@@ -1919,60 +3076,59 @@
       <div class="drawer-body">
         <h2 class="drawer-title">${esc(task.title)}</h2>
         ${aiStatusHtml}
-        <div class="drawer-meta-grid">
-          <div>
-            <div class="drawer-meta-label">${isPbi ? 'Azure PBI 状态（修改即同步）' : '看板进度列（修改即同步 Azure）'}</div>
-            ${stateSelectHtml}
-          </div>
-          <div>
-            <div class="drawer-meta-label">负责人</div>
-            <div style="font-weight:500;padding-top:5px">${esc(task.assignee || task.submitter || '未指派')}</div>
-          </div>
-          ${task.parentTitle ? `
-          <div style="grid-column:1 / -1">
-            <div class="drawer-meta-label">所属需求 PBI</div>
-            <div style="color:var(--text-body)">${esc(task.parentId || '')} ${esc(task.parentTitle)}</div>
-          </div>` : ''}
+        <div class="sprint-meta-strip">
+          ${renderPersonBadge(task.assignee || task.submitter || '未指派')}
+          <span class="meta-v-sep"></span>
+          <span class="sprint-progress-label">${isPbi ? 'PBI 状态' : '看板进度'}</span>
+          ${stateSelectHtml}
         </div>
+        ${task.parentTitle ? `
+          <div class="sprint-parent-line">
+            <span class="sprint-parent-label">所属 PBI</span>
+            <span class="sprint-parent-val">${esc(task.parentId || '')}　${esc(task.parentTitle)}</span>
+          </div>
+        ` : ''}
+        <hr class="sprint-drawer-hr" />
 
         <div class="section-block">
           <div class="section-head">
-            <span class="section-label">卡片内容</span>
-            <button class="diff-toggle" id="drawerCopyBtn" type="button">复制</button>
+            <strong class="sprint-section-title">卡片内容</strong>
+            <button class="diff-toggle copy-inline-btn" id="drawerCopyBtn" type="button">${ICON_COPY_MINI}<span>复制</span></button>
           </div>
-          <p class="section-body-text" style="font-size:14px">${esc(task.summary || '暂无描述')}</p>
+          ${renderSprintTaskRichContent(task)}
         </div>
 
         ${isPbi && childTasks.length > 0 ? `
         <div class="section-block">
-          <div class="section-head"><span class="section-label">关联子任务（${childTasks.length}）</span></div>
+          <div class="section-head"><strong class="sprint-section-title" style="font-size:14px">关联子任务（${childTasks.length}）</strong></div>
           ${childTasks.map((c) => {
             const cCol = resolveAzureColumn(c);
             return `
             <button class="drawer-child-row" data-drawer-child="${esc(c.id)}" type="button">
               <div style="min-width:0;flex:1">
                 <div style="font-size:13px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.title)}</div>
-                <div style="font-size:11.5px;color:var(--text-subtle)">${esc(c.id)} · ${esc(c.assignee || '未指派')}</div>
+                <div style="font-size:11.5px;color:var(--text-subtle)">${esc(c.id)} · ${esc(cleanPersonDisplayName(c.assignee || '未指派'))}</div>
               </div>
               <span class="az-state-chip ${azStateClass(cCol)}">${esc(cCol)}</span>
             </button>`;
           }).join('')}
         </div>` : ''}
 
-        ${task.webUrl ? `<div style="margin-top:8px"><a class="diff-toggle" href="${esc(task.webUrl)}" target="_blank" rel="noreferrer" style="text-decoration:none">在 Azure DevOps 中打开 ↗</a></div>` : ''}
+        ${task.webUrl ? `<div style="margin-top:12px"><a class="sprint-ext-link" href="${esc(task.webUrl)}" target="_blank" rel="noreferrer">在 Azure DevOps 中打开 ↗</a></div>` : ''}
       </div>
-      <div class="drawer-footer">
+      <div class="drawer-footer sprint-drawer-footer">
         ${task.inInbox
-          ? `<button class="btn btn-primary" id="drawerGoInboxBtn" type="button">去待办处理</button>
-             ${(task.status === 'running' || task.status === 'queued')
+          ? `${(task.status === 'running' || task.status === 'queued')
                ? ''
-               : '<button class="btn btn-secondary" id="drawerRemoveInboxBtn" type="button">移出待办</button>'}`
-          : `<button class="btn btn-primary" id="drawerAddInboxBtn" type="button">加入待办</button>
-             <button class="btn btn-secondary" id="drawerAnalyzeBtn" type="button">让 AI 查代码给方案</button>`}
+               : '<button class="btn btn-secondary" id="drawerRemoveInboxBtn" type="button">移出待办</button>'}
+             <button class="btn btn-primary sprint-primary-grow" id="drawerGoInboxBtn" type="button">${ICON_AI_SPARKLE}<span>去待办处理</span></button>`
+          : `<button class="btn btn-secondary" id="drawerAddInboxBtn" type="button">＋ 加入待办</button>
+             <button class="btn btn-primary sprint-primary-grow" id="drawerAnalyzeBtn" type="button">${ICON_AI_SPARKLE}<span>让 AI 查代码给方案</span></button>`}
       </div>
     `;
 
     els.drawerBackdrop.hidden = false;
+    restoreDrawerScroll(sprintScrollSnap);
 
     document.getElementById('drawerCloseBtn').onclick = closeDrawer;
     document.getElementById('drawerCopyBtn').onclick = async () => {
@@ -2163,10 +3319,9 @@
       // 当前/未来迭代保持「已完成即归档隐藏」；历史迭代（上一迭代）保留已完成卡片在「完成」列供复盘查看
       if (!isPastSprint && (t.status === 'archived' || t.azureCompleted)) return false;
       if (!activeSprint && t.sprintId) return false;
+      if (t.inCurrentSprint === false) return false;
       if (curSprintId && t.sprintId) {
         if (String(t.sprintId).trim() !== curSprintId) return false;
-      } else if (t.inCurrentSprint === false) {
-        return false;
       }
       const tOrg = String(t.organization || '').trim().replace(/\/+$/, '').toLowerCase();
       if (curSprintOrg && tOrg && tOrg !== curSprintOrg) return false;
@@ -2227,20 +3382,21 @@
     const taskCardHtml = (t) => {
       const colName = resolveAzureColumn(t);
       const colKey = colKeyOf(colName);
-      const stChip = `<span class="az-state-chip ${azStateClass(colName)}">${esc(colName)}</span>`;
+      const isSelected = state.drawerTaskId === t.id && state.drawerMode !== 'inbox';
+      const shortType = t.shortType || 'Task';
+      const numId = t.azureWorkItemId || String(t.id || '').replace(/^AZ-/i, '');
       const rightTag = t.status === 'running'
         ? `<span class="board-ai-hint">AI 运行中</span>`
         : (t.inInbox ? `<span class="in-inbox-tag">待办</span>` : '');
       return `
-        <button class="az-card" draggable="true" data-col="${colKey}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
+        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" draggable="true" data-col="${colKey}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
           <div class="az-card-top">
-            <span class="board-card-id">${esc(t.id)}</span>
-            ${stChip}
+            <span class="az-card-id-group"><span class="board-type-pill board-type-tag ${shortType === 'Bug' ? 'is-bug' : 'is-task'}">${esc(shortType)}</span><span class="board-card-id">#${esc(numId)}</span></span>
+            ${rightTag}
           </div>
           <div class="az-card-title">${esc(t.title)}</div>
           <div class="az-card-meta">
-            <span>${esc(t.assignee || '未指派')}</span>
-            ${rightTag}
+            ${renderPersonBadge(t.assignee || '未指派', { compact: true })}
           </div>
         </button>
       `;
@@ -2248,16 +3404,17 @@
 
     const laneHtml = ({ pbi, tasks }) => {
       const byCol = (name) => tasks.filter((t) => resolveAzureColumn(t) === name);
+      const pbiSelected = pbi && state.drawerTaskId === pbi.id && state.drawerMode !== 'inbox';
+      const pbiNum = pbi ? (pbi.azureWorkItemId || String(pbi.id || '').replace(/^AZ-/i, '')) : '';
       const pbiCell = pbi
-        ? `<button class="swim-pbi-cell" data-drawer-id="${esc(pbi.id)}" type="button">
+        ? `<button class="swim-pbi-cell ${pbiSelected ? 'is-selected' : ''}" data-drawer-id="${esc(pbi.id)}" type="button">
             <div class="az-card-top">
-              <span class="board-card-id">${esc(pbi.id)}</span>
-              <span class="az-state-chip ${azStateClass(pbi.azureState)}">${esc(pbi.azureState || 'Approved')}</span>
+              <span class="az-card-id-group"><span class="board-type-pill board-type-tag is-pbi">PBI</span><span class="board-card-id">#${esc(pbiNum)}</span></span>
+              ${pbi.inInbox ? '<span class="in-inbox-tag">已在待办</span>' : `<span class="pbi-sub-count">${tasks.length} 项</span>`}
             </div>
             <div class="az-card-title">${esc(pbi.title)}</div>
             <div class="az-card-meta">
-              <span>${esc(pbi.assignee || '未指派')}</span>
-              <span>${pbi.inInbox ? '已在待办' : `${tasks.length} 个任务`}</span>
+              ${renderPersonBadge(pbi.assignee || '未指派', { compact: true })}
             </div>
           </button>`
         : `<div class="swim-pbi-cell orphan-lane">
@@ -2286,32 +3443,50 @@
           <span class="sprint-iter-chevron" aria-hidden="true">▾</span>
         </div>
       `
-      : `<h1 class="board-title">${esc(sprintName)}</h1>`;
+      : `<span class="sprint-fallback-name">${esc(sprintName)}</span>`;
+
+    const sprintColDot = (key) => (
+      key === 'done'
+        ? '#19b887'
+        : key === 'to_test'
+          ? '#f1a333'
+          : key === 'in_progress'
+            ? '#4799f6'
+            : key === 'bug_confirm'
+              ? '#ee6473'
+              : '#94a1ba'
+    );
 
     els.detailPane.innerHTML = `
       <div class="board-page">
-        <div class="board-header">
-          <div class="board-title-group">
+        <header class="unified-top-header">
+          <div class="unified-header-left">
+            <h1 class="unified-page-title">迭代</h1>
             ${switcherHtml}
-            <span class="board-count">${isPastSprint ? `${liveItems.length} 张卡片（历史迭代 · 含已完成）` : `${liveItems.length} 张活跃（可拖动改进度）`}</span>
-            <button class="mini-action" id="syncBoardBtn" type="button" ${state.sprintSwitching ? 'disabled' : ''}>${state.sprintSwitching ? '同步中' : '同步'}</button>
+            <span class="board-count">${isPastSprint ? `${liveItems.length} 张（历史迭代）` : `${liveItems.length} 张活跃`}</span>
+            <button class="sync-outline-btn" id="syncBoardBtn" type="button" ${state.sprintSwitching ? 'disabled' : ''}>${ICON_SYNC_MINI}<span>${state.sprintSwitching ? '同步中' : '同步'}</span></button>
           </div>
-          <div class="board-controls">
-            <input class="board-search" id="boardSearch" value="${esc(state.sprintSearch)}" placeholder="搜索卡片或需求..." />
+          <div class="unified-header-right">
+            <div class="inbox-search-box">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <path d="m21 21-4.3-4.3"></path>
+              </svg>
+              <input id="boardSearch" type="text" value="${esc(state.sprintSearch)}" placeholder="搜索卡片或需求..." autocomplete="off" />
+            </div>
             <select class="board-select" id="assigneeFilter" aria-label="按负责人筛选">
               <option value="all">全部负责人</option>
               ${assignees.map((name) => `<option value="${esc(name)}" ${state.sprintAssignee === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
             </select>
           </div>
-        </div>
+        </header>
         <div class="swimlane-wrap">
           <div class="swimlane-grid" style="--sprint-cols:${boardCols.length}">
             <div class="swimlane-head">
-              <div class="swim-col-label"><span>需求 PBI</span><span class="board-col-count">${pbiList.length}</span></div>
+              <div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:#5962ee"></span>需求 PBI</span><span class="board-col-count-pill">${pbiList.length}</span></div>
               ${boardCols.map((c) => {
-                const cls = c.key === 'done' ? ' done-col' : (c.key === 'bug_confirm' ? ' bug-col' : '');
                 const cnt = (c.key === 'done' && !isPastSprint) ? '归档' : countByCol(c.name);
-                return `<div class="swim-col-label${cls}"><span>${esc(c.name)}</span><span class="board-col-count">${cnt}</span></div>`;
+                return `<div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:${sprintColDot(c.key)}"></span>${esc(c.name)}</span><span class="board-col-count-pill">${cnt}</span></div>`;
               }).join('')}
             </div>
             ${lanes.length ? lanes.map(laneHtml).join('') : `<div class="board-empty" style="padding:48px">${isPastSprint ? '该历史迭代下没有匹配的卡片' : '当前筛选下没有活跃卡片'}</div>`}
@@ -2337,16 +3512,7 @@
       state.sprintAssignee = e.target.value;
       renderSprintBoard();
     };
-    const boardSearch = document.getElementById('boardSearch');
-    boardSearch.addEventListener('input', () => {
-      state.sprintSearch = boardSearch.value;
-      renderSprintBoard();
-      const input = document.getElementById('boardSearch');
-      if (input) {
-        input.focus();
-        input.setSelectionRange(input.value.length, input.value.length);
-      }
-    });
+    bindComposingSearchInput('boardSearch', 'sprintSearch', renderSprintBoard);
 
     // 点击卡片打开右侧抽屉
     els.detailPane.querySelectorAll('[data-drawer-id]').forEach((el) => {
@@ -2460,13 +3626,34 @@
 
   function getDtRowSummary() {
     const cfg = state.config || { dingtalk: {} };
-    const connected = Boolean(state.dingtalkStatus?.connected);
-    const isPolling = (cfg.dingtalk?.syncMode || 'polling') === 'polling';
-    const statusText = connected ? (isPolling ? '轮询中' : '已连接') : '未连接';
-    const sub = cfg.dingtalk?.lastSyncAt
-      ? `上次同步 ${esc(relTime(cfg.dingtalk.lastSyncAt))}`
-      : (cfg.dingtalk?.clientId ? '已保存应用凭证，暂未同步' : '尚未配置企业应用凭证');
-    return { sub, statusText, statusOff: !connected };
+    const dt = cfg.dingtalk || {};
+    const st = state.dingtalkStatus || {};
+    const connected = Boolean(st.connected);
+    const isPolling = (dt.syncMode || 'polling') === 'polling';
+    const hasTeamCreds = Boolean(
+      st.hasTeamCredentials ||
+      (dt.clientId && dt.hasSecret && Array.isArray(dt.processCodes) && dt.processCodes.length > 0)
+    );
+    const loggedIn = Boolean(st.loggedIn || (hasTeamCreds && dt.approverUserId && dt.verifiedAt));
+    if (loggedIn) {
+      const who = dt.approverUserName ? `${dt.approverUserName}（${dt.approverUserId}）` : dt.approverUserId;
+      const syncPart = dt.lastSyncAt ? `<span class="mac-sep">·</span>上次同步 ${esc(relTime(dt.lastSyncAt))}` : '';
+      return {
+        sub: `${esc(who)}${syncPart}`,
+        statusText: connected ? (isPolling ? '已登录 · 轮询中' : '已登录') : '已登录',
+        statusOff: false,
+      };
+    }
+    if (st.oauthInProgress) {
+      return { sub: '正在等待浏览器扫码确认…', statusText: '扫码中', statusOff: true };
+    }
+    if (dt.verifyError) {
+      return { sub: esc(dt.verifyError), statusText: '验证未通过', statusOff: true };
+    }
+    if (hasTeamCreds && !dt.approverUserId) {
+      return { sub: '团队接入码已就绪，请扫码或验证绑定个人账号', statusText: '待登录', statusOff: true };
+    }
+    return { sub: '粘贴团队接入码后扫码即可登录', statusText: '未登录', statusOff: true };
   }
 
   // 局部刷新设置页主列表行状态与归档计数（不关闭当前打开的 Sheet、不冲刷未保存草稿）
@@ -2496,10 +3683,10 @@
     }
   }
 
-  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.2 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
+  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.5 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
   function renderTopUpdaterInner() {
     const u = state.updateInfo;
-    const currentVer = u?.currentVersion || state.appVersion || '1.0.2';
+    const currentVer = u?.currentVersion || state.appVersion || '1.0.5';
     if (u?.hasUpdate) {
       const notesBtn = u.notes
         ? '<button class="mac-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
@@ -2538,7 +3725,7 @@
         toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
       } else if (r.upToDate) {
         if (state.updateInfo) state.updateInfo.hasUpdate = false;
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.2'}`);
+        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.5'}`);
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
@@ -2570,9 +3757,9 @@
               : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
           );
         } else if (info.noReleaseYet) {
-          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.2'}`);
+          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.5'}`);
         } else {
-          toast(`v${info.currentVersion || state.appVersion || '1.0.2'} 已是最新版本`);
+          toast(`v${info.currentVersion || state.appVersion || '1.0.5'} 已是最新版本`);
         }
       }
     } catch (err) {
@@ -2634,27 +3821,25 @@
   function renderAzureSettingsCardInner() {
     const az = state.azureStatus;
     const cfg = state.config || { azure: {} };
+    const statusLabel = az?.loggedIn
+      ? `已连接${az?.user ? `（${az.user}）` : ''}`
+      : (az?.loginInProgress
+        ? '等待浏览器完成授权…'
+        : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled === false ? '未检测到 az CLI' : '尚未登录')));
     return `
       <div class="mac-sheet-head">
         <h2>Azure DevOps</h2>
         <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
       </div>
       <p class="mac-sheet-desc">通过系统浏览器登录企业微软账号，自动探测并关联迭代看板项目。</p>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;background:#f8f9fb;border-radius:10px;border:1px solid #eaedf1">
-        <span class="status-pill-plain">
+      <div class="mac-auth-bar">
+        <span class="status-pill-plain is-truncatable" title="${esc(statusLabel)}">
           <span class="status-dot ${az?.loggedIn ? 'dot-green' : (az?.loginInProgress ? 'dot-indigo' : 'dot-gray')}"></span>
-          ${az?.loggedIn
-            ? `已连接${az?.user ? `（${esc(az.user)}）` : ''}`
-            : (az?.loginInProgress
-              ? '等待浏览器完成授权…'
-              : (az?.tokenExpired ? '登录已过期，请重新登录' : (az?.cliInstalled === false ? '未检测到 az CLI' : '尚未登录')))}
+          <span class="status-pill-text">${esc(statusLabel)}</span>
         </span>
-        <div style="display:inline-flex;gap:8px;flex-shrink:0">
+        <div class="mac-auth-actions">
           ${az?.loggedIn
-            ? `
-              <button class="btn btn-secondary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待授权…' : '重新登录'}</button>
-              <button class="btn btn-danger btn-sm" id="azLogoutBtn" type="button">退出登录</button>
-            `
+            ? `<button class="btn btn-danger btn-sm" id="azLogoutBtn" type="button">退出</button>`
             : `<button class="btn btn-primary btn-sm" id="azLoginBtn" type="button" ${az?.loginInProgress ? 'disabled' : ''}>${az?.loginInProgress ? '等待授权…' : '浏览器登录 Azure'}</button>`}
         </div>
       </div>
@@ -2707,7 +3892,7 @@
         } finally {
           if (azLogoutBtn) {
             azLogoutBtn.disabled = false;
-            azLogoutBtn.textContent = '退出登录';
+            azLogoutBtn.textContent = '退出';
           }
         }
       };
@@ -2769,7 +3954,7 @@
           }
         } catch (err) {
           azLoginBtn.disabled = false;
-          azLoginBtn.textContent = az?.loggedIn ? '重新登录' : '浏览器登录 Azure';
+          azLoginBtn.textContent = '浏览器登录 Azure';
           toast(err.message, 'error');
         }
       };
@@ -2779,6 +3964,8 @@
   function closeMacSettingsSheet() {
     state.settingsSheet = null;
     state.settingsDirty = false;
+    state.dtShowReplaceBundle = false;
+    state.dtAdminOpen = false;
     const backdrop = document.getElementById('macSheetBackdrop');
     if (backdrop) backdrop.hidden = true;
   }
@@ -2786,7 +3973,363 @@
   function openMacSettingsSheet(sheetKey) {
     state.settingsSheet = sheetKey;
     state.settingsDirty = false;
+    state.dtShowReplaceBundle = false;
     renderMacSettingsSheet();
+  }
+
+  function renderDingTalkSettingsCardInner() {
+    const cfg = state.config || { dingtalk: {} };
+    const dt = cfg.dingtalk || {};
+    const st = state.dingtalkStatus || {};
+    const isPolling = (dt.syncMode || 'polling') === 'polling';
+    const hasTeamCreds = Boolean(
+      st.hasTeamCredentials ||
+      (dt.clientId && dt.hasSecret && Array.isArray(dt.processCodes) && dt.processCodes.length > 0)
+    );
+    const isLoggedIn = Boolean(st.loggedIn || (hasTeamCreds && dt.approverUserId && dt.verifiedAt));
+    const whoLabel = dt.approverUserName
+      ? `${dt.approverUserName}（${dt.approverUserId}）`
+      : (dt.approverUserId || '');
+    const statusLabel = isLoggedIn
+      ? `已登录：${whoLabel}${st.connected ? (isPolling ? ' · 轮询中' : ' · Stream 纯推送已连接（0 轮询）') : ' · 已暂停同步'}`
+      : (st.oauthInProgress
+        ? '等待浏览器完成钉钉扫码授权…'
+        : (hasTeamCreds ? '团队凭证已就绪，请绑定你的钉钉账号' : '尚未登录（请先粘贴团队接入码）'));
+    const callbackUrl = `http://127.0.0.1:${cfg.port || 3847}/api/dingtalk/oauth/callback`;
+
+    return `
+      <div class="mac-sheet-head">
+        <h2>钉钉 OA 账号与接入</h2>
+        <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
+      </div>
+
+      ${isLoggedIn ? `
+        <div class="mac-auth-bar" style="margin-bottom:14px">
+          <span class="status-pill-plain is-truncatable" id="dtSettingsStatusPill" title="${esc(statusLabel)}">
+            <span class="status-dot dot-green"></span>
+            <span class="status-pill-text">${esc(statusLabel)}</span>
+          </span>
+          <div class="mac-auth-actions">
+            ${!st.connected ? `<button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">恢复轮询</button>` : ''}
+            <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步</button>
+            <button class="btn btn-danger btn-sm" id="dtLogoutBtn" type="button">退出</button>
+          </div>
+        </div>
+        <div class="dt-logged-summary">
+          <div>当前监听工单模板：<code>${esc((dt.processCodes || []).join(', '))}</code></div>
+          ${dt.lastSyncAt ? `<div>上次同步：${esc(relTime(dt.lastSyncAt))}</div>` : ''}
+        </div>
+      ` : `
+        <p class="mac-sheet-desc">普通成员无需填写企业 ClientId，只需粘贴管理员分享的团队接入码，再扫码或验证本人账号即可。</p>
+        <div class="dt-onboard-steps" style="margin-bottom:14px">
+          <div class="dt-step-box ${hasTeamCreds ? 'is-done' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">${hasTeamCreds ? '✓' : '1'}</span>
+              <span>第一步：团队接入码</span>
+              ${hasTeamCreds ? `<span class="dt-step-tag">已载入（${esc((dt.processCodes || []).join(', '))}）</span>` : ''}
+              ${hasTeamCreds ? `<button class="mac-plain-btn is-action" id="dtToggleReplaceBundleBtn" type="button" style="margin-left:auto;font-size:12px">${state.dtShowReplaceBundle ? '收起' : '更换接入码'}</button>` : ''}
+            </div>
+            ${(!hasTeamCreds || state.dtShowReplaceBundle) ? `
+              <div class="field-inline" style="margin-top:8px">
+                <input class="dt-inline-input" id="dtSheetBundleInput" placeholder="粘贴 DEVDESK-DT1:... 团队接入码" />
+                <button class="btn btn-primary btn-sm" id="dtSheetImportBtn" type="button">导入</button>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="dt-step-box ${!hasTeamCreds ? 'is-locked' : ''}">
+            <div class="dt-step-title">
+              <span class="dt-step-num">2</span>
+              <span>第二步：登录你本人的钉钉账号</span>
+            </div>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <button class="btn btn-primary btn-sm" id="dtQrLoginBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>${st.oauthInProgress ? '等待浏览器扫码…' : '钉钉扫码登录'}</button>
+                <span style="font-size:12px;color:var(--text-subtle)">或输手机号 / UserID 直接验证：</span>
+              </div>
+              <div class="field-inline">
+                <input class="dt-inline-input" id="dtIdentityInput" value="${esc(dt.approverUserId || '')}" placeholder="输入你的 11 位手机号或钉钉 UserID" ${!hasTeamCreds ? 'disabled' : ''} />
+                <button class="btn btn-secondary btn-sm" id="dtVerifyLoginBtn" type="button" ${!hasTeamCreds ? 'disabled' : ''}>验证并登录</button>
+              </div>
+              ${dt.verifyError ? `<div class="dt-verify-error">${esc(dt.verifyError)}</div>` : ''}
+            </div>
+          </div>
+        </div>
+      `}
+
+      <details class="dt-admin-details" id="dtAdminDetails" ${state.dtAdminOpen ? 'open' : ''}>
+        <summary>管理员：手动配置企业应用凭证 / 导出团队接入码</summary>
+        <div class="dt-admin-body">
+          <div class="form-grid">
+            <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(dt.clientId || '')}" placeholder="企业应用 ClientId" /></div>
+            <div class="field"><label>Client Secret ${dt.hasSecret ? `（已保存 ${esc(dt.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空保持原密钥不变" /></div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>指定工单模板 ProcessCode（必填白名单，多个用逗号分隔）</label>
+              <input id="dtProcessCodes" value="${esc((dt.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX-XXXX" />
+              <div style="margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--text-subtle)">在钉钉管理后台打开目标售后工单表单页，复制地址栏中的 <code style="font-family:var(--mono)">PROC-XXXX</code> 填入；仅同步此处配置的模板。</div>
+            </div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>同步方式</label>
+              <select id="dtSyncMode">
+                <option value="polling" ${isPolling ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
+                <option value="stream" ${dt.syncMode === 'stream' ? 'selected' : ''}>Stream 纯实时推送（0 定时轮询 · 省 99% API 额度，仅限新建专用应用）</option>
+              </select>
+            </div>
+            <div class="field" style="grid-column:1 / -1">
+              <label>你的个人钉钉 UserID（管理员自用可选）</label>
+              <div class="field-inline">
+                <input id="dtApproverUserId" value="${esc(dt.approverUserId || '')}" placeholder="员工 UserID（也可在上方直接扫码或手机号登录）" />
+                <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
+              </div>
+            </div>
+          </div>
+          <div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:#f5f7fb;font-size:11.5px;line-height:1.45;color:var(--text-muted)">
+            开启同事「钉钉扫码登录」：请在钉钉开放平台该应用的「登录与分享 → 回调域名」添加 <code style="font-family:var(--mono);user-select:all">${esc(callbackUrl)}</code>
+          </div>
+          <div class="check-row">
+            <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${dt.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单</label>
+            <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${dt.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
+          </div>
+          <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-secondary btn-sm" id="dtInlineExportBtn" type="button">复制团队接入码</button>
+            <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存应用配置</button>
+          </div>
+        </div>
+      </details>
+    `;
+  }
+
+  function bindDingTalkSettingsCardActions() {
+    const card = document.getElementById('dtSettingsCard');
+    if (!card) return;
+    const cfg = state.config || { dingtalk: {} };
+
+    card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
+    const adminDetails = document.getElementById('dtAdminDetails');
+    if (adminDetails) {
+      adminDetails.addEventListener('toggle', () => {
+        state.dtAdminOpen = adminDetails.open;
+      });
+    }
+    card.querySelectorAll('input, textarea, select').forEach((el) => {
+      el.addEventListener('input', () => (state.settingsDirty = true));
+      el.addEventListener('change', () => (state.settingsDirty = true));
+    });
+
+    const toggleRepBtn = document.getElementById('dtToggleReplaceBundleBtn');
+    if (toggleRepBtn) {
+      toggleRepBtn.onclick = () => {
+        state.dtShowReplaceBundle = !state.dtShowReplaceBundle;
+        renderMacSettingsSheet();
+      };
+    }
+
+    const importBtn = document.getElementById('dtSheetImportBtn');
+    if (importBtn) {
+      importBtn.onclick = async () => {
+        const bundle = document.getElementById('dtSheetBundleInput')?.value.trim() || '';
+        if (!bundle) return toast('请先粘贴 DEVDESK-DT1:... 团队接入码', 'error');
+        importBtn.disabled = true;
+        try {
+          await api('/api/dingtalk/import-bundle', { method: 'POST', body: JSON.stringify({ bundle }) });
+          state.dtShowReplaceBundle = false;
+          state.settingsDirty = false;
+          toast('团队接入码已载入，请继续完成第二步登录你的钉钉账号');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+          importBtn.disabled = false;
+        }
+      };
+    }
+
+    const qrBtn = document.getElementById('dtQrLoginBtn');
+    if (qrBtn) {
+      qrBtn.onclick = async () => {
+        qrBtn.disabled = true;
+        qrBtn.textContent = '拉起扫码页…';
+        try {
+          await api('/api/dingtalk/oauth/start', { method: 'POST', body: '{}' });
+          state.settingsDirty = false;
+          toast('已在系统浏览器打开钉钉扫码页，手机扫码确认后此处将自动显示已登录');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+          qrBtn.disabled = false;
+          qrBtn.textContent = '钉钉扫码登录';
+        }
+      };
+    }
+
+    const verifyBtn = document.getElementById('dtVerifyLoginBtn');
+    if (verifyBtn) {
+      verifyBtn.onclick = async () => {
+        const identity = document.getElementById('dtIdentityInput')?.value.trim() || '';
+        if (!identity) return toast('请输入你的 11 位手机号或钉钉 UserID', 'error');
+        verifyBtn.disabled = true;
+        verifyBtn.textContent = '验证中…';
+        try {
+          const r = await api('/api/dingtalk/verify', { method: 'POST', body: JSON.stringify({ identity }) });
+          state.settingsDirty = false;
+          toast(`钉钉已登录：${r.userName ? `${r.userName}（${r.userId}）` : r.userId} · 售后工单同步正常`);
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          state.settingsDirty = false;
+          toast(err.message, 'error');
+          await loadState(true, { forceSettingsRender: true });
+        }
+      };
+    }
+
+    const logoutBtn = document.getElementById('dtLogoutBtn');
+    if (logoutBtn) {
+      logoutBtn.onclick = async () => {
+        logoutBtn.disabled = true;
+        logoutBtn.textContent = '退出中';
+        try {
+          await api('/api/dingtalk/logout', { method: 'POST', body: '{}' });
+          state.settingsDirty = false;
+          toast('已退出个人钉钉账号（团队接入凭证已保留，可随时重新登录）');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+          logoutBtn.disabled = false;
+          logoutBtn.textContent = '退出';
+        }
+      };
+    }
+
+    const collectDtPayload = () => {
+      const codesRaw = document.getElementById('dtProcessCodes')?.value || '';
+      const processCodes = codesRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+      return {
+        clientId: document.getElementById('dtClientId')?.value.trim() || '',
+        clientSecret: document.getElementById('dtClientSecret')?.value.trim() || '',
+        syncMode: document.getElementById('dtSyncMode')?.value || 'polling',
+        approverUserId: document.getElementById('dtApproverUserId')?.value.trim() || '',
+        processCodes,
+        onlyMyPendingTask: document.getElementById('dtOnlyMine') ? document.getElementById('dtOnlyMine').checked : true,
+        autoConnect: document.getElementById('dtAutoConnect') ? document.getElementById('dtAutoConnect').checked : false,
+      };
+    };
+
+    const saveDtBtn = document.getElementById('saveDtBtn');
+    if (saveDtBtn) {
+      saveDtBtn.onclick = async () => {
+        const payload = collectDtPayload();
+        saveDtBtn.disabled = true;
+        saveDtBtn.textContent = '保存中…';
+        try {
+          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: payload }) });
+          state.settingsDirty = false;
+          // 若管理员同时填齐了个人 UserID 与模板，顺带自动跑一次三步握手自检激活已登录态
+          if (payload.clientId && (payload.clientSecret || cfg.dingtalk?.hasSecret) && payload.processCodes.length > 0 && payload.approverUserId) {
+            try {
+              const vr = await api('/api/dingtalk/verify', { method: 'POST', body: '{}' });
+              toast(`应用配置已保存并登录成功：${vr.userName ? `${vr.userName}（${vr.userId}）` : vr.userId}`);
+            } catch (vErr) {
+              toast(`配置已保存，但连通性自检未通过：${vErr.message}`, 'error');
+            }
+          } else {
+            toast('企业应用凭证已保存（本机权限 0600），可导出团队接入码发给同事');
+          }
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          const latestBtn = document.getElementById('saveDtBtn');
+          if (latestBtn) {
+            latestBtn.disabled = false;
+            latestBtn.textContent = '保存应用配置';
+          }
+        }
+      };
+    }
+
+    const inlineExpBtn = document.getElementById('dtInlineExportBtn');
+    if (inlineExpBtn) {
+      inlineExpBtn.onclick = async () => {
+        try {
+          if (state.settingsDirty) {
+            await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
+            state.settingsDirty = false;
+          }
+          const r = await api('/api/dingtalk/export-bundle', { method: 'POST' });
+          openModal({
+            title: '复制钉钉团队接入码',
+            desc: '发给本部门同事粘贴到第一步即可免填 ClientId / Secret / 模板码（已自动剔除你的个人 UserID，仅限内部私发）。',
+            withInput: true,
+            initialValue: r.bundle,
+            readOnly: true,
+            confirmText: '复制并关闭',
+            onConfirm: async (val) => {
+              const copied = await copyText(val);
+              toast(copied ? '已复制团队接入码' : '复制失败，请手动选中后按 ⌘C', copied ? 'info' : 'error');
+            },
+          });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
+
+    const lookupBtn = document.getElementById('lookupUserBtn');
+    if (lookupBtn) {
+      lookupBtn.onclick = () => {
+        openModal({
+          title: '用手机号查询钉钉 UserID',
+          desc: '仅调用钉钉只读通讯录接口换取你的 UserID，不会保存手机号到本地。',
+          withInput: true,
+          placeholder: '输入你绑定钉钉的 11 位手机号',
+          confirmText: '查询并回填',
+          onConfirm: async (mobile) => {
+            try {
+              const r = await api('/api/dingtalk/lookup-user', { method: 'POST', body: JSON.stringify({ mobile }) });
+              const uidEl = document.getElementById('dtApproverUserId');
+              if (uidEl) uidEl.value = r.userId;
+              const idEl = document.getElementById('dtIdentityInput');
+              if (idEl) idEl.value = r.userId;
+              state.settingsDirty = true;
+              toast(`已查到 UserID：${r.userId}`);
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          },
+        });
+      };
+    }
+
+    const syncBtn = document.getElementById('syncOaSettingsBtn');
+    if (syncBtn) {
+      syncBtn.onclick = async () => {
+        syncBtn.disabled = true;
+        syncBtn.textContent = '同步中';
+        try {
+          const r = await api('/api/dingtalk/sync', { method: 'POST' });
+          toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          const latestBtn = document.getElementById('syncOaSettingsBtn') || syncBtn;
+          latestBtn.disabled = false;
+          latestBtn.textContent = '立即同步';
+        }
+      };
+    }
+
+    const connectBtn = document.getElementById('connectDtBtn');
+    if (connectBtn) {
+      connectBtn.onclick = async () => {
+        try {
+          await api('/api/dingtalk/connect', { method: 'POST' });
+          toast('已恢复只读定时轮询');
+          await loadState(true, { forceSettingsRender: true });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+    }
   }
 
   function renderMacSettingsSheet() {
@@ -2808,146 +4351,8 @@
     }
 
     if (state.settingsSheet === 'dingtalk') {
-      const isPolling = (cfg.dingtalk?.syncMode || 'polling') === 'polling';
-      card.innerHTML = `
-        <div class="mac-sheet-head">
-          <h2>钉钉 OA 审批接入</h2>
-          <button class="mac-plain-btn" data-close-mac-sheet="1" type="button" aria-label="关闭">${macIcon('close', 18)}</button>
-        </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;background:#f8f9fb;border-radius:10px;border:1px solid #eaedf1;margin-bottom:14px">
-          <span class="status-pill-plain" id="dtSettingsStatusPill">
-            <span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}
-          </span>
-          <div style="display:inline-flex;gap:8px">
-            <button class="btn btn-secondary btn-sm" id="syncOaSettingsBtn" type="button">立即同步 OA</button>
-            <button class="btn btn-secondary btn-sm" id="connectDtBtn" type="button">${state.dingtalkStatus?.connected ? (isPolling ? '停止自动轮询' : '断开连接') : (isPolling ? '开启自动轮询' : '连接钉钉')}</button>
-          </div>
-        </div>
-        <div class="form-grid">
-          <div class="field"><label>Client ID (AppKey)</label><input id="dtClientId" value="${esc(cfg.dingtalk?.clientId || '')}" placeholder="企业应用 ClientId" /></div>
-          <div class="field"><label>Client Secret ${cfg.dingtalk?.hasSecret ? `（已保存 ${esc(cfg.dingtalk.secretPreview)}）` : ''}</label><input id="dtClientSecret" type="password" placeholder="留空保持原密钥不变" /></div>
-          <div class="field" style="grid-column:1 / -1">
-            <label>同步方式</label>
-            <select id="dtSyncMode">
-              <option value="polling" ${isPolling ? 'selected' : ''}>仅只读定时轮询（复用线上应用推荐，绝不抢事件）</option>
-              <option value="stream" ${cfg.dingtalk?.syncMode === 'stream' ? 'selected' : ''}>Stream 实时长连接 + 轮询（仅限新建专用应用）</option>
-            </select>
-          </div>
-          <div class="field" style="grid-column:1 / -1">
-            <label>你的钉钉 UserID（仅拉取流转到你的审批单）</label>
-            <div class="field-inline">
-              <input id="dtApproverUserId" value="${esc(cfg.dingtalk?.approverUserId || '')}" placeholder="员工 UserID" />
-              <button class="btn btn-secondary btn-sm" id="lookupUserBtn" type="button">手机号查ID</button>
-            </div>
-          </div>
-          <div class="field" style="grid-column:1 / -1">
-            <label>指定工单模板 ProcessCode（必填白名单，多个用逗号分隔）</label>
-            <input id="dtProcessCodes" value="${esc((cfg.dingtalk?.processCodes || []).join(', '))}" placeholder="如：PROC-XXXX-XXXX" />
-            <div style="margin-top:5px;font-size:11.5px;line-height:1.45;color:var(--text-subtle)">在钉钉管理后台打开目标售后工单表单页，复制浏览器地址栏中的 <code style="font-family:var(--mono)">PROC-XXXX</code> 填入；仅同步此处配置的模板，无需开通全公司模板列表权限。</div>
-          </div>
-        </div>
-        <div class="check-row">
-          <label class="check-label"><input type="checkbox" id="dtOnlyMine" ${cfg.dingtalk?.onlyMyPendingTask !== false ? 'checked' : ''} /> 仅拉取当前审批节点流转到我的工单</label>
-          <label class="check-label"><input type="checkbox" id="dtAutoConnect" ${cfg.dingtalk?.autoConnect ? 'checked' : ''} /> 启动应用时自动开启同步</label>
-        </div>
-        <div class="mac-sheet-foot">
-          ${cfg.dingtalk?.lastSyncAt ? `<span style="font-size:12px;color:var(--text-subtle)">上次同步：${esc(relTime(cfg.dingtalk.lastSyncAt))}</span>` : '<span></span>'}
-          <div class="mac-sheet-foot-right">
-            <button class="btn btn-secondary btn-sm" data-close-mac-sheet="1" type="button">关闭</button>
-            <button class="btn btn-primary btn-sm" id="saveDtBtn" type="button">保存配置</button>
-          </div>
-        </div>
-      `;
-
-      card.querySelectorAll('[data-close-mac-sheet]').forEach((b) => (b.onclick = closeMacSettingsSheet));
-      card.querySelectorAll('input, textarea, select').forEach((el) => {
-        el.addEventListener('input', () => (state.settingsDirty = true));
-        el.addEventListener('change', () => (state.settingsDirty = true));
-      });
-
-      const collectDtPayload = () => {
-        const codesRaw = document.getElementById('dtProcessCodes').value;
-        const processCodes = codesRaw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-        return {
-          clientId: document.getElementById('dtClientId').value.trim(),
-          clientSecret: document.getElementById('dtClientSecret').value.trim(),
-          syncMode: document.getElementById('dtSyncMode').value,
-          approverUserId: document.getElementById('dtApproverUserId').value.trim(),
-          processCodes,
-          onlyMyPendingTask: document.getElementById('dtOnlyMine').checked,
-          autoConnect: document.getElementById('dtAutoConnect').checked,
-        };
-      };
-
-      document.getElementById('saveDtBtn').onclick = async () => {
-        try {
-          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-          toast('钉钉 OA 配置已保存（本机权限 0600）');
-          state.settingsSheet = null;
-          state.settingsDirty = false;
-          await loadState(true, { forceSettingsRender: true });
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
-
-      document.getElementById('lookupUserBtn').onclick = () => {
-        openModal({
-          title: '用手机号查询钉钉 UserID',
-          desc: '仅调用钉钉只读通讯录接口换取你的 UserID，不会保存手机号到本地。',
-          withInput: true,
-          placeholder: '输入你绑定钉钉的 11 位手机号',
-          confirmText: '查询并回填',
-          onConfirm: async (mobile) => {
-            try {
-              const r = await api('/api/dingtalk/lookup-user', { method: 'POST', body: JSON.stringify({ mobile }) });
-              const uidEl = document.getElementById('dtApproverUserId');
-              if (uidEl) uidEl.value = r.userId;
-              state.settingsDirty = true;
-              toast(`已查到 UserID：${r.userId}`);
-            } catch (err) {
-              toast(err.message, 'error');
-            }
-          },
-        });
-      };
-
-      document.getElementById('syncOaSettingsBtn').onclick = async () => {
-        const btn = document.getElementById('syncOaSettingsBtn');
-        btn.disabled = true;
-        btn.textContent = '同步中';
-        try {
-          await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-          const r = await api('/api/dingtalk/sync', { method: 'POST' });
-          toast(`OA 同步完成：新增 ${r.synced}，更新 ${r.updated}，归档 ${r.archived || 0}，撤销 ${r.canceled}`);
-          state.settingsDirty = false;
-          await loadState(true, { forceSettingsRender: true });
-        } catch (err) {
-          toast(err.message, 'error');
-        } finally {
-          const latestBtn = document.getElementById('syncOaSettingsBtn') || btn;
-          latestBtn.disabled = false;
-          latestBtn.textContent = '立即同步 OA';
-        }
-      };
-
-      document.getElementById('connectDtBtn').onclick = async () => {
-        try {
-          const curPolling = (document.getElementById('dtSyncMode')?.value || cfg.dingtalk?.syncMode || 'polling') === 'polling';
-          if (state.dingtalkStatus?.connected) {
-            await api('/api/dingtalk/disconnect', { method: 'POST' });
-            toast(curPolling ? '已停止自动轮询' : '已断开钉钉长连接');
-          } else {
-            await api('/api/config', { method: 'PUT', body: JSON.stringify({ dingtalk: collectDtPayload() }) });
-            await api('/api/dingtalk/connect', { method: 'POST' });
-            toast(curPolling ? '已开启只读定时轮询' : '钉钉 OA Stream 网关已连接');
-          }
-          state.settingsDirty = false;
-          await loadState(true, { forceSettingsRender: true });
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      };
+      card.innerHTML = `<div id="dtSettingsCard">${renderDingTalkSettingsCardInner()}</div>`;
+      bindDingTalkSettingsCardActions();
       return;
     }
 
@@ -3264,16 +4669,7 @@
           renderSettingsPage();
         };
       });
-      const archSearch = document.getElementById('archSearch');
-      archSearch.addEventListener('input', () => {
-        state.archiveSearch = archSearch.value;
-        renderSettingsPage();
-        const el = document.getElementById('archSearch');
-        if (el) {
-          el.focus();
-          el.setSelectionRange(el.value.length, el.value.length);
-        }
-      });
+      bindComposingSearchInput('archSearch', 'archiveSearch', renderSettingsPage);
       els.detailPane.querySelectorAll('[data-unarchive-id]').forEach((b) => {
         b.onclick = async () => {
           await api(`/api/tasks/${encodeURIComponent(b.dataset.unarchiveId)}/unarchive`, { method: 'POST' });
@@ -3581,12 +4977,42 @@
     }
   }
 
-  function renderDetail() {
-    if (state.nav === 'inbox') return renderInboxBoard();
-    if (state.nav === 'dingtalk') return renderDingTalkPage();
-    if (state.nav === 'settings') return renderSettingsPage();
-    if (state.nav === 'sprint') return renderSprintBoard();
-    return renderInboxBoard();
+  function renderDetail({ fromBackground = false } = {}) {
+    if (fromBackground && isActiveSearchComposing()) {
+      state._pendingDetailRender = true;
+      return;
+    }
+    const activeEl = document.activeElement;
+    const preserveSearchFocus =
+      fromBackground && activeEl && SEARCH_INPUT_IDS.has(activeEl.id)
+        ? {
+            id: activeEl.id,
+            value: activeEl.value,
+            start: activeEl.selectionStart,
+            end: activeEl.selectionEnd,
+          }
+        : null;
+    state._pendingDetailRender = false;
+    if (state.nav === 'inbox') renderInboxBoard();
+    else if (state.nav === 'dingtalk') renderDingTalkPage();
+    else if (state.nav === 'settings') renderSettingsPage();
+    else if (state.nav === 'sprint') renderSprintBoard();
+    else renderInboxBoard();
+
+    if (preserveSearchFocus) {
+      const next = document.getElementById(preserveSearchFocus.id);
+      if (next) {
+        if (next.value !== preserveSearchFocus.value) {
+          next.value = preserveSearchFocus.value;
+        }
+        next.focus();
+        try {
+          next.setSelectionRange(preserveSearchFocus.start, preserveSearchFocus.end);
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   function render() {
@@ -3618,8 +5044,52 @@
   els.drawerBackdrop.addEventListener('click', (e) => {
     if (e.target === els.drawerBackdrop) closeDrawer();
   });
+
+  // 抽屉内任意缩略图点击弹大图 + 图片加载失败优雅降级（不依赖内联事件处理器）
+  els.drawerPanel.addEventListener('click', (e) => {
+    const moreMenu = els.drawerPanel.querySelector('#chatMoreMenu[open]');
+    if (moreMenu && !moreMenu.contains(e.target)) {
+      moreMenu.removeAttribute('open');
+    }
+    const picBtn = e.target.closest?.('[data-lightbox-src]');
+    if (!picBtn || picBtn.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openImageLightbox({
+      src: picBtn.dataset.lightboxSrc,
+      name: picBtn.dataset.lightboxName || '卡片截图',
+      triggerEl: picBtn,
+    });
+  });
+  els.drawerPanel.addEventListener('error', (e) => {
+    const imgEl = e.target;
+    if (!(imgEl instanceof HTMLImageElement)) return;
+    const btn = imgEl.closest('.task-pic-btn');
+    if (!btn) return;
+    btn.classList.add('is-broken');
+    btn.removeAttribute('data-lightbox-src');
+    btn.disabled = true;
+    const frame = btn.querySelector('.task-pic-frame');
+    if (frame) {
+      frame.innerHTML = `<span class="task-pic-broken-tip">图片暂无法加载（请确认 Azure 已登录后点「同步」刷新）</span>`;
+    }
+  }, true);
+
+  // 大图弹窗：点击图片本体保持打开，点击图片外任意空白区域或右上角 × 即刻关闭大图（不误关底层任务抽屉）
+  if (els.imgLightboxBackdrop) {
+    els.imgLightboxBackdrop.addEventListener('click', (e) => {
+      if (e.target === els.imgLightboxImg) return;
+      closeImageLightbox();
+    });
+  }
+
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (els.imgLightboxBackdrop && !els.imgLightboxBackdrop.hidden) {
+      e.preventDefault();
+      closeImageLightbox();
+      return;
+    }
     if (!els.modalBackdrop.hidden) {
       els.modalCancel?.click();
       return;
@@ -3642,8 +5112,10 @@
         const task = state.tasks.find((t) => t.id === payload.taskId);
         if (task) {
           task.runStage = payload.runStage;
+          const shortStage = String(payload.runStage || 'AI 执行中').replace(/[。.…]+$/g, '');
           document.querySelectorAll(`[data-stage-id="${CSS.escape(task.id)}"]`).forEach((pill) => {
-            pill.innerHTML = `<span class="status-dot dot-indigo"></span>${esc(payload.runStage)}`;
+            pill.textContent = shortStage;
+            pill.title = payload.runStage || '';
           });
           const bar = document.getElementById('liveStageBar');
           const activeTaskId = state.drawerTaskId || state.selectedId;
@@ -3680,7 +5152,12 @@
             renderDetail();
           } else {
             const azCard = document.getElementById('azSettingsCard');
-            if (azCard && !azCard.contains(document.activeElement)) {
+            const hasAzInputFocus = Boolean(
+              azCard &&
+              azCard.contains(document.activeElement) &&
+              ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+            );
+            if (azCard && (!hasAzInputFocus || (!wasLoggedIn && nextAz.loggedIn))) {
               azCard.innerHTML = renderAzureSettingsCardInner();
               bindAzureSettingsCardActions();
             }
@@ -3693,7 +5170,20 @@
     });
     es.addEventListener('dingtalk:status', (e) => {
       try {
-        state.dingtalkStatus = JSON.parse(e.data);
+        const nextDt = JSON.parse(e.data);
+        const wasLoggedIn = Boolean(state.dingtalkStatus?.loggedIn);
+        const wasOauthPending = Boolean(state.dingtalkStatus?.oauthInProgress);
+        state.dingtalkStatus = nextDt;
+        if (state.config?.dingtalk) {
+          if (nextDt.approverUserId !== undefined) state.config.dingtalk.approverUserId = nextDt.approverUserId;
+          if (nextDt.approverUserName !== undefined) state.config.dingtalk.approverUserName = nextDt.approverUserName;
+          if (nextDt.verifiedAt !== undefined) state.config.dingtalk.verifiedAt = nextDt.verifiedAt;
+          if (nextDt.verifyError !== undefined) state.config.dingtalk.verifyError = nextDt.verifyError;
+        }
+        if (!wasLoggedIn && nextDt.loggedIn && wasOauthPending) {
+          const who = nextDt.approverUserName ? `${nextDt.approverUserName}（${nextDt.approverUserId}）` : nextDt.approverUserId;
+          toast(`钉钉已扫码登录（${who}），售后工单同步已开启`);
+        }
         if (state.nav === 'settings') {
           const hasSettingsFocus =
             state.settingsTab === 'general' &&
@@ -3702,18 +5192,30 @@
           if (state.settingsTab === 'general' && !state.settingsDirty && !hasSettingsFocus && !state.settingsSheet) {
             renderDetail();
           } else {
-            const dtPill = document.getElementById('dtSettingsStatusPill');
-            if (dtPill) {
-              dtPill.innerHTML = `<span class="status-dot ${state.dingtalkStatus?.connected ? 'dot-green' : 'dot-gray'}"></span>${esc(state.dingtalkStatus?.status || '未连接')}`;
-            }
-            const connectBtn = document.getElementById('connectDtBtn');
-            if (connectBtn) {
-              const modeVal = document.getElementById('dtSyncMode')?.value || state.config?.dingtalk?.syncMode || 'polling';
-              connectBtn.textContent = state.dingtalkStatus?.connected
-                ? (modeVal === 'polling' ? '停止自动轮询' : '断开连接')
-                : (modeVal === 'polling' ? '开启自动轮询' : '连接钉钉');
+            const dtCard = document.getElementById('dtSettingsCard');
+            const hasDtInputFocus = Boolean(
+              dtCard &&
+              dtCard.contains(document.activeElement) &&
+              ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
+            );
+            if (dtCard && !state.settingsDirty && !hasDtInputFocus) {
+              dtCard.innerHTML = renderDingTalkSettingsCardInner();
+              bindDingTalkSettingsCardActions();
+            } else if (dtCard) {
+              const qrBtnEl = document.getElementById('dtQrLoginBtn');
+              if (qrBtnEl) {
+                qrBtnEl.disabled = !nextDt.hasTeamCredentials;
+                qrBtnEl.textContent = nextDt.oauthInProgress ? '等待浏览器扫码…' : '钉钉扫码登录';
+              }
             }
             updateMacSettingsRowsInPlace();
+          }
+        } else if (state.nav === 'dingtalk') {
+          const hasDtFocus =
+            els.detailPane.contains(document.activeElement) &&
+            ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+          if (!hasDtFocus) {
+            renderDingTalkPage();
           }
         }
         if (state.nav === 'inbox') {

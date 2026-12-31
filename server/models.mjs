@@ -63,6 +63,22 @@ export function isValidReasoningEffort(v) {
   return VALID_REASONING_EFFORTS.includes(v.trim().toLowerCase());
 }
 
+/**
+ * 校验模型 ID 是否与目标引擎兼容，拦截跨引擎残留导致的子进程启动即崩。
+ */
+export function isModelCompatibleWithEngine(engine, modelId) {
+  const id = String(modelId || '').trim();
+  if (!id) return true;
+  if (!isValidModelId(id)) return false;
+  if (engine === 'codex') {
+    return !/^(?:gemini|claude)-/i.test(id);
+  }
+  if (engine === 'agy') {
+    return !/^(?:gpt-|o[134](?:-|$)|codex-)/i.test(id);
+  }
+  return true;
+}
+
 function cloneFamilies(families) {
   return (Array.isArray(families) ? families : []).map((f) => ({
     id: f.id,
@@ -82,11 +98,14 @@ function cloneResult(res) {
   if (res.defaultReasoningEffort !== undefined) {
     out.defaultReasoningEffort = res.defaultReasoningEffort;
   }
+  if (res.stale) {
+    out.stale = true;
+  }
   return out;
 }
 
 /**
- * 将 AGY 扁平模型列表按尾部推理强度后缀聚合为三级 family 结构。
+ * 将 AGY 扁平模型列表按尾部推理强度后缀聚合为三级 family 结构（同名无后缀与有后缀模型自动归并同一家族）。
  */
 export function buildAgyFamilies(models = []) {
   const ordered = [];
@@ -94,51 +113,47 @@ export function buildAgyFamilies(models = []) {
 
   for (const m of Array.isArray(models) ? models : []) {
     if (!m || !m.id) continue;
-    const match = String(m.id).match(AGY_LEVEL_SUFFIX_RE);
-    if (!match) {
-      ordered.push({
-        id: m.id,
-        label: m.label || m.id,
-        defaultLevel: 'default',
-        levels: [{ level: 'default', label: '默认', modelId: m.id }],
-      });
-      continue;
-    }
-
-    const familyId = match[1];
-    const level = match[2].toLowerCase();
-    const baseLabel = String(m.label || m.id).replace(AGY_LABEL_SUFFIX_RE, '').trim() || familyId;
+    const rawId = String(m.id);
+    const match = rawId.match(AGY_LEVEL_SUFFIX_RE);
+    const familyId = match ? match[1] : rawId;
+    const level = match ? match[2].toLowerCase() : 'default';
+    const baseLabel = match
+      ? (String(m.label || rawId).replace(AGY_LABEL_SUFFIX_RE, '').trim() || familyId)
+      : (m.label || rawId);
 
     let fam = grouped.get(familyId);
     if (!fam) {
       fam = {
         id: familyId,
         label: baseLabel,
-        defaultLevel: 'medium',
+        defaultLevel: match ? 'medium' : 'default',
         levels: [],
       };
       grouped.set(familyId, fam);
       ordered.push(fam);
+    } else if (match && fam.label === fam.id && baseLabel !== familyId) {
+      fam.label = baseLabel;
     }
 
     if (!fam.levels.some((lv) => lv.level === level)) {
       fam.levels.push({
         level,
-        label: EFFORT_LABELS[level] || level,
-        modelId: m.id,
+        label: level === 'default' ? '默认' : (EFFORT_LABELS[level] || level),
+        modelId: rawId,
       });
     }
   }
 
+  const levelRank = (lv) => (lv === 'default' ? -1 : EFFORT_ORDER.indexOf(lv));
   for (const fam of grouped.values()) {
     fam.levels.sort((a, b) => {
-      const ia = EFFORT_ORDER.indexOf(a.level);
-      const ib = EFFORT_ORDER.indexOf(b.level);
-      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+      const ia = levelRank(a.level);
+      const ib = levelRank(b.level);
+      return (ia === -2 ? 999 : ia) - (ib === -2 ? 999 : ib);
     });
     fam.defaultLevel = fam.levels.some((lv) => lv.level === 'medium')
       ? 'medium'
-      : (fam.levels[0]?.level || 'medium');
+      : (fam.levels.some((lv) => lv.level === 'default') ? 'default' : (fam.levels[0]?.level || 'medium'));
   }
 
   return ordered;
@@ -194,7 +209,9 @@ export function buildCodexFamilies(cachedList = [], fallbackModels = [], default
       label,
       defaultLevel: availableLevels.includes(preferredEffort)
         ? preferredEffort
-        : (availableLevels[0] || 'medium'),
+        : (preferredEffort === 'max' && availableLevels.includes('xhigh')
+          ? 'xhigh'
+          : (availableLevels.includes('medium') ? 'medium' : (availableLevels[0] || 'medium'))),
       levels: availableLevels.map((lv) => ({
         level: lv,
         label: EFFORT_LABELS[lv] || lv,
@@ -249,8 +266,11 @@ export async function listAgyModels(agyBin = 'agy', { force = false } = {}) {
     });
     const models = parseAgyModelsOutput(stdout);
     if (models.length > 0) {
+      const resolvedDefault = models.some((m) => m.id === DEFAULT_AGY_MODEL)
+        ? DEFAULT_AGY_MODEL
+        : models[0].id;
       const data = {
-        defaultModel: DEFAULT_AGY_MODEL,
+        defaultModel: resolvedDefault,
         source: 'cli',
         models,
         families: buildAgyFamilies(models),
@@ -259,7 +279,10 @@ export async function listAgyModels(agyBin = 'agy', { force = false } = {}) {
       return cloneResult(data);
     }
   } catch {
-    // 失败时回退内置兜底列表
+    // 强制刷新失败但已有上次有效探测缓存时，返回标记 stale 的缓存以避免回退抖动
+    if (cached?.data) {
+      return cloneResult({ ...cached.data, stale: true });
+    }
   }
 
   const fallbackModels = FALLBACK_AGY_MODELS.map((m) => ({ ...m }));
@@ -365,10 +388,10 @@ export async function listAllEngineModels(cfg = {}, { force = false, codexHome }
   const agyOverride = typeof cfg?.defaultModels?.agy === 'string' ? cfg.defaultModels.agy.trim() : '';
   const codexOverride = typeof cfg?.defaultModels?.codex === 'string' ? cfg.defaultModels.codex.trim() : '';
 
-  if (isValidModelId(agyOverride)) {
+  if (isValidModelId(agyOverride) && isModelCompatibleWithEngine('agy', agyOverride)) {
     agy.defaultModel = agyOverride;
   }
-  if (isValidModelId(codexOverride)) {
+  if (isValidModelId(codexOverride) && isModelCompatibleWithEngine('codex', codexOverride)) {
     codex.defaultModel = codexOverride;
   }
 

@@ -112,7 +112,7 @@ function resolveConversationFile(taskId) {
   return target;
 }
 
-// 轻量追加单步对话记录（每单最多保留最近 100 行，绝不存完整 Prompt / rawOutput / diff）
+// 轻量追加单步对话记录（每单最多保留最近 100 行，rawOutput 截断保留 <=2400 字，绝不污染 state.json）
 export function appendTaskConversation(taskId, entry = {}) {
   try {
     const file = resolveConversationFile(taskId);
@@ -129,6 +129,9 @@ export function appendTaskConversation(taskId, entry = {}) {
       summary: String(entry.summary || '').trim().slice(0, 300),
       ...(Array.isArray(entry.details) && entry.details.length > 0
         ? { details: entry.details.map((s) => String(s || '').trim().slice(0, 120)).filter(Boolean).slice(0, 8) }
+        : {}),
+      ...(typeof entry.rawOutput === 'string' && entry.rawOutput.trim()
+        ? { rawOutput: entry.rawOutput.trim().slice(0, 2400) }
         : {}),
     };
     fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -170,6 +173,30 @@ export function readTaskConversation(taskId, { limit = 100 } = {}) {
   }
 }
 
+export function clearTaskConversation(taskId) {
+  try {
+    const file = resolveConversationFile(taskId);
+    if (fs.existsSync(file)) {
+      fs.rmSync(file, { force: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function renameTaskConversation(oldTaskId, newTaskId) {
+  try {
+    const src = resolveConversationFile(oldTaskId);
+    const dst = resolveConversationFile(newTaskId);
+    if (!fs.existsSync(src) || src === dst) return false;
+    fs.renameSync(src, dst);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function clampMaxConcurrentRuns(value) {
   if (value === undefined || value === null || value === '') return 2;
   const num = Number(value);
@@ -205,10 +232,13 @@ export function defaultConfig() {
       syncMode: 'polling', // polling（仅只读定时轮询，复用线上应用推荐）| stream（仅限新建专用应用）
       processCodes: [],
       approverUserId: '',
+      approverUserName: '',
       onlyMyPendingTask: true,
       pollIntervalSec: 120,
       lookbackDays: 30,
       autoConnect: false,
+      verifiedAt: null,
+      verifyError: '',
       lastStatus: '未配置',
       lastSyncAt: null,
     },
@@ -342,10 +372,13 @@ export function getSafeConfig(cfg) {
       syncMode: cfg.dingtalk?.syncMode === 'stream' ? 'stream' : 'polling',
       processCodes: Array.isArray(cfg.dingtalk?.processCodes) ? cfg.dingtalk.processCodes : [],
       approverUserId: cfg.dingtalk?.approverUserId || '',
+      approverUserName: cfg.dingtalk?.approverUserName || '',
       onlyMyPendingTask: cfg.dingtalk?.onlyMyPendingTask !== false,
       pollIntervalSec: Number(cfg.dingtalk?.pollIntervalSec || 120),
       lookbackDays: Number(cfg.dingtalk?.lookbackDays || 30),
       autoConnect: Boolean(cfg.dingtalk?.autoConnect),
+      verifiedAt: cfg.dingtalk?.verifiedAt || null,
+      verifyError: cfg.dingtalk?.verifyError || '',
       lastStatus: cfg.dingtalk?.lastStatus || '未配置',
       lastSyncAt: cfg.dingtalk?.lastSyncAt || null,
     },
