@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,7 +45,7 @@ export function engineEnv(bin) {
 }
 
 // Read only account presence and catalog metadata. Never request tokens or expose account fields.
-export function codexCatalog(bin, timeout = 12000) {
+export function codexCatalog(bin, timeout = 30000, onAccount) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, ['app-server'], { env: engineEnv(bin), stdio: ['pipe','pipe','ignore'] });
     const lines = createInterface({ input: child.stdout });
@@ -72,13 +73,26 @@ export function codexCatalog(bin, timeout = 12000) {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       if (done || !msg?.id) return;
-      if (msg.error) return finish(/unauthorized|not logged in|authentication required/i.test(msg.error.message) ? 'login' : 'unsupported');
+      if (msg.error) {
+        const reason = msg.error.message || '';
+        if (/unauthorized|not logged in|authentication required/i.test(reason)) return finish('login');
+        return finish(/network|ECONN|ENOTFOUND|connection|timed? ?out/i.test(reason) ? 'network error' : 'unsupported');
+      }
       const result = msg.result;
       if (msg.id === 1) {
         send(undefined, 'initialized');
         send(2, 'account/read', { refreshToken: false });
       } else if (msg.id === 2) {
         if (!result?.account && result?.requiresOpenaiAuth !== false) return finish('login');
+        // Cache only after a live account check. Never persist identifiers.
+        const account = result?.account;
+        const scope = account?.email || account?.id
+          ? createHash('sha256').update(JSON.stringify([account.type, account.id, account.email, account.planType])).digest('hex') : '';
+        const cached = onAccount?.(scope);
+        if (cached) {
+          models.push(...cached);
+          return finish();
+        }
         send(++request, 'model/list', { includeHidden: false });
       } else if (msg.id === request && Array.isArray(result?.data)) {
         models.push(...result.data.filter(m => m && !m.hidden));

@@ -75,3 +75,38 @@ test('区分模型权限、额度、登录和网络故障', () => {
     assert.equal(engineIssue('codex',raw).code, expected);
   }
 });
+
+test('目录缓存先核对账号，账号切换和换回时重新检测，网络异常仅重试一次', async t => {
+  const dir = temp(t);
+  const bin = path.join(dir, 'codex');
+  const set = value => fs.writeFileSync(path.join(dir,'fixture'),value);
+  fs.writeFileSync(bin, `#!/usr/bin/env node
+if (process.argv[2] === '--version') { console.log('0.180.0'); process.exit(); }
+const fs = require('fs');
+const [email,model] = fs.readFileSync(__dirname+'/fixture','utf8').split(' ');
+require('readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method} = JSON.parse(line);
+  if (!id) return;
+  if (method === 'model/list' && model === 'offline') {
+    console.log(JSON.stringify({id,error:{message:'network error'}}));
+    return;
+  }
+  const result = method === 'account/read' ? {account:{email}} : {data:[{model}]};
+  console.log(JSON.stringify({id,result}));
+});`, {mode:0o755});
+  const list = () => inspectEngine('codex',bin,{preferCache:true});
+  set('one first');
+  assert.equal((await list()).cached,false);
+  set('one updated');
+  assert.equal((await list()).models[0].id,'first');
+  set('two second');
+  assert.equal((await list()).models[0].id,'second');
+  set('one updated');
+  assert.equal((await list()).models[0].id,'updated');
+  set('three offline');
+  const failed = await list();
+  assert.equal(failed.status,'network');
+  assert.equal(failed.attempts,2);
+  assert.deepEqual(failed.models,[]);
+  assert.equal(checkSelection(failed,'',''),undefined);
+});

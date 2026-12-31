@@ -6097,3 +6097,8 @@ body {
 .sprint-option[aria-selected=true] { background:#ebeeff; color:#3947df; }
 .sprint-state { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
 .sprint-state i { width:8px; height:8px; border-radius:50%; box-shadow:0 0 0 1px #0001; }
+
+.workspace-tools.diagnostic { max-height: 180px; overflow: auto; margin-bottom: 8px; }
+.workspace-tools.diagnostic summary { cursor: pointer; font-weight: 600; }
+.ai-proposal-steps > details { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.ai-proposal-steps > .plan-card-tip { display: block; margin-bottom: 6px; overflow-wrap: anywhere; }
