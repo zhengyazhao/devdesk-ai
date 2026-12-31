@@ -1,3 +1,4 @@
+import { executable } from './engines.mjs';
 import { manageWorkspace } from './workspace.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -648,6 +649,25 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    // Only the local system picker supplies the executable, never accept an HTTP path.
+    if (method === 'POST' && pathname === '/api/system/pick-engine') {
+      const name = url.searchParams.get('engine');
+      if (!['agy', 'codex'].includes(name)) return json(res, 400, { error: '未知引擎' });
+      const script = `try
+        return POSIX path of (choose file with prompt "选择可信的 ${name} 可执行程序")
+      on error number -128
+        return ""
+      end try`;
+      const { stdout } = await execFileAsync('/usr/bin/osascript', ['-e', script], { timeout: 120000 });
+      const bin = stdout.trim();
+      if (!bin) return json(res, 200, { canceled: true });
+      if (path.basename(bin) !== name || !executable(bin)) return json(res, 400, { error: '请选择可执行的 ' + name + ' 文件' });
+      const next = { ...config, engines: { ...config.engines, [name]: bin } };
+      saveConfig(next);
+      config.engines = next.engines;
+      return json(res, 200, { ok: true });
+    }
+
     // macOS 原生文件夹选择弹窗（用于添加本地仓库）
     if (method === 'POST' && pathname === '/api/system/pick-folder') {
       try {
@@ -733,10 +753,10 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // 本机 AI 引擎可用模型列表（AGY CLI 动态查询 + Codex 本地缓存）
+    // 本机 AI 引擎可用模型列表（AGY CLI 与 Codex 当前账号动态查询）
     if (method === 'GET' && pathname === '/api/engines/models') {
       const force = url.searchParams.get('refresh') === '1';
-      const result = await listAllEngineModels(config, { force });
+      const result = await listAllEngineModels(config, { force, resetRejected: force });
       return json(res, 200, { ok: true, ...result });
     }
 
@@ -1672,6 +1692,7 @@ const server = http.createServer(async (req, res) => {
           task,
           mode,
           engine,
+          automatic: body.automatic === true,
           model: requestedModel,
           reasoningEffort: requestedEffort,
           getState: () => state,
@@ -1776,6 +1797,7 @@ const server = http.createServer(async (req, res) => {
           task,
           mode: 'analyze',
           engine,
+          automatic: body.automatic === true,
           model: requestedModel,
           reasoningEffort: requestedEffort,
           getState: () => state,

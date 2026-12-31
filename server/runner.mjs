@@ -6,7 +6,8 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WORKTREES_DIR, appendTaskConversation } from './store.mjs';
 import { checkAiPrDestination, createAzurePullRequest, parseAzureGitRemoteUrl } from './azure.mjs';
-import { isModelCompatibleWithEngine } from './models.mjs';
+import { engineEnv, resolveEngine } from './engines.mjs';
+import { isModelCompatibleWithEngine, checkSelection, inspectEngine, engineIssue, rejectModel } from './models.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -30,14 +31,11 @@ function sanitizeReasoningEffort(raw) {
   return VALID_REASONING_EFFORTS.has(s) ? s : '';
 }
 
-function resolveEffectiveModel(engine, mode, explicitModel, cfg) {
+function resolveEffectiveModel(engine, explicitModel, cfg) {
   const fromParam = sanitizeModel(explicitModel);
   if (fromParam && isModelCompatibleWithEngine(engine, fromParam)) return fromParam;
   const fromCfg = sanitizeModel(cfg?.defaultModels?.[engine]);
   if (fromCfg && isModelCompatibleWithEngine(engine, fromCfg)) return fromCfg;
-  if (engine === 'agy') {
-    return mode === 'develop' ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium';
-  }
   return '';
 }
 
@@ -443,6 +441,12 @@ export function formatEngineFailure(engineLabel, result = {}, { phase = 'analyze
   return `${prefix}${detail}`;
 }
 
+function engineFailure(engine, result, phase) {
+  const issue = engineIssue(engine, [result.stderr, result.stdout].join('\n'));
+  const error = new Error(issue?.message || formatEngineFailure(engine.toUpperCase(), result, { phase }));
+  return Object.assign(error, { issue, exitCode: result.code });
+}
+
 function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEffort = '', cwd, extraDirs = [], prompt, onChunk, onRegister }) {
   return new Promise((resolve, reject) => {
     const effectiveEffort = sanitizeReasoningEffort(reasoningEffort);
@@ -486,14 +490,14 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
       const permissions = mode === 'develop'
         ? { allow: [...new Set(['read_file(*)', 'write_file(*)', 'command(git diff)', ...readonlyCommands])] }
         : { allow: ['read_file(*)', ...readonlyCommands], deny: ['write_file(*)'] };
-      const effectiveModel = sanitizeModel(model) || (mode === 'develop' ? 'gemini-4-carbon-high' : 'gemini-4-carbon-medium');
+      const effectiveModel = sanitizeModel(model);
       const hasEffortSuffix = /-(low|medium|high|xhigh|max)$/i.test(effectiveModel);
       const sessionSettings = JSON.stringify({ permissions });
       args = [
         '-p', prompt,
         '--no-server',
         '--mode', 'accept-edits',
-        '--model', effectiveModel,
+        ...(effectiveModel ? ['--model', effectiveModel] : []),
         ...(!hasEffortSuffix && effectiveEffort ? ['--effort', effectiveEffort] : []),
         '--disable-slash-commands',
         '--add-dir', cwd,
@@ -504,9 +508,10 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
       ];
     }
 
+    if (!fs.existsSync(cwd)) return reject(new Error('工作目录不存在，请重新选择仓库。'));
     const child = spawn(enginePath, args, {
       cwd,
-      env: { ...process.env, NO_COLOR: '1' },
+      env: engineEnv(enginePath),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     });
@@ -533,11 +538,11 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
     child.stderr.on('data', (buf) => {
       const s = buf.toString('utf8');
       stderr = appendCapped(stderr, s);
-      onChunk(s);
+      onChunk(engineIssue(engine, s)?.message || s);
     });
     child.on('error', (err) => {
       clearTimeout(killTimer);
-      reject(err);
+      reject(Object.assign(err, { issue: engineIssue(engine, err.message) }));
     });
     child.on('close', (code, signal) => {
       clearTimeout(killTimer);
@@ -810,7 +815,7 @@ export function shutdownAllActiveRuns() {
   activeJobs.clear();
 }
 
-export function startTaskRun({ task, mode, engine, model = '', reasoningEffort = '', getState, getConfig, persist, emit }) {
+export function startTaskRun({ task, mode, engine, automatic = false, model = '', reasoningEffort = '', getState, getConfig, persist, emit }) {
   lastGetConfig = getConfig;
   const state = getState();
   const cfg = getConfig();
@@ -828,13 +833,14 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
   }
 
   const chosenEngine = engine === 'codex' ? 'codex' : 'agy';
-  const enginePath = cfg.engines?.[chosenEngine] || chosenEngine;
-  const effectiveModel = resolveEffectiveModel(chosenEngine, mode, model, cfg);
+  const enginePath = resolveEngine(chosenEngine, cfg.engines?.[chosenEngine]);
+  if (!enginePath) return { ok: false, status: 400, error: '未找到 ' + chosenEngine + ' CLI，请在设置中安装或选择程序后重新检测。' };
+  const effectiveModel = automatic ? '' : resolveEffectiveModel(chosenEngine, model, cfg);
   const rawEffort = sanitizeReasoningEffort(reasoningEffort);
   // AGY 模型 ID 已自带强度后缀时不记录被忽略的 effort；Codex CLI 最高档位为 xhigh
   const agyHasSuffix = chosenEngine === 'agy' && /-(low|medium|high|xhigh|max)$/i.test(effectiveModel);
   const normalizedEffort = chosenEngine === 'codex' && rawEffort === 'max' ? 'xhigh' : rawEffort;
-  const effectiveEffort = agyHasSuffix ? '' : normalizedEffort;
+  const effectiveEffort = automatic || agyHasSuffix ? '' : normalizedEffort;
   const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
   const isAnalyze = mode === 'analyze' || mode === 'investigate';
@@ -862,6 +868,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
   task.activeRunId = runId;
   task.stopReason = null;
   task.lastError = null;
+  delete task.engineIssue;
   task.liveLogs = [];
   task.updatedAt = new Date().toISOString();
   task.authorizations = task.authorizations || [];
@@ -979,6 +986,11 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       try {
         if (!isStillActive()) return;
 
+        setStage('正在检查 ' + engineLabel + ' 环境…');
+        const catalog = await inspectEngine(chosenEngine, enginePath);
+        if (!isStillActive()) return;
+        const issue = checkSelection(catalog, effectiveModel, effectiveEffort);
+        if (issue) throw Object.assign(new Error(issue.message), { issue });
         if (isAnalyze) {
           setStage(`${engineLabel} 只读查代码中…`);
           const gitRoots = resolveGitRoots(jobRepo.path);
@@ -1045,7 +1057,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
           result.stdout.includes('【核心结论】');
 
         if (!hasUsablePartial && (result.code !== 0 || !result.stdout || /no output produced/i.test(result.stderr || ''))) {
-          throw new Error(formatEngineFailure(engineLabel, result, { phase: 'analyze' }));
+          throw engineFailure(chosenEngine, result, 'analyze');
         }
 
         const parsed = parseAnalysisOutput(result.stdout, task);
@@ -1181,7 +1193,7 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       if (!isStillActive()) return;
 
       if (result.code !== 0) {
-        throw new Error(formatEngineFailure(engineLabel, result, { phase: 'develop' }));
+        throw engineFailure(chosenEngine, result, 'develop');
       }
 
       // 确定性脚本收尾：检查变更 -> 提交 -> 跑测试 -> push -> 创建 PR
@@ -1358,7 +1370,11 @@ export function startTaskRun({ task, mode, engine, model = '', reasoningEffort =
       task.status = 'failed';
       task.activeRunId = null;
       task.runStage = null;
-      task.lastError = `${err.message || String(err)}${preservedWorktree ? `（已保留失败工作区：${job.worktreePath}）` : ''}`;
+      if (err.issue) {
+        if (err.issue.code === 'model') rejectModel(chosenEngine, enginePath, effectiveModel);
+        task.engineIssue = { code: err.issue.code, exitCode: err.exitCode, mode, engine: chosenEngine };
+      }
+      task.lastError = `${err.issue?.message || err.message || String(err)}${preservedWorktree ? `（已保留失败工作区：${job.worktreePath}）` : ''}`;
       task.updatedAt = new Date().toISOString();
       appendLiveLog(task, `执行失败：${task.lastError}`, emit);
       addAuditLog(state, task, engineLabel, '执行失败', task.lastError, 'error');

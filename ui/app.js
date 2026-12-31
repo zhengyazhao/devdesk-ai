@@ -32,8 +32,8 @@
     dingtalkStatus: { status: '未连接', connected: false },
     azureStatus: null,
     engineModels: {
-      agy: { defaultModel: '', source: 'fallback', models: [], families: [] },
-      codex: { defaultModel: '', defaultReasoningEffort: 'medium', source: 'fallback', models: [], families: [] },
+      agy: { defaultModel: '', source: 'none', models: [], families: [] },
+      codex: { defaultModel: '', defaultReasoningEffort: 'medium', source: 'none', models: [], families: [] },
     },
     expandedDiffIds: new Set(),
     drawerTabByTask: {}, // `${taskId}` -> 'plan' | 'chat'
@@ -1274,7 +1274,12 @@
       boardGeneration++;
       state.sprintSwitching = false;
     }
+    const hadTasks = state.tasks.length > 0;
+    const previousIssues = new Map(state.tasks.filter(t => t.engineIssue).map(t => [t.id, t.updatedAt]));
     state.tasks = data.tasks || [];
+    if (hadTasks && state.tasks.some(t => t.engineIssue && previousIssues.get(t.id) !== t.updatedAt)) {
+      loadEngineModels();
+    }
     state.logs = data.logs || [];
     state.sprint = data.sprint || null;
     if (state.sprint?.id) rememberBoard(state.sprint, state.tasks.filter(t =>
@@ -1349,9 +1354,12 @@
     }
   }
 
+  let engineRequest = 0;
   async function loadEngineModels(force = false) {
+    const request = ++engineRequest;
     try {
       const r = await api(`/api/engines/models${force ? '?refresh=1' : ''}`);
+      if (request !== engineRequest) return false;
       if (r.agy && r.codex) {
         state.engineModels = { agy: r.agy, codex: r.codex };
         const activeTag = document.activeElement?.tagName;
@@ -1371,6 +1379,11 @@
     }
   }
 
+  function engineHint(engine) {
+    const info = state.engineModels[engine];
+    return info?.status && info.status !== 'ready' ? info.message : '';
+  }
+
   function getEngineFamilies(engine) {
     const bucket = state.engineModels?.[engine];
     if (Array.isArray(bucket?.families) && bucket.families.length > 0) {
@@ -1387,7 +1400,7 @@
 
   function renderModelFamilyOptions(engine, selectedFamilyId = '') {
     const families = getEngineFamilies(engine);
-    const items = [`<option value="" ${!selectedFamilyId ? 'selected' : ''}>默认</option>`];
+    const items = [`<option value="" ${!selectedFamilyId ? 'selected' : ''}>自动（跟随本机）</option>`];
     for (const f of families) {
       items.push(`<option value="${esc(f.id)}" ${f.id === selectedFamilyId ? 'selected' : ''}>${esc(f.label)}</option>`);
     }
@@ -1449,7 +1462,7 @@
     let level = state.modelLevelDrafts[task.id];
     if (familyId === undefined) {
       if (!state.engineDrafts[task.id] || state.engineDrafts[task.id] === task.engine) {
-        const inferred = inferFamilyAndLevelFromTask(cleanEng, task.model, task.reasoningEffort);
+        const inferred = inferFamilyAndLevelFromTask(cleanEng, task.model || state.engineModels[cleanEng]?.defaultModel, task.reasoningEffort);
         familyId = inferred.familyId;
         if (level === undefined) level = inferred.level;
       } else {
@@ -1458,30 +1471,13 @@
       }
     }
     const resolved = resolveSelectedModelPayload(cleanEng, familyId || '', level || '');
-    let effectiveModel = resolved.model;
-    let effectiveEffort = resolved.reasoningEffort;
-    if (
-      !effectiveModel &&
-      state.modelFamilyDrafts[task.id] === undefined &&
-      (!state.engineDrafts[task.id] || state.engineDrafts[task.id] === task.engine) &&
-      isModelIdForEngine(cleanEng, task.model)
-    ) {
-      effectiveModel = task.model || '';
-      effectiveEffort = task.reasoningEffort || '';
-    }
-    return {
-      engine: cleanEng,
-      familyId: familyId || '',
-      level: level || '',
-      model: effectiveModel,
-      reasoningEffort: effectiveEffort,
-    };
+    return { engine: cleanEng, familyId: resolved.model ? familyId : '', level: level || '', ...resolved };
   }
 
   function resolveSelectedModelPayload(engine, familyId = '', level = '') {
     if (!familyId) return { model: '', reasoningEffort: '' };
     const fam = getEngineFamilies(engine).find((f) => f.id === familyId);
-    if (!fam) return { model: familyId, reasoningEffort: '' };
+    if (!fam) return { model: '', reasoningEffort: '' };
     const levels = Array.isArray(fam.levels) ? fam.levels : [];
     const chosen = levels.find((l) => l.level === level)
       || levels.find((l) => l.level === fam.defaultLevel)
@@ -1492,17 +1488,13 @@
     };
   }
 
-  function renderModelOptions(engine, selectedModel = '', { includeDefaultLabel = true } = {}) {
+  function renderModelOptions(engine, selectedModel = '') {
     const bucket = state.engineModels?.[engine] || { defaultModel: '', models: [] };
-    const cfgDefault = state.config?.defaultModels?.[engine] || bucket.defaultModel || '';
+
     const models = Array.isArray(bucket.models) ? bucket.models : [];
-    const defaultText = includeDefaultLabel
-      ? (cfgDefault ? `默认（${cfgDefault}）` : '默认（沿用本机 CLI）')
-      : (cfgDefault ? `沿用自动默认（${cfgDefault}）` : '沿用本机 CLI 默认');
-    const items = [`<option value="" ${!selectedModel ? 'selected' : ''}>${esc(defaultText)}</option>`];
-    const hasSelected = !selectedModel || models.some((m) => m.id === selectedModel);
-    if (!hasSelected) {
-      items.push(`<option value="${esc(selectedModel)}" selected>${esc(selectedModel)}</option>`);
+    const items = [`<option value="" ${!selectedModel ? 'selected' : ''}>自动（跟随本机）</option>`];
+    if (selectedModel && !models.some(m => m.id === selectedModel)) {
+      items.push(`<option value="${esc(selectedModel)}" selected disabled>原模型不可用，请重选</option>`);
     }
     for (const m of models) {
       items.push(`<option value="${esc(m.id)}" ${m.id === selectedModel ? 'selected' : ''}>${esc(m.label || m.id)}</option>`);
@@ -1604,6 +1596,7 @@
       engineSelect.onchange = () => {
         const nextEng = engineSelect.value === 'codex' ? 'codex' : 'agy';
         state.engineDrafts[task.id] = nextEng;
+        if (q('#engineHint')) q('#engineHint').textContent = engineHint(nextEng);
         state.modelFamilyDrafts[task.id] = '';
         state.modelLevelDrafts[task.id] = '';
         delete state.modelDrafts[task.id];
@@ -1836,6 +1829,7 @@
           mode,
           engine: chosenEngine,
           model: chosenModel,
+          automatic: !chosenModel,
           reasoningEffort,
           repoId: chosenRepo,
           constraintNote: note,
@@ -1867,6 +1861,12 @@
       }
     };
 
+    const autoBtn = q('#retryAutomatic');
+    if (autoBtn) autoBtn.onclick = () => {
+      familySelect.value = '';
+      familySelect.onchange();
+      triggerAuthorize('analyze');
+    };
     const analyzeBtn = q('#analyzeBtn');
     if (analyzeBtn) analyzeBtn.onclick = () => triggerAuthorize('analyze');
     const developBtn = q('#developBtn');
@@ -1994,7 +1994,7 @@
           const chosenRepo = overrides.repoId || task.repoId;
           const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/correct`, {
             method: 'POST',
-            body: JSON.stringify({ feedback, engine: chosenEngine, model: chosenModel, reasoningEffort: chosenEffort, repoId: chosenRepo }),
+            body: JSON.stringify({ feedback, engine: chosenEngine, model: chosenModel, automatic: !chosenModel, reasoningEffort: chosenEffort, repoId: chosenRepo }),
           });
           toast(
             r.mode === 'revise_pr'
@@ -2237,6 +2237,7 @@
               mode: 'analyze',
               engine: effSel.engine,
               model: effSel.model || '',
+              automatic: !effSel.model && (state.modelFamilyDrafts[id] === '' || Boolean(tk.model)),
               reasoningEffort: effSel.reasoningEffort || '',
               repoId: targetRepoId,
             }),
@@ -2405,6 +2406,8 @@
       statusAlertHtml += `
         <div class="risk-banner" style="margin-bottom:12px">
           ${mainMsg ? `<div>${esc(mainMsg)}</div>` : ''}
+          ${task.engineIssue ? `<details><summary>查看详情</summary>${esc(task.engineIssue.engine)} · ${esc(task.engineIssue.code)} · ${esc(task.model || '自动')} ${task.engineIssue.exitCode != null ? ' · 退出码 ' + Number(task.engineIssue.exitCode) : ''}</details>
+          ${['model','effort'].includes(task.engineIssue.code) && task.engineIssue.mode !== 'develop' && task.model && !task.analysisReady ? '<button class="mac-btn" id="retryAutomatic">使用自动模式重新排查</button>' : ''}` : ''}
           ${showRetainedHint ? `<div style="${mainMsg ? 'margin-top:6px;' : ''}font-size:12px;opacity:0.9">失败改动已保留在隔离目录：${esc(task.failedWorktreePath)}（重试、中止和归档均保留）</div>` : ''}
         </div>
       `;
@@ -2421,6 +2424,10 @@
       </section>`;
     }
 
+    if (!isBusy && task.model && !effSel.familyId && state.modelFamilyDrafts[task.id] === undefined &&
+        state.engineModels[engineVal]?.status && engineVal === task.engine) {
+      statusAlertHtml += '<div class="risk-banner">上次的模型已不在当前目录中，请确认自动模式或重新选择模型。</div>';
+    }
     const draftFamily = effSel.familyId;
     const draftLevel = effSel.level;
     const levelOptsHtml = renderModelLevelOptions(engineVal, draftFamily, draftLevel);
@@ -2476,7 +2483,7 @@
           </div>
         </div>
       `;
-    } else if (task.status === 'plan_ready' || (task.status === 'failed' && task.analysisReady && task.failedWorktreePath)) {
+    } else if (task.status === 'plan_ready' || (task.status === 'failed' && task.analysisReady && (task.failedWorktreePath || task.engineIssue))) {
       const verSuffix = task.planVersion > 0 ? ` v${task.planVersion}` : '';
       decisionHtml = `
         <div class="chat-decision">
@@ -2584,6 +2591,7 @@
                 placeholder="${esc(composerPlaceholder)}"
                 ${isBusy ? 'disabled' : ''}
               >${esc(convDraft)}</textarea>
+              <small id="engineHint" class="engine-hint">${esc(engineHint(engineVal))}</small>
               <div class="chat-compose-tools">
                 ${enginePicker}
                 ${!hasExistingResult
@@ -2701,6 +2709,7 @@
             feedback: text,
             engine: chosenEngine,
             model,
+            automatic: !model,
             reasoningEffort,
             repoId: chosenRepo,
           }),
@@ -3837,10 +3846,10 @@
   function getModelDisplayLabel(engine, selectedModel = '') {
     const bucket = state.engineModels?.[engine] || { defaultModel: '', models: [] };
     const models = Array.isArray(bucket.models) ? bucket.models : [];
-    const effectiveId = selectedModel || bucket.defaultModel || '';
-    if (!effectiveId) return '本机自动默认';
+    const effectiveId = selectedModel;
+    if (!effectiveId) return '自动（跟随本机）';
     const found = models.find((m) => m.id === effectiveId);
-    return found?.label || effectiveId;
+    return found?.label || '原模型不可用，请重选';
   }
 
   function getAzRowSummary() {
@@ -3937,9 +3946,11 @@
         : `<button class="mac-update-primary-btn" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${macIcon('download', 14, 2)}${state.updateDownloading ? '下载中…' : `立即更新 v${esc(u.latestVersion)}`}</button>`;
       return `<span class="mac-ver-tag">${versionLabel}</span>${notesBtn}${dlBtn}`;
     }
+    const label = ({ latest: '已是最新版本', ready: '重启并更新', waiting: '等待空闲', error: '重新检查' })[state.updatePhase] || '检查更新';
     return `
       <span class="mac-ver-tag">${versionLabel}</span>
-      <button class="mac-check-update-btn ${state.updateChecking ? 'is-checking' : ''}" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${macIcon('sync', 13, 2.1)}${state.updateChecking ? '检查中…' : '检查更新'}</button>
+      ${state.updateHint ? `<small class="update-hint">${esc(state.updateHint)}</small>` : ''}
+      <button class="mac-check-update-btn ${state.updateChecking ? 'is-checking' : ''}" id="checkUpdateBtn" type="button" ${state.updateChecking || state.updatePhase === 'waiting' ? 'disabled' : ''}>${macIcon('sync', 13, 2.1)}${state.updateChecking ? '检查中…' : label}</button>
     `;
   }
 
@@ -3987,29 +3998,16 @@
 
   // Native checks may finish before the web view loads. Swift replays the last state on navigation.
   let updateTimer;
-  window.__devdeskUpdate = ({ phase, message, bytes = 0, total = 0 }) => {
+  window.__devdeskUpdate = ({ phase, message }) => {
     clearTimeout(updateTimer);
-    let panel = document.getElementById('desktopUpdate');
-    if (!panel) {
-      panel = document.createElement('aside');
-      panel.id = 'desktopUpdate';
-      panel.setAttribute('role', 'status');
-      document.body.append(panel);
-    }
-    panel.hidden = phase === 'idle';
     state.updateChecking = ['check', 'download', 'verify'].includes(phase);
+    state.updatePhase = phase;
+    state.updateHint = phase === 'error' ? message : '';
     updateAboutCardInPlace();
-    const mb = n => (n / 1048576).toFixed(1) + ' MB';
-    const percent = total > 0 ? Math.min(100, Math.floor(100 * bytes / total)) : null;
-    const action = phase === 'error' ? '重试' : phase === 'ready' ? '重启并更新' : '';
-    panel.innerHTML = `<strong>${esc(message)}</strong>
-      ${phase === 'download' ? `<progress max="100" ${percent == null ? '' : `value="${percent}"`}></progress>
-        <small>${mb(bytes)}${percent == null ? '' : ` / ${mb(total)} · ${percent}%`}</small>` : ''}
-      ${action ? `<button type="button" data-update-action>${action}</button>` : ''}
-      ${state.updateChecking ? '' : '<button type="button" aria-label="收起" data-hide-update>×</button>'}`;
-    panel.querySelector('[data-update-action]')?.addEventListener('click', () => checkAppUpdate(true));
-    panel.querySelector('[data-hide-update]')?.addEventListener('click', () => { panel.hidden = true; });
-    if (phase === 'latest') updateTimer = setTimeout(() => { panel.hidden = true; }, 4500);
+    if (phase === 'latest') updateTimer = setTimeout(() => {
+      state.updatePhase = 'idle';
+      updateAboutCardInPlace();
+    }, 3000);
   };
 
   async function checkAppUpdate(manual = false) {
@@ -4032,25 +4030,11 @@
       const info = await api(`/api/system/update?force=${manual ? '1' : '0'}`);
       state.updateInfo = info;
       if (state.pendingManualUpdateToast) {
-        if (!info.ok) {
-          toast(info.error || '检查更新失败，请稍后重试', 'error');
-        } else if (info.hasUpdate) {
-          toast(
-            info.hasDmg === false
-              ? `发现新版本 v${info.latestVersion}，安装包准备中`
-              : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
-          );
-        } else if (info.noReleaseYet) {
-          toast('暂时没有可用的正式版');
-        } else {
-          const version = info.currentVersion || state.appVersion;
-          toast(version ? `v${version} 已是最新版本` : '当前已是最新版本');
-        }
+        window.__devdeskUpdate({ phase: !info.ok ? 'error' : info.hasUpdate ? 'ready' : 'latest',
+          message: info.error || '检查更新失败，请稍后重试' });
       }
     } catch (err) {
-      if (state.pendingManualUpdateToast) {
-        toast(err.message || '检查更新失败', 'error');
-      }
+      if (state.pendingManualUpdateToast) window.__devdeskUpdate({ phase: 'error', message: err.message });
     } finally {
       state.updateChecking = false;
       state.pendingManualUpdateToast = false;
@@ -5066,6 +5050,17 @@
               <button class="mac-plain-btn" id="refreshModelsBtn" type="button" title="重新探测本机 CLI 可用模型">刷新模型</button>
             </div>
             <div class="mac-group">
+              ${['codex', 'agy'].map(key => {
+                const info = state.engineModels[key];
+                return `<div class="mac-row"><div class="mac-left">
+                  ${macLogo(key, 24)}<div class="mac-pair">
+                    <strong>${key === 'agy' ? 'AGY' : 'Codex'}</strong>
+                    <small>${info.version ? 'v' + esc(info.version) + ' · ' : ''}${esc(info.message || '正在检测…')}</small>
+                  </div></div><div class="mac-right">
+                  <button class="mac-plain-btn" data-guide="${key}">安装指引</button>
+                  <button class="mac-btn" data-pick-engine="${key}">选择程序…</button>
+                </div></div>`;
+              }).join('')}
               <div class="mac-row">
                 <div class="mac-left">
                   ${macTile('cpu', 'purple')}
@@ -5116,7 +5111,7 @@
                   <label class="mac-select">
                     <span class="mac-select-text" id="defaultAgyModelText">${esc(getModelDisplayLabel('agy', curAgyModel))}</span>
                     <span class="mac-select-chevron">${macIcon('select', 13, 2.4)}</span>
-                    <select id="defaultAgyModelSel" aria-label="AGY 默认模型">${renderModelOptions('agy', curAgyModel, { includeDefaultLabel: false })}</select>
+                    <select id="defaultAgyModelSel" aria-label="AGY 默认模型">${renderModelOptions('agy', curAgyModel)}</select>
                   </label>
                 </div>
               </div>
@@ -5132,7 +5127,7 @@
                   <label class="mac-select">
                     <span class="mac-select-text" id="defaultCodexModelText">${esc(getModelDisplayLabel('codex', curCodexModel))}</span>
                     <span class="mac-select-chevron">${macIcon('select', 13, 2.4)}</span>
-                    <select id="defaultCodexModelSel" aria-label="Codex 默认模型">${renderModelOptions('codex', curCodexModel, { includeDefaultLabel: false })}</select>
+                    <select id="defaultCodexModelSel" aria-label="Codex 默认模型">${renderModelOptions('codex', curCodexModel)}</select>
                   </label>
                 </div>
               </div>
@@ -5231,6 +5226,23 @@
       if (sel) sel.onchange = persistEngineSettings;
     });
 
+    document.querySelectorAll('[data-guide]').forEach(btn => {
+      btn.onclick = () => openModal({
+        title: '安装与登录',
+        desc: btn.dataset.guide === 'codex'
+          ? '在终端执行 npm install -g @openai/codex，安装后运行 codex login。已有 CLI 可通过选择程序定位 codex 文件，然后刷新模型。'
+          : '请通过 Antigravity 官方渠道安装 AGY CLI，在终端执行 agy login，完成登录后刷新模型。已有 CLI 可直接选择 agy 文件。',
+        confirmText: '知道了', onConfirm: () => {},
+      });
+    });
+    document.querySelectorAll('[data-pick-engine]').forEach(btn => {
+      btn.onclick = async () => {
+        try {
+          const r = await api('/api/system/pick-engine?engine=' + btn.dataset.pickEngine, { method: 'POST' });
+          if (r.ok) { await loadEngineModels(true); renderDetail(); }
+        } catch (err) { toast(err.message, 'error'); }
+      };
+    });
     document.getElementById('refreshModelsBtn').onclick = async () => {
       const btn = document.getElementById('refreshModelsBtn');
       btn.disabled = true;
@@ -5240,7 +5252,7 @@
         if (!ok) {
           toast('刷新本机模型失败，请检查服务端状态', 'error');
         } else {
-          toast(`已刷新模型列表（AGY ${state.engineModels.agy.models.length} / Codex ${state.engineModels.codex.models.length}）`);
+          toast('重新检测完成，请查看各引擎状态');
         }
         renderDetail();
       } catch (err) {

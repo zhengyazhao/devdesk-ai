@@ -23,6 +23,30 @@ function writeExecutable(filePath, content) {
   fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o755 });
 }
 
+function writeEngine(file, script) {
+  const data = ['gpt-6.3-astra','gpt-6.1-sol','gpt-6.1-terra'].map(model => ({
+    model, supportedReasoningEfforts: ['low','medium','high','xhigh'].map(reasoningEffort => ({ reasoningEffort })),
+    defaultReasoningEffort: 'high',
+  }));
+  data.push({ model: 'secret-hidden', hidden: true });
+  const probe = `if [ "$1" = "models" ]; then
+  printf '%s\\n' 'gemini-4-carbon-high  High' 'gemini-4-carbon-medium  Medium' 'gemini-4-carbon-low  Low' 'claude-sonnet-5-5-medium  Claude'
+  exit
+fi
+if [ "$1" = "app-server" ]; then
+  read -r init
+  echo '{"id":1,"result":{}}'
+  read -r initialized
+  read -r account
+  echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+  read -r models
+  echo '${JSON.stringify({ id: 3, result: { data } })}'
+  exit
+fi
+`;
+  writeExecutable(file, script.replace('\n', '\n' + probe));
+}
+
 function git(cwd, args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
@@ -190,7 +214,7 @@ test('授权指纹强绑定、运行中 409 互斥、空 UserID 拒绝拉全员'
   const slowCli = path.join(root, 'slow-cli.sh');
   fs.mkdirSync(repoA, { recursive: true });
   fs.mkdirSync(repoB, { recursive: true });
-  writeExecutable(slowCli, '#!/bin/sh\nsleep 5\necho "done"\n');
+  writeEngine(slowCli, '#!/bin/sh\nsleep 5\necho "done"\n');
 
   const port = 3912;
   const seedConfig = {
@@ -406,7 +430,7 @@ test('测试门禁 + 非 Azure 远端 0 Push + 失败保留 worktree + 越界清
   git(repoDir, ['remote', 'add', 'origin', bareDir]);
   git(repoDir, ['push', '-u', 'origin', 'main']);
 
-  writeExecutable(
+  writeEngine(
     fakeCodex,
     `#!/bin/sh\necho "updated-by-fake-codex" >> app.txt\necho "changed app.txt"\n`
   );
@@ -838,32 +862,16 @@ test('钉钉原单已办结/离岗/撤销自动归档与运行中保护', async 
   }
 });
 
-test('models.mjs：模型 ID 注入校验、mock AGY spinner 解析与 Codex 缓存读取', async () => {
+test('models.mjs：模型 ID 注入校验、mock AGY spinner 解析与 Codex 实时目录读取', async () => {
   const root = makeTempDir('dd-models-');
   const fakeAgy = path.join(root, 'fake-agy');
-  const codexHome = path.join(root, 'codex-home');
-  fs.mkdirSync(codexHome, { recursive: true });
+  const fakeCodex = path.join(root, 'codex');
+  writeEngine(fakeCodex, '#!/bin/sh\nexit 1\n');
   writeExecutable(
     fakeAgy,
     `#!/bin/sh
 printf "\\r\\033[36m⠋ Fetching available models...\\033[0m\\rgemini-4-carbon-high    Gemini Carbon (High)\\ngemini-4-carbon-medium  Gemini Carbon (Medium)\\n--bad-flag              Bad Flag\\nclaude-sonnet-5-5-high  Claude Sonnet 5.5 (High)\\n"
 `
-  );
-  fs.writeFileSync(
-    path.join(codexHome, 'config.toml'),
-    'model = "gpt-6.3-astra"\n[notice]\nmodel = "ignored-section-model"\n',
-    'utf8'
-  );
-  fs.writeFileSync(
-    path.join(codexHome, 'models_cache.json'),
-    JSON.stringify({
-      models: [
-        { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list' },
-        { slug: 'gpt-6.1-sol', display_name: 'GPT-6.1-Sol', visibility: 'list' },
-        { slug: 'secret-hidden', display_name: 'Hidden', visibility: 'hide' },
-      ],
-    }),
-    'utf8'
   );
   try {
     const modelsMod = await import(moduleUrl('server/models.mjs'));
@@ -874,8 +882,8 @@ printf "\\r\\033[36m⠋ Fetching available models...\\033[0m\\rgemini-4-carbon-h
     assert.equal(modelsMod.isValidModelId(''), false);
 
     const all = await modelsMod.listAllEngineModels(
-      { engines: { agy: fakeAgy }, defaultModels: { agy: 'claude-sonnet-5-5-high', codex: 'invalid flag' } },
-      { force: true, codexHome }
+      { engines: { agy: fakeAgy, codex: fakeCodex }, defaultModels: { agy: 'claude-sonnet-5-5-high', codex: 'invalid flag' } },
+      { force: true }
     );
     assert.equal(all.agy.source, 'cli');
     assert.equal(all.agy.defaultModel, 'claude-sonnet-5-5-high');
@@ -883,11 +891,11 @@ printf "\\r\\033[36m⠋ Fetching available models...\\033[0m\\rgemini-4-carbon-h
       all.agy.models.map((m) => m.id),
       ['gemini-4-carbon-high', 'gemini-4-carbon-medium', 'claude-sonnet-5-5-high']
     );
-    assert.equal(all.codex.source, 'cache');
-    assert.equal(all.codex.defaultModel, 'gpt-6.3-astra');
+    assert.equal(all.codex.source, 'cli');
+    assert.equal(all.codex.defaultModel, '');
     assert.deepEqual(
       all.codex.models.map((m) => m.id),
-      ['gpt-6.3-astra', 'gpt-6.1-sol']
+      ['gpt-6.3-astra', 'gpt-6.1-sol', 'gpt-6.1-terra']
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -1044,7 +1052,7 @@ test('Runner 并发上限排队/取消排队/自动接力、模型透传与 AGY 
   const argsLog = path.join(root, 'engine-args.log');
   const fakeCli = path.join(root, 'fake-cli.sh');
   fs.mkdirSync(repoDir, { recursive: true });
-  writeExecutable(
+  writeEngine(
     fakeCli,
     `#!/bin/sh
 echo "$@" >> "${argsLog}"
@@ -1091,7 +1099,7 @@ echo "1. 保持现状"
 
     const r1 = runner.startTaskRun({ task: state.tasks[0], mode: 'analyze', engine: 'agy', model: 'claude-sonnet-5-5-medium', getState: () => state, getConfig: () => cfg, persist, emit });
     const r2 = runner.startTaskRun({ task: state.tasks[1], mode: 'analyze', engine: 'codex', model: 'gpt-6.1-terra', getState: () => state, getConfig: () => cfg, persist, emit });
-    const r3 = runner.startTaskRun({ task: state.tasks[2], mode: 'analyze', engine: 'agy', getState: () => state, getConfig: () => cfg, persist, emit });
+    const r3 = runner.startTaskRun({ task: state.tasks[2], mode: 'analyze', engine: 'agy', automatic: true, getState: () => state, getConfig: () => cfg, persist, emit });
 
     assert.equal(r1.queued, false);
     assert.equal(r2.queued, true);
@@ -1117,13 +1125,13 @@ echo "1. 保持现状"
     assert.equal(state.tasks[0].status, 'plan_ready');
     assert.equal(state.tasks[2].status, 'plan_ready');
     assert.equal(state.tasks[0].model, 'claude-sonnet-5-5-medium');
-    assert.equal(state.tasks[2].model, 'gemini-4-carbon-medium');
+    assert.equal(state.tasks[2].model, null);
 
     // 验证 AGY 传了 --model 和 --no-server，且并发归零
     const logText = fs.readFileSync(argsLog, 'utf8');
     assert.match(logText, /--model claude-sonnet-5-5-medium/);
     assert.match(logText, /--no-server/);
-    assert.match(logText, /--model gemini-4-carbon-medium/);
+    assert.equal(logText.match(/--model/g)?.length, 1);
     assert.equal(runner.getRunnerConcurrencyState().activeCount, 0);
     assert.equal(runner.getRunnerConcurrencyState().queuedCount, 0);
 
@@ -1183,7 +1191,7 @@ test('跨引擎显式传参、PUT /api/config 原子校验、钉钉换应用清�
   const fakeBin = path.join(root, 'bin');
   fs.mkdirSync(repoDir, { recursive: true });
   fs.mkdirSync(fakeBin, { recursive: true });
-  writeExecutable(fakeCli, '#!/bin/sh\necho "【核心结论】ok"\n');
+  writeEngine(fakeCli, '#!/bin/sh\necho "【核心结论】ok"\n');
   writeExecutable(
     path.join(fakeBin, 'az'),
     `#!/bin/sh
@@ -1316,40 +1324,19 @@ test('三级模型 families、reasoningEffort 透传与校验、Azure 登出与�
   const root = makeTempDir('dd-round3-');
   const homeDir = path.join(root, 'home');
   const repoDir = path.join(root, 'repo');
-  const codexHome = path.join(root, 'codex-home');
   const fakeBin = path.join(root, 'bin');
   const fakeCli = path.join(root, 'fake-cli.sh');
   const argsLog = path.join(root, 'cli-args.log');
   const azLog = path.join(root, 'az.log');
   fs.mkdirSync(repoDir, { recursive: true });
-  fs.mkdirSync(codexHome, { recursive: true });
   fs.mkdirSync(fakeBin, { recursive: true });
 
-  writeExecutable(
+  writeEngine(
     fakeCli,
     `#!/bin/sh
 echo "$@" >> "${argsLog}"
 echo "【核心结论】ok"
 `
-  );
-  fs.writeFileSync(
-    path.join(codexHome, 'config.toml'),
-    'model = "gpt-6.1-sol"\nmodel_reasoning_effort = "high"\n',
-    'utf8'
-  );
-  fs.writeFileSync(
-    path.join(codexHome, 'models_cache.json'),
-    JSON.stringify({
-      models: [
-        {
-          slug: 'gpt-6.1-sol',
-          display_name: 'GPT-6.1-Sol',
-          visibility: 'list',
-          supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }, { effort: 'xhigh' }, { effort: 'ultra' }],
-        },
-      ],
-    }),
-    'utf8'
   );
   writeExecutable(
     path.join(fakeBin, 'az'),
@@ -1439,8 +1426,8 @@ exit 0
     assert.equal(carbon.defaultLevel, 'medium');
     assert.equal(agyFams.find((f) => f.id === 'gemini-pro-orchestrator-neon')?.defaultLevel, 'default');
 
-    const codexRes = await modelsMod.listCodexModels({ codexHome });
-    assert.equal(codexRes.defaultReasoningEffort, 'high');
+    const codexRes = await modelsMod.inspectEngine('codex', fakeCli);
+    assert.equal(codexRes.families[0].defaultLevel, 'high');
     assert.deepEqual(codexRes.families[0].levels.map((l) => l.level), ['low', 'medium', 'high', 'xhigh']);
 
     // 2. 非法 reasoningEffort 被 400 拒绝，合法 high 透传 -c model_reasoning_effort="high"
@@ -1531,7 +1518,7 @@ test('轻量按任务对话记录（jsonl 0600、截断防膨胀、路径防穿�
   const repoDir = path.join(root, 'repo');
   const fakeCli = path.join(root, 'fake-cli.sh');
   fs.mkdirSync(repoDir, { recursive: true });
-  writeExecutable(
+  writeEngine(
     fakeCli,
     `#!/bin/sh
 echo "【核心结论】已完成轻量分析"
@@ -1661,7 +1648,7 @@ test('Codex/AGY 报错提取（额度耗尽/末尾错误）、非交互参数与
   const fakeCli = path.join(root, 'fake-codex.sh');
   const argsLog = path.join(root, 'args.log');
   fs.mkdirSync(repoDir, { recursive: true });
-  writeExecutable(
+  writeEngine(
     fakeCli,
     `#!/bin/sh
 echo "$@" >> "${argsLog}"
@@ -2561,7 +2548,7 @@ test('三模型审计核心回归：大小写高风险拦截、baseBranch 参数
 
   // Mock az & sleeper CLI：支持「未完成」列、Agile 状态写回、跨组织同步与真实运行态 409 互斥
   const fakeSleepCli = path.join(fakeBin, 'fake-sleep-cli');
-  writeExecutable(
+  writeEngine(
     fakeSleepCli,
     `#!/bin/sh
 sleep 10
@@ -4636,7 +4623,7 @@ test('自动更新退出信号在 AI 运行中无效，空闲后允许退出', {
   const root = makeTempDir('dd-update-idle-');
   const port = 3957;
   const fakeCli = path.join(root, 'fake-cli.sh');
-  writeExecutable(fakeCli, '#!/bin/sh\nsleep 1\necho "【核心结论】完成"\n');
+  writeEngine(fakeCli, '#!/bin/sh\nsleep 1\necho "【核心结论】完成"\n');
   const srv = await startTempServer({
     port, homeDir: path.join(root, 'home'),
     seedConfig: {
