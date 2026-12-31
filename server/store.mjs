@@ -8,25 +8,6 @@ export const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 export const WORKTREES_DIR = path.join(DATA_DIR, 'worktrees');
 export const CONVERSATIONS_DIR = path.join(DATA_DIR, 'conversations');
 
-function detectCliBinary(name) {
-  const home = os.homedir();
-  const candidates = [
-    path.join(home, '.local/bin', name),
-    path.join(home, '.npm-global/bin', name),
-    `/opt/homebrew/bin/${name}`,
-    `/usr/local/bin/${name}`,
-  ];
-  for (const p of candidates) {
-    try {
-      fs.accessSync(p, fs.constants.X_OK);
-      return p;
-    } catch {
-      // ignore
-    }
-  }
-  return name;
-}
-
 // 硬编码安全红线（不可通过配置关闭）
 export const HARD_REDLINES = [
   '严禁自动 Merge 合并到 master / main 主干分支',
@@ -222,8 +203,8 @@ export function defaultConfig() {
     },
     maxConcurrentRuns: 2,
     engines: {
-      agy: detectCliBinary('agy'),
-      codex: detectCliBinary('codex'),
+      agy: 'agy',
+      codex: 'codex',
     },
     repos: [],
     dingtalk: {

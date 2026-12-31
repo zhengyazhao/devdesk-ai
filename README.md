@@ -149,12 +149,19 @@ open "DevDesk AI.app"
 > bash macos/build-app.sh --dmg /path/to/DevDesk-AI-1.0.0.dmg
 > ```
 
+#### 检查本机 AI 引擎（v1.0.10 起）
+
+打开「设置 → AI 引擎与模型」，检查本机 CLI 版本和模型数量。找不到程序时，可以选择可信的 `codex` 或 `agy` 可执行文件。切换账号或完成登录后，点击「刷新模型」。
+
+- 「自动（跟随本机）」沿用本机 CLI 的默认配置，DevDesk 不指定模型和推理强度。
+- 模型列表来自当前 CLI。目录可见不代表一定有调用权限或剩余额度。若服务端拒绝模型，检查登录账号，或改用其他模型。只读排查可以切回自动模式重试，开发任务需要再次确认。
+
 #### 桌面版自动更新（v1.0.7 起）
 
 旧版用户请最后一次手动退出并安装 v1.0.7，将应用放到可写的应用程序目录，例如 `~/Applications`。不要从 DMG 内运行。桌面版启动后和每 12 小时检查一次公开 Release，也可从菜单或设置检查。无需登录 GitHub 或另外安装 gh。首次打开仍受 macOS 安全策略限制，当前构建使用临时签名，未进行 Apple 公证。
 
 - 下载并验证完成后，选「重启并更新」立即切换，或选「稍后」在下次正常退出时安装。关闭窗口只隐藏应用。
-- 请先保存编辑。运行中或排队的 AI 任务会阻止更新退出，完成后请再次检查更新。更新不会替换 `~/.devdesk-ai`。
+- v1.0.10 起后台静默下载和验证，手动检查只显示「检查中…」。有运行中或排队的 AI 任务时，等待任务结束再提示重启。重启前请保存编辑。更新不会替换 `~/.devdesk-ai`。
 - 若新版启动异常，退出应用后可从 Finder 的「前往文件夹」打开 `~/Library/Application Support/DevDesk AI/Recovery`，用上一版应用恢复。浏览器模式保留手动下载。
 
 构建时会下载并校验 GitHub CLI 的两个架构，缓存于 `dist/`。主干发版由 GitHub Actions 生成 DMG 的公开 SLSA 构建证明。客户端以 `update.json` 获取版本，使用内置 gh 和 Sigstore 公共信任根离线验证 `provenance.json`，限定本仓库 main 及发布工作流。证明不匹配时不会挂载安装包。维护者更新信任根时，核对 `gh attestation trusted-root` 输出中的 Sigstore 公共根并在轮换前随版本分发。
@@ -221,6 +228,7 @@ devdesk-ai/
 │   ├── index.mjs          # HTTP + SSE 本地服务与 API 路由
 │   ├── store.mjs          # 配置/状态持久化与安全红线定义
 │   ├── runner.mjs         # AGY/Codex 调度、并发队列、预检索、worktree 隔离与提 PR
+│   ├── engines.mjs        # 本机程序定位与 Codex 账号目录查询
 │   ├── models.mjs         # AGY / Codex 模型族与推理档位发现
 │   ├── dingtalk.mjs       # 钉钉 OA 只读轮询、团队配置串与 Stream 客户端
 │   ├── azure.mjs          # Azure DevOps 动态看板同步与状态写回

@@ -22,12 +22,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private var checking = false
     private var manualCheck = false
     private var lastUpdateState = ""
-    private func reportUpdate(_ phase: String, _ message: String, _ bytes: Int = 0, _ total: Int = 0) {
-        let payload: [String: Any] = ["phase": phase, "message": message, "bytes": bytes, "total": total]
+    private func reportUpdate(_ phase: String, _ message: String) {
+        let payload: [String: Any] = ["phase": phase, "message": message]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8), json != lastUpdateState else { return }
         lastUpdateState = json
-        if phase != "download" || bytes == 0 { NSLog("DevDesk 更新 %@", message) }
+        NSLog("DevDesk 更新 %@", message)
         replayUpdate()
     }
 
@@ -517,25 +517,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private func checkUpdates(manual: Bool) {
         if installing { return }
         if let update = update {
-            if manual { replayUpdate(); promptToInstall(update) }
+            if manual { replayUpdate(); promptWhenIdle(update) }
             return
         }
         if checking {
-            if manual { manualCheck = true; replayUpdate() }
+            if manual { manualCheck = true; reportUpdate("check", "检查中…"); replayUpdate() }
             return
         }
         checking = true
         manualCheck = manual
-        reportUpdate("check", "正在检查更新…")
+        if manual { reportUpdate("check", "检查中…") }
         let current = bundleVersion
         DispatchQueue.global(qos: .utility).async {
             let result = Result<DesktopUpdate?, Error> {
                 let candidate = try DesktopUpdate()
-                let found = try candidate.download(after: current) { phase, version, bytes, total in
-                    DispatchQueue.main.async {
-                        self.reportUpdate(phase, phase == "verify" ? "正在验证 v\(version) 构建证明…" : "正在下载 v\(version)", bytes, total)
-                    }
-                }
+                let found = try candidate.download(after: current)
                 return found ? candidate : nil
             }
             DispatchQueue.main.async {
@@ -543,8 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                 switch result {
                 case .success(let candidate?):
                     self.update = candidate
-                    self.reportUpdate("ready", "v\(candidate.version) 已准备就绪")
-                    self.promptToInstall(candidate)
+                    self.promptWhenIdle(candidate)
                 case .success(nil):
                     self.reportUpdate(self.manualCheck ? "latest" : "idle", "当前已是最新版本 v\(current)")
                 case .failure(let error):
@@ -555,14 +550,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                     case DesktopUpdate.Failure.verification: message = "构建证明验证失败，已保留原版本"
                     default: message = "版本信息无效，已保留原版本"
                     }
-                    self.reportUpdate("error", message)
+                    self.reportUpdate(self.manualCheck ? "error" : "idle", message)
                 }
             }
         }
     }
 
+    private var waitingForIdle = false
+    private func promptWhenIdle(_ candidate: DesktopUpdate) {
+        guard !waitingForIdle, !installing, update === candidate else { return }
+        waitingForIdle = true
+        var request = URLRequest(url: healthURL)
+        request.timeoutInterval = 3
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+            let health = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let idle = health?["busy"] as? Bool == false && health?["ok"] as? Bool == true
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard self.update === candidate, !self.installing else { self.waitingForIdle = false; return }
+                if idle && self.window != nil && self.window?.attachedSheet == nil {
+                    self.waitingForIdle = false
+                    self.promptToInstall(candidate)
+                } else {
+                    self.reportUpdate("waiting", "等待任务结束后更新")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                        self.waitingForIdle = false
+                        self.promptWhenIdle(candidate)
+                    }
+                }
+            }
+        }.resume()
+    }
+
     private func promptToInstall(_ candidate: DesktopUpdate) {
         guard let window = window, window.attachedSheet == nil else { return }
+        reportUpdate("ready", "重启并更新")
         let alert = NSAlert()
         alert.messageText = "DevDesk AI v\(candidate.version) 已准备就绪"
         alert.informativeText = "请先保存编辑内容。选择稍后，将在下次正常退出时安装。"
@@ -576,17 +599,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     }
 
     private func cancelUpdate(_ message: String) {
-        reportUpdate(update == nil ? "error" : "ready", message)
+        reportUpdate("error", message)
         restart = false
         window?.ignoresMouseEvents = false
         webView?.isHidden = false
         window?.title = "DevDesk AI"
         installing = false
         showMainWindow()
-        let alert = NSAlert()
-        alert.messageText = "已暂缓更新"
-        alert.informativeText = message
-        alert.runModal()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

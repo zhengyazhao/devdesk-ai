@@ -1,6 +1,4 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { codexCatalog, engineEnv, resolveEngine } from './engines.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -8,28 +6,6 @@ const execFileAsync = promisify(execFile);
 
 const MODEL_ID_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
 const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
-const CACHE_TTL_MS = 10 * 60 * 1000;
-
-const DEFAULT_AGY_MODEL = 'gemini-4-carbon-medium';
-const FALLBACK_AGY_MODELS = [
-  { id: 'gemini-4-carbon-medium', label: 'Gemini Carbon (Medium)' },
-  { id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)' },
-  { id: 'gemini-4-neon-medium', label: 'Gemini Neon (Medium)' },
-  { id: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
-  { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
-  { id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)' },
-];
-
-const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra';
-const FALLBACK_CODEX_MODELS = [
-  { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra' },
-  { id: 'gpt-6.2-astra', label: 'GPT-6.2-Astra' },
-  { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' },
-  { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
-  { id: 'gpt-6.1-sol', label: 'GPT-6.1-Sol' },
-  { id: 'gpt-6-astra', label: 'GPT-6-Astra' },
-];
-
 export const VALID_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -44,7 +20,7 @@ const CODEX_ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const AGY_LEVEL_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/i;
 const AGY_LABEL_SUFFIX_RE = /\s*\((?:low|medium|high|xhigh|max)\)\s*$/i;
 
-const agyCache = new Map();
+
 
 /**
  * 校验模型 ID 格式，防止 CLI 参数注入。
@@ -77,31 +53,6 @@ export function isModelCompatibleWithEngine(engine, modelId) {
     return !/^(?:gpt-|o[134](?:-|$)|codex-)/i.test(id);
   }
   return true;
-}
-
-function cloneFamilies(families) {
-  return (Array.isArray(families) ? families : []).map((f) => ({
-    id: f.id,
-    label: f.label,
-    defaultLevel: f.defaultLevel,
-    levels: (Array.isArray(f.levels) ? f.levels : []).map((lv) => ({ ...lv })),
-  }));
-}
-
-function cloneResult(res) {
-  const out = {
-    defaultModel: res.defaultModel,
-    source: res.source,
-    models: (res.models || []).map((m) => ({ id: m.id, label: m.label })),
-    families: cloneFamilies(res.families),
-  };
-  if (res.defaultReasoningEffort !== undefined) {
-    out.defaultReasoningEffort = res.defaultReasoningEffort;
-  }
-  if (res.stale) {
-    out.stale = true;
-  }
-  return out;
 }
 
 /**
@@ -161,21 +112,18 @@ export function buildAgyFamilies(models = []) {
 
 function normalizeCodexReasoningLevels(rawLevels) {
   if (!Array.isArray(rawLevels) || rawLevels.length === 0) {
-    return [...CODEX_ALLOWED_EFFORTS];
+    return [];
   }
   const seen = new Set();
   const result = [];
   for (const entry of rawLevels) {
     const raw = typeof entry === 'string'
       ? entry
-      : (entry && typeof entry === 'object' ? entry.effort : '');
+      : (entry && typeof entry === 'object' ? entry.effort ?? entry.reasoningEffort : '');
     const normalized = String(raw || '').trim().toLowerCase();
     if (!CODEX_ALLOWED_EFFORTS.includes(normalized) || seen.has(normalized)) continue;
     seen.add(normalized);
     result.push(normalized);
-  }
-  if (result.length === 0) {
-    return [...CODEX_ALLOWED_EFFORTS];
   }
   result.sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b));
   return result;
@@ -184,10 +132,7 @@ function normalizeCodexReasoningLevels(rawLevels) {
 /**
  * 将 Codex 模型列表及支持的推理强度构建为三级 family 结构。
  */
-export function buildCodexFamilies(cachedList = [], fallbackModels = [], defaultReasoningEffort = 'medium') {
-  const sourceList = Array.isArray(cachedList) && cachedList.length > 0
-    ? cachedList
-    : (Array.isArray(fallbackModels) ? fallbackModels : []);
+export function buildCodexFamilies(sourceList = [], defaultReasoningEffort = 'medium') {
   const preferredEffort = isValidReasoningEffort(defaultReasoningEffort)
     ? defaultReasoningEffort.trim().toLowerCase()
     : 'medium';
@@ -249,151 +194,101 @@ function parseAgyModelsOutput(rawOutput) {
   return models;
 }
 
-/**
- * 调用本机 agy models 获取可用模型列表，带 10 分钟缓存与兜底。
- */
-export async function listAgyModels(agyBin = 'agy', { force = false } = {}) {
-  const bin = String(agyBin || 'agy').trim() || 'agy';
-  const cached = agyCache.get(bin);
-  if (!force && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
-    return cloneResult(cached.data);
-  }
+const pending = new Map();
+const rejected = new Map();
+const empty = (status, message) => ({ status, message, source: 'none', defaultModel: '', models: [], families: [] });
+const labels = { agy: 'AGY', codex: 'Codex' };
 
+export function engineIssue(engine, raw) {
+  const name = labels[engine];
+  if (/model_not_found|model_not_in_accessible_catalog|model .*not (?:supported|available)|unknown model|invalid model/i.test(raw))
+    return { code: 'model', message: '当前账号无法使用该模型，请切换模型或选择自动。' };
+  if (/not logged in|please (?:log|sign) in|unauthorized|login required|authentication (?:required|failed)|invalid_grant|token has expired|需要登录/i.test(raw))
+    return { code: 'login', message: name + ' 需要重新登录，请在终端执行 ' + engine + ' login 后重新检测。' };
+  if (/quota|usage limit|rate_limit|resource_exhausted|额度已用尽/i.test(raw))
+    return { code: 'quota', message: name + ' 额度不足或请求过于频繁，请稍后重试或切换模型。' };
+  if (/reasoning[_ ]effort|unsupported effort/i.test(raw))
+    return { code: 'effort', message: '当前模型不支持该推理强度，请改为自动。' };
+  if (/ECONN|ENOTFOUND|ETIMEDOUT|network error|connection (?:failed|reset)|failed to connect|stream disconnected/i.test(raw))
+    return { code: 'network', message: '无法连接 AI 服务，请检查网络或代理后重试。' };
+  if (/ENOENT|EACCES|bad interpreter|env: node:|exec format error/i.test(raw))
+    return { code: 'missing', message: '无法启动 ' + name + '，请检查程序路径、执行权限及 Node.js 环境。' };
+}
+
+export function rejectModel(engine, bin, id) {
+  for (const [key, until] of rejected) if (until <= Date.now()) rejected.delete(key);
+  if (id) rejected.set(engine + ':' + bin + ':' + id, Date.now() + 5 * 60_000);
+}
+
+async function query(engine, bin) {
+  let rows;
+  if (engine === 'codex') {
+    const entries = await codexCatalog(bin);
+    rows = entries.map(m => ({ id: m.model || m.id, label: m.displayName || m.model || m.id,
+      supportedReasoningLevels: m.supportedReasoningEfforts, preferred: m.defaultReasoningEffort }));
+  } else {
+    const { stdout } = await execFileAsync(bin, ['models'], { env: engineEnv(bin), timeout: 15000, maxBuffer: 1024 * 1024 });
+    if (engineIssue(engine, stdout)?.code === 'login') throw new Error('login');
+    rows = parseAgyModelsOutput(stdout);
+  }
+  return rows.filter(m => isValidModelId(m.id) && isModelCompatibleWithEngine(engine, m.id));
+}
+
+export async function inspectEngine(engine, configured, { force = false, resetRejected = false } = {}) {
+  const bin = resolveEngine(engine, configured);
+  if (!bin) return empty('missing', '未找到 ' + labels[engine] + ' CLI，请安装或选择程序。');
+  const key = engine + ':' + bin;
+  if (resetRejected) for (const id of rejected.keys()) if (id.startsWith(key + ':')) rejected.delete(id);
+  if (force || !pending.has(key)) {
+    const probe = query(engine, bin).finally(() => { if (pending.get(key) === probe) pending.delete(key); });
+    pending.set(key, probe);
+  }
   try {
-    const { stdout } = await execFileAsync(bin, ['models'], {
-      timeout: 15_000,
-      maxBuffer: 1024 * 1024,
-    });
-    const models = parseAgyModelsOutput(stdout);
-    if (models.length > 0) {
-      const resolvedDefault = models.some((m) => m.id === DEFAULT_AGY_MODEL)
-        ? DEFAULT_AGY_MODEL
-        : models[0].id;
-      const data = {
-        defaultModel: resolvedDefault,
-        source: 'cli',
-        models,
-        families: buildAgyFamilies(models),
-      };
-      agyCache.set(bin, { fetchedAt: Date.now(), data });
-      return cloneResult(data);
+    const rows = await pending.get(key);
+    const visible = rows.filter(m => !(rejected.get(key + ':' + m.id) > Date.now()));
+    const models = visible.map(({ id, label }) => ({ id, label }));
+    const families = engine === 'agy' ? buildAgyFamilies(models)
+      : visible.flatMap(row => buildCodexFamilies([row], row.preferred));
+    return { source: 'cli', status: 'ready', message: models.length ? '已连接 · ' + models.length + ' 个模型' : '没有可选模型，仅可使用本机自动模式',
+      models, families, defaultModel: '' };
+  } catch (err) {
+    const issue = engineIssue(engine, err.message === 'login' ? 'login required' : (err.stderr || err.message));
+    if (issue) return empty(issue.code, issue.message);
+    if (err.message === 'missing') return empty('missing', '无法启动，请检查程序路径。');
+    if (err.message === 'unsupported' && engine === 'codex') {
+      try {
+        const { stdout } = await execFileAsync(bin, ['exec', '--help'], { env: engineEnv(bin), timeout: 4000 });
+        if (!stdout.includes('--ephemeral')) return empty('upgrade', 'Codex CLI 版本过旧，请升级或选择新版程序。');
+      } catch { return empty('upgrade', '无法运行 Codex，请检查版本与安装路径。'); }
     }
-  } catch {
-    // 强制刷新失败但已有上次有效探测缓存时，返回标记 stale 的缓存以避免回退抖动
-    if (cached?.data) {
-      return cloneResult({ ...cached.data, stale: true });
-    }
-  }
-
-  const fallbackModels = FALLBACK_AGY_MODELS.map((m) => ({ ...m }));
-  return {
-    defaultModel: DEFAULT_AGY_MODEL,
-    source: 'fallback',
-    models: fallbackModels,
-    families: buildAgyFamilies(fallbackModels),
-  };
-}
-
-function readCodexTopConfig(configPath) {
-  let model = '';
-  let reasoningEffort = 'medium';
-  try {
-    const text = fs.readFileSync(configPath, 'utf8');
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('#')) continue;
-      // 进入任意 section 后停止，仅解析顶层字段
-      if (line.startsWith('[')) break;
-      const modelMatch = line.match(/^model\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/);
-      if (modelMatch) {
-        const candidate = (modelMatch[1] ?? modelMatch[2] ?? '').trim();
-        if (isValidModelId(candidate)) model = candidate;
-        continue;
-      }
-      const effortMatch = line.match(/^model_reasoning_effort\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/);
-      if (effortMatch) {
-        const candidate = (effortMatch[1] ?? effortMatch[2] ?? '').trim().toLowerCase();
-        if (isValidReasoningEffort(candidate)) reasoningEffort = candidate;
-      }
-    }
-  } catch {
-    // 配置文件不存在或不可读时使用默认值
-  }
-  return { model, reasoningEffort };
-}
-
-function readCodexCachedModels(cachePath) {
-  try {
-    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.models) ? raw.models : []);
-    const seen = new Set();
-    const models = [];
-    const cachedList = [];
-
-    for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      if (item.visibility === 'hide') continue;
-      const id = String(item.slug || item.id || item.name || '').trim();
-      if (!isValidModelId(id) || seen.has(id)) continue;
-      const label = String(item.display_name || item.slug || item.id || item.name || id).trim() || id;
-      const supportedReasoningLevels = normalizeCodexReasoningLevels(item.supported_reasoning_levels);
-      seen.add(id);
-      models.push({ id, label });
-      cachedList.push({
-        slug: id,
-        display_name: label,
-        supported_reasoning_levels: supportedReasoningLevels,
-      });
-    }
-
-    return { models, cachedList };
-  } catch {
-    return { models: [], cachedList: [] };
+    return empty('unknown', '暂时无法确认模型目录，仅可使用本机自动模式。');
   }
 }
 
-/**
- * 读取本机 Codex 配置与模型缓存，缺失或解析失败时返回内置兜底列表。
- */
-export async function listCodexModels({
-  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
-} = {}) {
-  const { model: configuredDefault, reasoningEffort: defaultReasoningEffort } = readCodexTopConfig(
-    path.join(codexHome, 'config.toml')
-  );
-  const { models: cachedModels, cachedList } = readCodexCachedModels(
-    path.join(codexHome, 'models_cache.json')
-  );
-  const source = cachedModels.length > 0 ? 'cache' : 'fallback';
-  const fallbackModels = FALLBACK_CODEX_MODELS.map((m) => ({ ...m }));
-  const models = cachedModels.length > 0 ? cachedModels : fallbackModels;
-  const families = buildCodexFamilies(cachedList, fallbackModels, defaultReasoningEffort);
-
-  const defaultModel = configuredDefault
-    || (models.some((m) => m.id === DEFAULT_CODEX_MODEL) ? DEFAULT_CODEX_MODEL : (models[0]?.id || DEFAULT_CODEX_MODEL));
-
-  return { defaultModel, defaultReasoningEffort, source, models, families };
+export async function listAllEngineModels(cfg = {}, options = {}) {
+  const result = {};
+  await Promise.all(['agy', 'codex'].map(async engine => {
+    const configured = cfg.engines?.[engine];
+    const bin = resolveEngine(engine, configured);
+    const version = bin.endsWith('/' + engine)
+      ? execFileAsync(bin, ['--version'], { env: engineEnv(bin), timeout: 3000, maxBuffer: 8192 })
+        .then(({ stdout }) => stdout.match(/\b\d+\.\d+\.\d+\b/)?.[0]).catch(() => undefined)
+      : undefined;
+    const catalog = await inspectEngine(engine, configured, options);
+    catalog.version = await version;
+    const preferred = cfg.defaultModels?.[engine];
+    if (preferred && catalog.models.some(m => m.id === preferred)) catalog.defaultModel = preferred;
+    result[engine] = catalog;
+  }));
+  return result;
 }
 
-/**
- * 并行汇总所有引擎的可用模型，并应用配置中的合法默认模型覆盖。
- */
-export async function listAllEngineModels(cfg = {}, { force = false, codexHome } = {}) {
-  const agyBin = cfg?.engines?.agy || 'agy';
-  const [agy, codex] = await Promise.all([
-    listAgyModels(agyBin, { force }),
-    listCodexModels({ codexHome }),
-  ]);
-
-  const agyOverride = typeof cfg?.defaultModels?.agy === 'string' ? cfg.defaultModels.agy.trim() : '';
-  const codexOverride = typeof cfg?.defaultModels?.codex === 'string' ? cfg.defaultModels.codex.trim() : '';
-
-  if (isValidModelId(agyOverride) && isModelCompatibleWithEngine('agy', agyOverride)) {
-    agy.defaultModel = agyOverride;
-  }
-  if (isValidModelId(codexOverride) && isModelCompatibleWithEngine('codex', codexOverride)) {
-    codex.defaultModel = codexOverride;
-  }
-
-  return { agy, codex };
+export function checkSelection(catalog, model, effort) {
+  if (['missing', 'login', 'upgrade'].includes(catalog.status)) return { code: catalog.status, message: catalog.message };
+  if (!model) return;
+  if (!catalog.models.some(m => m.id === model))
+    return { code: 'model', message: '当前目录无法确认该模型，请重新检测或选择自动。' };
+  const family = catalog.families.find(f => f.id === model);
+  if (effort && family && !family.levels.some(l => l.reasoningEffort === effort))
+    return { code: 'effort', message: '该模型不支持所选强度，请选择自动。' };
 }

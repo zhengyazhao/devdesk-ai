@@ -24,7 +24,7 @@ final class DesktopUpdate {
         if let staging = staging { try? FileManager.default.removeItem(at: staging) }
     }
 
-    private func run(_ args: [String], poll: (() -> Void)? = nil) throws {
+    private func run(_ args: [String]) throws {
         guard let script = Bundle.main.path(forResource: "update", ofType: "sh") else { throw Failure.invalid }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -51,13 +51,6 @@ final class DesktopUpdate {
         }
         p.environment = env
         try p.run()
-        if let poll = poll {
-            while p.isRunning {
-                poll()
-                Thread.sleep(forTimeInterval: 0.35)
-            }
-            poll()
-        }
         p.waitUntilExit()
         if args.first != "stage" {
             if [28, 18].contains(p.terminationStatus) { throw Failure.timeout }
@@ -67,7 +60,7 @@ final class DesktopUpdate {
         guard p.terminationStatus == 0 else { throw Failure.verification }
     }
 
-    func download(after current: String, progress: @escaping (String, String, Int, Int) -> Void) throws -> Bool {
+    func download(after current: String) throws -> Bool {
         try run(["check", directory.path])
         let data = try Data(contentsOf: directory.appendingPathComponent("update.json"))
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
@@ -75,14 +68,7 @@ final class DesktopUpdate {
         guard value.range(of: #"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z"#, options: .regularExpression) != nil
         else { throw Failure.invalid }
         guard value.compare(current, options: .numeric) == .orderedDescending else { return false }
-        let dmg = directory.appendingPathComponent("DevDesk-AI-\(value).dmg")
-        let marker = directory.appendingPathComponent("verifying")
-        let size = manifest.bytes ?? 0
-        try run(["download", value, directory.path]) {
-            let attributes = try? FileManager.default.attributesOfItem(atPath: dmg.path)
-            let count = (attributes?[.size] as? NSNumber)?.intValue ?? 0
-            progress(FileManager.default.fileExists(atPath: marker.path) ? "verify" : "download", value, count, size)
-        }
+        try run(["download", value, directory.path])
         version = value
         return true
     }

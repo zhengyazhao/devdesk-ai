@@ -6055,15 +6055,9 @@ body {
 .sprint-heading { margin: 14px 0 4px; font-size: 14px; }
 [data-sprint-section] { overflow-wrap: anywhere; }
 
-#desktopUpdate {
-  position: fixed; right: 18px; bottom: 20px; z-index: 10010;
-  width: min(335px, 85vw); padding: 14px 32px 14px 16px;
-  background: white; color: #20273b; border: 1px solid #dfe3f3;
-  border-radius: 12px; box-shadow: 0 6px 25px #24305b22; font-size: 13px;
-}
-#desktopUpdate progress { display: block; width: 100%; margin: 10px 0 4px; accent-color: #4951ea; }
-#desktopUpdate button { border: none; color: #444de0; background: transparent; }
-#desktopUpdate [data-hide-update] { position: absolute; right: 6px; top: 9px; font-size: 16px; }
+.engine-hint, .update-hint { font-size: 12px; color: #805323; line-height: 1.4; }
+.engine-hint:empty { display: none; }
+.update-hint { max-width: 270px; }
 .sprint-readonly { padding: 6px 20px; font-size: 12px; color: #454db7; background: #eff1ff; }
 .sprint-loading { padding: 18px; color: #59647d; height: 380px; background: repeating-linear-gradient(#fff 0 73px, #f6f7fb 73px 84px); }
 .sprint-document { font-size: 14px; color: #25314a; line-height: 1.7; overflow-wrap: anywhere; }

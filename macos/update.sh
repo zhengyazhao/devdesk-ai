@@ -39,7 +39,6 @@ case "$1" in
     if [[ "$1" == download ]]; then
       fetch 2097152 "download/v$version/provenance.json" "$proof"
       fetch 209715200 "download/v$version/DevDesk-AI-$version.dmg" "$dmg"
-      touch "$dir/verifying"
       verify "$dmg" "$proof" || exit 90
       exit
     fi
