@@ -75,7 +75,7 @@ switch (process.argv[2]) {
     run('lipo', 'DevDesk AI.app/Contents/MacOS/DevDeskAI', '-verify_arch', 'arm64', 'x86_64');
     run('hdiutil', 'verify', dmg);
     fs.writeFileSync(notes, releaseNotes());
-    fs.writeFileSync(feed, JSON.stringify({ version }));
+    fs.writeFileSync(feed, JSON.stringify({ version, bytes: fs.statSync(dmg).size }));
     break;
   case 'publish':
     // 构建期间可能已有其他人发布，上传前复查版本与本次提交。

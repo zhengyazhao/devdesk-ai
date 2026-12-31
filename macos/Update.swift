@@ -1,10 +1,11 @@
 import Foundation
+import CFNetwork
 
 /// The public manifest is only a hint. All executable bytes must pass the pinned
 /// workflow policy and the bundle's version must match before replacement.
 final class DesktopUpdate {
-    struct Manifest: Decodable { let version: String }
-    enum Failure: Error { case unavailable, invalid, verification, replacement }
+    struct Manifest: Decodable { let version: String; let bytes: Int? }
+    enum Failure: Error { case invalid, verification, replacement, timeout, network }
     let directory: URL
     private(set) var version = ""
     private var staging: URL?
@@ -23,25 +24,65 @@ final class DesktopUpdate {
         if let staging = staging { try? FileManager.default.removeItem(at: staging) }
     }
 
-    private func run(_ args: [String]) throws {
+    private func run(_ args: [String], poll: (() -> Void)? = nil) throws {
         guard let script = Bundle.main.path(forResource: "update", ofType: "sh") else { throw Failure.invalid }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = [script] + args
-        p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": NSTemporaryDirectory()]
+        var env = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": NSTemporaryDirectory()]
+        // Only the transfer may use a configured proxy. The verifier still runs under env -i.
+        for key in ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"] {
+            env[key] = ProcessInfo.processInfo.environment[key]
+        }
+        // Finder launches usually have no shell proxy variables.
+        if env["https_proxy"] == nil, env["HTTPS_PROXY"] == nil,
+           let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
+           let url = URL(string: "https://github.com"),
+           let proxies = CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue() as? [[String: Any]],
+           let proxy = proxies.first, let type = proxy[kCFProxyTypeKey as String] as? String,
+           type == (kCFProxyTypeHTTPS as String) || type == (kCFProxyTypeHTTP as String),
+           let host = proxy[kCFProxyHostNameKey as String] as? String,
+           let port = proxy[kCFProxyPortNumberKey as String] as? Int, (1...65535).contains(port) {
+            var endpoint = URLComponents()
+            endpoint.scheme = "http"
+            endpoint.host = host
+            endpoint.port = port
+            env["https_proxy"] = endpoint.string
+        }
+        p.environment = env
         try p.run()
+        if let poll = poll {
+            while p.isRunning {
+                poll()
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+            poll()
+        }
         p.waitUntilExit()
+        if args.first != "stage" {
+            if [28, 18].contains(p.terminationStatus) { throw Failure.timeout }
+            if p.terminationStatus == 90 { throw Failure.verification }
+            if p.terminationStatus != 0 { throw Failure.network }
+        }
         guard p.terminationStatus == 0 else { throw Failure.verification }
     }
 
-    func download(after current: String) throws -> Bool {
-        do { try run(["check", directory.path]) } catch { throw Failure.unavailable }
+    func download(after current: String, progress: @escaping (String, String, Int, Int) -> Void) throws -> Bool {
+        try run(["check", directory.path])
         let data = try Data(contentsOf: directory.appendingPathComponent("update.json"))
-        let value = try JSONDecoder().decode(Manifest.self, from: data).version
+        let manifest = try JSONDecoder().decode(Manifest.self, from: data)
+        let value = manifest.version
         guard value.range(of: #"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z"#, options: .regularExpression) != nil
         else { throw Failure.invalid }
         guard value.compare(current, options: .numeric) == .orderedDescending else { return false }
-        try run(["download", value, directory.path])
+        let dmg = directory.appendingPathComponent("DevDesk-AI-\(value).dmg")
+        let marker = directory.appendingPathComponent("verifying")
+        let size = manifest.bytes ?? 0
+        try run(["download", value, directory.path]) {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: dmg.path)
+            let count = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+            progress(FileManager.default.fileExists(atPath: marker.path) ? "verify" : "download", value, count, size)
+        }
         version = value
         return true
     }

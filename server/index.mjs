@@ -1,3 +1,4 @@
+import { manageWorkspace } from './workspace.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -33,7 +34,7 @@ import {
 } from './azure.mjs';
 import { DingTalkStreamClient, decodeTeamBundle, encodeTeamBundle } from './dingtalk.mjs';
 import { isModelCompatibleWithEngine, isValidModelId, isValidReasoningEffort, listAllEngineModels } from './models.mjs';
-import { getRunnerConcurrencyState, cleanupTaskWorktree, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
+import { buildBranchName, getRunnerConcurrencyState, drainQueue, getRepoFingerprint, notifyMacOS, resolveGitRoots, shutdownAllActiveRuns, startTaskRun, stopTaskRun } from './runner.mjs';
 import { checkForAppUpdate, downloadLatestUpdateDmg, getCurrentAppVersion } from './updater.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -44,6 +45,9 @@ const MAX_PLAN_STEPS = 15;
 
 let config = loadConfig();
 let state = loadState(createSeedState);
+for (const task of state.tasks) {
+  if (task.failedWorktreePath && !task.recoveryBranch) task.recoveryBranch = buildBranchName(task);
+}
 const PORT = Number(process.env.PORT || config.port || 3847);
 
 function isAllowedHost(hostHeader) {
@@ -311,7 +315,6 @@ const dingtalkClient = new DingTalkStreamClient({
     const task = state.tasks.find((t) => t.externalId === externalId);
     if (!task || task.status === 'archived') return;
     if (task.activeRunId || ['running', 'queued', 'pending_review'].includes(task.status)) return;
-    await cleanupTaskWorktree(task);
     if (task.activeRunId || ['running', 'queued', 'pending_review', 'archived'].includes(task.status)) return;
     if (parsed) {
       task.title = parsed.title || task.title;
@@ -566,6 +569,10 @@ function serveStatic(req, res, pathname) {
 }
 
 const pendingAzureMoves = new Set();
+const workspaceLocks = new Set();
+let sprintGeneration = 0;
+const sprintReads = new Map();
+const sprintScope = () => JSON.stringify([config.azure?.organization, config.azure?.project, config.azure?.team]);
 const server = http.createServer(async (req, res) => {
   if (!isAllowedHost(req.headers.host)) {
     return json(res, 403, { ok: false, error: '拒绝非本机 Host 访问' });
@@ -980,6 +987,8 @@ const server = http.createServer(async (req, res) => {
         config.azure.project = '';
         config.azure.team = '';
         saveConfig(config);
+        sprintGeneration++;
+        sprintReads.clear();
         clearSprintIfAzureContextChanged({ force: true });
         emit('state:changed', { reason: 'config' });
         emit('azure:status', r.status);
@@ -988,17 +997,27 @@ const server = http.createServer(async (req, res) => {
         return json(res, err.statusCode || 500, { ok: false, error: err.message || '退出 Azure 登录失败' });
       }
     }
-    if (method === 'GET' && pathname === '/api/azure/sprint') {
+    if (method === 'GET' && (pathname === '/api/azure/sprint' || pathname === '/api/azure/sprint-preview')) {
+      const preview = pathname.endsWith('-preview');
+      const generation = preview ? sprintGeneration : ++sprintGeneration;
+      const scope = sprintScope();
       const team = config.azure?.team || '';
       const requestedIterationId = String(url.searchParams.get('iterationId') || '').trim();
       let result;
       try {
-        result = await fetchAzureSprintBoard({
-          team,
-          organization: config.azure?.organization || '',
-          project: config.azure?.project || '',
-          iterationId: requestedIterationId,
-        });
+        const key = JSON.stringify([scope, requestedIterationId]);
+        if (!sprintReads.has(key)) {
+          const read = fetchAzureSprintBoard({
+            team, organization: config.azure?.organization || '',
+            project: config.azure?.project || '', iterationId: requestedIterationId,
+          }).finally(() => { if (sprintReads.get(key) === read) sprintReads.delete(key); });
+          sprintReads.set(key, read);
+        }
+        result = await sprintReads.get(key);
+        if (scope !== sprintScope() || (!preview && generation !== sprintGeneration)) {
+          return json(res, 409, { ok: false, error: '迭代已切换，请刷新' });
+        }
+        if (preview) return json(res, 200, result);
       } catch (err) {
         return json(res, err.statusCode || 400, { ok: false, error: err.message || '同步 Azure 迭代失败' });
       }
@@ -1027,6 +1046,7 @@ const server = http.createServer(async (req, res) => {
         state.tasks = state.tasks.filter((t) => {
           if (t.source !== 'azure' || syncedIdSet.has(t.id)) return true;
           const isUntouchedBrowseCard =
+            !t.failedWorktreePath && !t.savedWorkspaces?.length &&
             !t.inInbox &&
             !t.analysisReady &&
             !t.pr &&
@@ -1060,7 +1080,7 @@ const server = http.createServer(async (req, res) => {
                 existing.inInbox ||
                 existing.analysisReady ||
                 existing.pr ||
-                existing.failedWorktreePath ||
+                existing.failedWorktreePath || existing.savedWorkspaces?.length ||
                 (existing.conversationCount || 0) > 0 ||
                 (Array.isArray(existing.authorizations) && existing.authorizations.length > 0)
               );
@@ -1151,6 +1171,7 @@ const server = http.createServer(async (req, res) => {
             existing.parentTitle = item.parentTitle;
             existing.webUrl = item.webUrl;
             existing.organization = syncedOrg || existing.organization || '';
+            existing.richSections = item.richSections || [];
             existing.contentBlocks = Array.isArray(item.contentBlocks) ? item.contentBlocks : [];
             existing.attachments = Array.isArray(item.attachments) ? item.attachments : [];
             if (
@@ -1375,7 +1396,13 @@ const server = http.createServer(async (req, res) => {
       const targetState = String(body.state || '').trim();
       const targetColumn = String(body.column || '').trim();
       if (pendingAzureMoves.has(task.id)) return json(res, 409, { ok: false, error: '该工作项正在同步' });
+      if (body.fromSprint && (task.inCurrentSprint === false || task.sprintId !== body.fromSprint ||
+          state.sprint?.id !== body.fromSprint || (task.sprintTeam && task.sprintTeam !== state.sprint?.team))) {
+        return json(res, 409, { ok: false, error: '任务已离开当前迭代，请重新同步' });
+      }
       pendingAzureMoves.add(task.id);
+      sprintGeneration++;
+      sprintReads.clear();
       try {
         const taskOrg = String(task.organization || '').replace(/\/+$/, '');
         const currentOrg = String(config.azure?.organization || '').replace(/\/+$/, '');
@@ -1440,6 +1467,8 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         return json(res, err.statusCode || 400, { ok: false, error: err.message || '更新 Azure 状态失败' });
       } finally {
+        sprintGeneration++;
+        sprintReads.clear();
         pendingAzureMoves.delete(task.id);
       }
     }
@@ -1464,6 +1493,19 @@ const server = http.createServer(async (req, res) => {
       if (!task) return json(res, 404, { ok: false, error: '任务不存在' });
 
       const body = await readBody(req);
+
+      if (workspaceLocks.has(task)) return json(res, 409, { ok: false, error: '工作区正在处理' });
+      if (action === 'workspace') {
+        if (task.activeRunId || ['running','queued'].includes(task.status)) {
+          return json(res, 409, { ok: false, error: '请先停止运行中的任务' });
+        }
+        workspaceLocks.add(task);
+        try {
+          const result = await manageWorkspace(task, body);
+          persist();
+          return json(res, 200, { ok: true, ...result });
+        } finally { workspaceLocks.delete(task); }
+      }
 
       if (action === 'plan') {
         if (task.activeRunId || task.status === 'running' || task.status === 'queued') {
@@ -1748,7 +1790,6 @@ const server = http.createServer(async (req, res) => {
         if (task.status === 'running' || task.status === 'queued') {
           await stopTaskRun(taskId, () => state, persist, emit, () => config);
         }
-        await cleanupTaskWorktree(task);
         const reason = String(body.reason || (task.status === 'pending_review' ? '确认完成' : '已结束')).trim();
         task.status = 'archived';
         task.inInbox = false;
