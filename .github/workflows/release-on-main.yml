@@ -1,0 +1,63 @@
+name: DevDesk AI macOS
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - package.json
+      - server/**
+      - ui/**
+      - macos/**
+      - .github/scripts/**
+      - .github/workflows/release-on-main.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify macOS DMG
+    if: github.event_name == 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - run: node .github/scripts/release.mjs build
+
+  release:
+    name: Publish macOS DMG
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: auto-release-main
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - id: plan
+        run: node .github/scripts/release.mjs plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.plan.outputs.should_release == 'true'
+        run: node .github/scripts/release.mjs build
+      - if: steps.plan.outputs.should_release == 'true'
+        run: node .github/scripts/release.mjs publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

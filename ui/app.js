@@ -3683,10 +3683,11 @@
     }
   }
 
-  // 渲染右上角版本与按需更新按钮（无新版本展示「当前 v1.0.5 + 带刷新图标白底描边按钮」；有新版本展示蓝色「立即更新」按钮）
+  // 版本由本地服务读取应用包，避免写死旧版本号。
   function renderTopUpdaterInner() {
     const u = state.updateInfo;
-    const currentVer = u?.currentVersion || state.appVersion || '1.0.5';
+    const currentVer = u?.currentVersion || state.appVersion;
+    const versionLabel = currentVer ? `当前 v${esc(currentVer)}` : '正在读取版本…';
     if (u?.hasUpdate) {
       const notesBtn = u.notes
         ? '<button class="mac-btn" id="viewReleaseNotesBtn" type="button">更新说明</button>'
@@ -3694,10 +3695,10 @@
       const dlBtn = u.hasDmg === false
         ? '<button class="mac-btn" id="downloadUpdateBtn" type="button" disabled>安装包准备中</button>'
         : `<button class="mac-update-primary-btn" id="downloadUpdateBtn" type="button" ${state.updateDownloading ? 'disabled' : ''}>${macIcon('download', 14, 2)}${state.updateDownloading ? '下载中…' : `立即更新 v${esc(u.latestVersion)}`}</button>`;
-      return `<span class="mac-ver-tag">当前 v${esc(currentVer)}</span>${notesBtn}${dlBtn}`;
+      return `<span class="mac-ver-tag">${versionLabel}</span>${notesBtn}${dlBtn}`;
     }
     return `
-      <span class="mac-ver-tag">当前 v${esc(currentVer)}</span>
+      <span class="mac-ver-tag">${versionLabel}</span>
       <button class="mac-check-update-btn ${state.updateChecking ? 'is-checking' : ''}" id="checkUpdateBtn" type="button" ${state.updateChecking ? 'disabled' : ''}>${macIcon('sync', 13, 2.1)}${state.updateChecking ? '检查中…' : '检查更新'}</button>
     `;
   }
@@ -3725,7 +3726,8 @@
         toast(`已下载 ${r.fileName} 至「下载」目录并打开 Finder，退出应用（⌘Q）后拖入应用程序覆盖即可`);
       } else if (r.upToDate) {
         if (state.updateInfo) state.updateInfo.hasUpdate = false;
-        toast(`当前已是最新版本 v${r.currentVersion || state.updateInfo?.currentVersion || state.appVersion || '1.0.5'}`);
+        const version = r.currentVersion || state.updateInfo?.currentVersion || state.appVersion;
+        toast(version ? `当前已是最新版本 v${version}` : '当前已是最新版本');
       }
     } catch (err) {
       toast(err.message || '下载安装包失败', 'error');
@@ -3757,9 +3759,10 @@
               : `发现新版本 v${info.latestVersion}，点击右上角「立即更新」即可下载`
           );
         } else if (info.noReleaseYet) {
-          toast(`当前已是最新可用版本 v${info.currentVersion || state.appVersion || '1.0.5'}`);
+          toast('暂时没有可用的正式版');
         } else {
-          toast(`v${info.currentVersion || state.appVersion || '1.0.5'} 已是最新版本`);
+          const version = info.currentVersion || state.appVersion;
+          toast(version ? `v${version} 已是最新版本` : '当前已是最新版本');
         }
       }
     } catch (err) {

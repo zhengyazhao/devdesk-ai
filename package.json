@@ -1,13 +1,13 @@
 {
   "name": "devdesk-ai",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "private": false,
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
   "description": "DevDesk AI · 零依赖本地 macOS AI 研发工作台（钉钉 OA + Azure DevOps 迭代 + 本机 AGY/Codex 隔离开发提 PR）",
   "scripts": {
     "start": "node server/index.mjs",
-    "check": "for f in server/*.mjs ui/app.js test/*.test.mjs; do if [ -f \"$f\" ]; then node --check \"$f\" || exit 1; fi; done",
+    "check": "for f in server/*.mjs ui/app.js test/*.test.mjs .github/scripts/*.mjs; do if [ -f \"$f\" ]; then node --check \"$f\" || exit 1; fi; done",
     "test": "node --test test/*.test.mjs",
     "build:app": "bash macos/build-app.sh"
   }
