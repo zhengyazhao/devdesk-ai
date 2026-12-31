@@ -4660,3 +4660,77 @@ test('自动更新退出信号在 AI 运行中无效，空闲后允许退出', {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('待办结束、迁移和恢复都保留来源状态与 PR', async () => {
+  const port = 3988, homeDir = makeTempDir('dd-separate-');
+  const parent = { id:'AZ-36535', source:'azure', title:'需求', azureState:'Approved', status:'pending_review',
+    inInbox:true, pr:{url:'https://example.org/pr/1'}, analysisReady:true, conversationCount:3 };
+  const oa = { id:'OA-1', source:'dingtalk', status:'pending_analysis', inInbox:true, title:'审批', externalId:'sample' };
+  const old = { status:'archived', archiveReason:'已结束', inInbox:false, archivedAt:'2026-01-01T00:00:00Z' };
+  const seedState = {logs:[],tasks:[parent, oa,
+    { id:'AZ-36556',source:'azure',parentId:parent.id,status:'not_started',azureState:'In Progress' },
+    { ...parent, ...old, id:'AZ-legacy' },
+    { ...parent, ...old, id:'AZ-done', azureState:'Done' },
+    { ...oa, ...old, id:'OA-legacy', externalId:'legacy' },
+    { ...oa, ...old, id:'OA-closed', externalId:'closed', archiveReason:'钉钉原单已审批通过',externalState:'completed' },
+  ]};
+  let srv = await startTempServer({port,homeDir,seedState});
+  const post = (id, action) => httpRequest({port,method:'POST',reqPath:'/api/tasks/'+id+'/'+action,
+    headers:{'Content-Type':'application/json','X-DevDesk-Token':srv.token},body:'{}'});
+  const tasks = async () => Object.fromEntries(JSON.parse((await httpRequest({port,reqPath:'/api/state'})).body).tasks.map(t=>[t.id,t]));
+  try {
+    const backups = () => fs.readdirSync(homeDir).filter(n=>n.includes('before-inbox'));
+    assert.equal(backups().length,1);
+    const file = path.join(homeDir,backups()[0]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')),seedState);
+    assert.equal(fs.statSync(file).mode & 0o777,0o600);
+    let data = await tasks();
+    assert.equal(data['AZ-legacy'].status,'not_started');
+    assert.equal(data['AZ-legacy'].inInbox,false);
+    assert.equal(data['OA-legacy'].verifyOA,true);
+    assert.equal(data['AZ-done'].azureCompleted,true);
+    for (const id of ['AZ-done','OA-closed','OA-legacy']) {
+      for (const action of ['inbox','unarchive','authorize']) assert.equal((await post(id,action)).status,409);
+    }
+    assert.equal((await post(parent.id,'approve')).status,200);
+    assert.equal((await post(oa.id,'finish')).status,200);
+    await srv.stop();
+    srv = await startTempServer({port,homeDir});
+    assert.equal(backups().length,1);
+    data = await tasks();
+    for (const id of [parent.id,oa.id]) {
+      assert.equal(data[id].inInbox,false);
+      assert.ok(data[id].inboxArchive.at);
+      assert.notEqual(data[id].status,'archived');
+    }
+    assert.equal(data[parent.id].azureState,'Approved');
+    assert.equal(data['AZ-36556'].parentId,parent.id);
+    assert.equal(data['AZ-36556'].azureState,'In Progress');
+    assert.equal((await post(parent.id,'unarchive')).status,200);
+    assert.equal((await post(oa.id,'inbox')).status,200);
+    data = await tasks();
+    assert.equal(data[parent.id].status,'pending_review');
+    assert.deepEqual(data[parent.id].pr,parent.pr);
+    assert.equal(data[parent.id].conversationCount,3);
+    assert.equal(data[oa.id].inInbox,true);
+    assert.equal(data[oa.id].inboxArchive,undefined);
+  } finally { await srv.stop(); }
+});
+
+test('旧钉钉工单要核实当前节点，内容相同也要恢复，办结或转交不重开', async () => {
+  const { DingTalkStreamClient } = await import('../server/dingtalk.mjs');
+  const events = [];
+  const task = { externalId:'oa', status:'pending_analysis', verifyOA:true, processCode:'code' };
+  const client = new DingTalkStreamClient({
+    getConfig:()=>({dingtalk:{processCodes:['code'],approverUserId:'me'}}), getTasks:()=>[task],
+    onOaTaskUpdated:()=>events.push('recover'), onOaTaskAutoArchived:(_,r)=>events.push(r.externalState)
+  });
+  for (const [status,userId] of [['RUNNING','me'],['COMPLETED','me'],['RUNNING','other'],['TERMINATED','me']]) {
+    const detail = {status,processCode:'code',tasks:[{status:'RUNNING',userId}],title:'示例',originatorUserId:'me'};
+    client.fetchInstanceDetail = async () => detail;
+    client.getUserName = async () => 'me';
+    Object.assign(task,client.parseOaInstance('oa',detail,'me'));
+    await client.syncInstanceById('oa');
+  }
+  assert.deepEqual(events,['recover','completed','reassigned','terminated']);
+});

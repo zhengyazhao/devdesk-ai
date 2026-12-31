@@ -1056,7 +1056,10 @@ export class DingTalkStreamClient {
         return { action: 'archived', externalId: id, title: parsed.title, reason };
       }
 
-      if (contentChanged || existing.externalNotice || existing.externalState) {
+      if (existing.verifyOA && String(detail.status || '').toUpperCase() !== 'RUNNING') {
+        return { action:'skipped', reason:'unconfirmed_status' };
+      }
+      if (existing.verifyOA || contentChanged || existing.externalNotice || existing.externalState) {
         await this.onOaTaskUpdated(id, parsed);
         return { action: 'updated', externalId: id, title: parsed.title };
       }

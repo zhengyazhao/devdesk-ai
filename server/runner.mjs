@@ -894,6 +894,7 @@ export function startTaskRun({ task, mode, planning = false, engine, automatic =
 
   // 记录授权（启动 AI 时自动加入待办，确保在待办实时看到进度）
   task.inInbox = true;
+  delete task.inboxArchive;
   task.engine = chosenEngine;
   task.model = effectiveModel || null;
   task.reasoningEffort = effectiveEffort || null;

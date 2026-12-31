@@ -1,3 +1,4 @@
+import { migrateInboxArchive } from './task-state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -392,6 +393,7 @@ export function loadState(createSeedState) {
 
   // 重启中断保护 & 平滑状态迁移（兼容旧版 done/manual/pending_auth 数据）
   let dirty = false;
+  let migrated = false;
   const legacyDummyPlanRe = /^(在隔离工作区新建独立开发分支|按需求修改代码并补全单测|推送分支并自动提交 PR，等待你审核|只读扫描代码库相关逻辑分支|输出一句话问题结论与代码位置证据|生成可复制的简明回复草稿)$/;
   for (const task of state.tasks || []) {
     if (task.status === 'running' || task.status === 'queued') {
@@ -437,6 +439,7 @@ export function loadState(createSeedState) {
       }
       dirty = true;
     }
+    if (migrateInboxArchive(task)) migrated = true;
     if (!Array.isArray(task.correctionHistory)) {
       task.correctionHistory = [];
     }
@@ -449,7 +452,13 @@ export function loadState(createSeedState) {
       dirty = true;
     }
   }
-  if (dirty) saveState(state);
+  if (migrated) {
+    const backup = STATE_FILE + '.before-inbox-' + Date.now() + '.bak';
+    const original = fs.readFileSync(STATE_FILE);
+    fs.writeFileSync(backup, original, {flag:'wx', mode:0o600});
+    if (!fs.readFileSync(backup).equals(original)) throw new Error('待办迁移备份校验失败');
+  }
+  if (dirty || migrated) saveState(state);
   return state;
 }
 
