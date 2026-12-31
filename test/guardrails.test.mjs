@@ -396,7 +396,7 @@ test('测试门禁 + 非 Azure 远端 0 Push + 失败保留 worktree + 越界清
   fs.mkdirSync(repoDir, { recursive: true });
   fs.mkdirSync(outsideDir, { recursive: true });
 
-  git(root, ['init', '--bare', bareDir]);
+  git(root, ['init', '--bare', '-b', 'main', bareDir]);
   git(repoDir, ['init', '-b', 'main']);
   git(repoDir, ['config', 'user.name', 'Tester']);
   git(repoDir, ['config', 'user.email', 'tester@example.com']);
@@ -4362,6 +4362,229 @@ process.exit(0);
     process.env.PATH = prevPath;
     if (prevHome === undefined) delete process.env.DEVDESK_HOME;
     else process.env.DEVDESK_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('离线模拟正式更新地址，逐跳校验标签与 CDN，拒绝异常端口和跨仓库路径', async (t) => {
+  const updater = await import(moduleUrl('server/updater.mjs'));
+  const root = '/zhengyazhao/devdesk-ai/releases';
+  const api = 'https://api.github.com/repos' + root + '/latest';
+  const latest = 'https://github.com' + root + '/latest';
+  const dmg = 'https://github.com' + root + '/download/v9.9.5/DevDesk-AI-9.9.5.dmg';
+  const cdn = 'https://release-assets.githubusercontent.com/asset';
+  let tag = root + '/tag/v9.9.5';
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    calls.push([opts.method, url, opts.redirect]);
+    if (url === api) return new Response(null, { status: 429 });
+    if (url === latest || url === dmg) {
+      return new Response(null, { status: 302, headers: { location: url === latest ? tag : cdn } });
+    }
+    return new Response(null, { status: url === cdn ? 200 : 500 });
+  });
+  const info = await updater.checkForAppUpdate({ force: true });
+  assert.equal(info.hasDmg, true);
+  assert.deepEqual(calls, [
+    ['GET', api, 'manual'], ['GET', latest, 'manual'], ['HEAD', dmg, 'manual'], ['HEAD', cdn, 'manual'],
+  ]);
+  for (tag of ['https://github.com:444' + tag, '/another/repo/releases/tag/v9.9.5', tag + '-beta']) {
+    calls.length = 0;
+    assert.match((await updater.checkForAppUpdate({ force: true })).error, /HTTP 429/);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('办公网限流 403/429 后通过 Web 标签检查更新，验证安装包并保留已知摘要', async () => {
+  const root = makeTempDir('dd-updater-fallback-');
+  const homeDir = path.join(root, 'home');
+  const downloadsDir = path.join(root, 'downloads');
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(downloadsDir, { recursive: true });
+
+  const dmgBytes = Buffer.from('DMG_BINARY_PAYLOAD_V995_VERIFIED', 'utf8');
+  let mode = 'rate_limit_ok_dmg';
+  let mockPort = 0;
+
+  const mockGh = http.createServer((req, res) => {
+    const origin = `http://127.0.0.1:${mockPort}`;
+    // REST API 模拟同办公室共享公网 IP 触发 60 次/小时未鉴权限流
+    if (req.url === '/repos/zhengyazhao/devdesk-ai/releases/latest') {
+      if (mode === 'api_digest' || mode === 'api_size') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          tag_name: 'v9.9.5',
+          assets: [{
+            browser_download_url: origin + '/zhengyazhao/devdesk-ai/releases/download/v9.9.5/DevDesk-AI-9.9.5.dmg',
+            size: dmgBytes.length + (mode === 'api_size' ? 1 : 0),
+            digest: mode === 'api_digest' ? 'sha256:' + '0'.repeat(64) : undefined,
+          }],
+        }));
+        return;
+      }
+      const code = mode.includes('429') ? 429 : 403;
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'API rate limit exceeded' }));
+      return;
+    }
+    // Web /releases/latest 302 标签重定向（不消耗 REST API 配额）
+    if (req.url === '/zhengyazhao/devdesk-ai/releases/latest') {
+      if (mode === 'rate_limit_no_release') {
+        res.writeHead(302, { Location: `${origin}/zhengyazhao/devdesk-ai/releases` });
+        res.end();
+        return;
+      }
+      if (mode === 'rate_limit_evil_tag_redirect') {
+        res.writeHead(302, { Location: 'https://evil.example.com/zhengyazhao/devdesk-ai/releases/tag/v9.9.9' });
+        res.end();
+        return;
+      }
+      if (mode === 'rate_limit_429_no_dmg') {
+        res.writeHead(302, { Location: `${origin}/zhengyazhao/devdesk-ai/releases/tag/v9.9.6` });
+        res.end();
+        return;
+      }
+      res.writeHead(302, { Location: `${origin}/zhengyazhao/devdesk-ai/releases/tag/v9.9.5` });
+      res.end();
+      return;
+    }
+    // 标准 DMG 资产探测（HEAD）与下载（GET）
+    if (req.url === '/zhengyazhao/devdesk-ai/releases/download/v9.9.5/DevDesk-AI-9.9.5.dmg') {
+      if (mode === 'evil_asset') {
+        res.writeHead(302, { Location: 'https://evil.example/bad.dmg' });
+        res.end();
+        return;
+      }
+      res.writeHead(302, { Location: `${origin}/cdn/DevDesk-AI-9.9.5.dmg` });
+      res.end();
+      return;
+    }
+    if (req.url === '/cdn/DevDesk-AI-9.9.5.dmg') {
+      if (mode === '429_then_503') {
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      if (mode === 'html_head' || (mode === 'html_download' && req.method === 'GET')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html>proxy error</html>');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/x-apple-diskimage',
+        'Content-Length': String(dmgBytes.length),
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        res.end(dmgBytes);
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockGh.listen(0, '127.0.0.1', r));
+  mockPort = mockGh.address().port;
+  const port = 3941;
+  let srv = null;
+
+  try {
+    srv = await startTempServer({
+      port,
+      homeDir,
+      extraEnv: {
+        DEVDESK_TEST_UPDATE_API_URL: `http://127.0.0.1:${mockPort}/repos/zhengyazhao/devdesk-ai/releases/latest`,
+        DEVDESK_TEST_DOWNLOADS_DIR: downloadsDir,
+      },
+    });
+
+    const assertNoLeak = (raw) => {
+      assert.equal(/github\.com/i.test(raw), false, `leaked github.com: ${raw}`);
+      assert.equal(/zhengyazhao/i.test(raw), false, `leaked owner: ${raw}`);
+    };
+
+    // A. REST API 403 限流 -> 自动通过 302 标签 + HEAD 识别 v9.9.5 与 DMG，且一键下载落盘成功
+    const okRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(okRes.status, 200);
+    assertNoLeak(okRes.body);
+    const okJson = JSON.parse(okRes.body);
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.hasUpdate, true);
+    assert.equal(okJson.latestVersion, '9.9.5');
+    assert.equal(okJson.hasDmg, true);
+    assert.equal(okJson.dmgName, 'DevDesk-AI-9.9.5.dmg');
+
+    const dlRes = await httpRequest({
+      port,
+      method: 'POST',
+      reqPath: '/api/system/update/download',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ expectedVersion: '9.9.5' }),
+    });
+    assert.equal(dlRes.status, 200, dlRes.body);
+    assertNoLeak(dlRes.body);
+    const dlJson = JSON.parse(dlRes.body);
+    assert.equal(dlJson.downloaded, true);
+    assert.equal(dlJson.fileName, 'DevDesk-AI-9.9.5.dmg');
+    assert.deepEqual(fs.readFileSync(path.join(downloadsDir, 'DevDesk-AI-9.9.5.dmg')), dmgBytes);
+
+    // B. REST API 429 限流 + 新版标签已出但 DMG 尚未上传（HEAD 404）-> hasUpdate:true, hasDmg:false
+    mode = 'rate_limit_429_no_dmg';
+    const noDmgRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(noDmgRes.status, 200);
+    const noDmgJson = JSON.parse(noDmgRes.body);
+    assert.equal(noDmgJson.ok, true);
+    assert.equal(noDmgJson.hasUpdate, true);
+    assert.equal(noDmgJson.latestVersion, '9.9.6');
+    assert.equal(noDmgJson.hasDmg, false);
+
+    // C. REST API 403 限流 + 尚未发布任何 Release（302 -> /releases）-> noReleaseYet:true
+    mode = 'rate_limit_no_release';
+    const emptyRelRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(emptyRelRes.status, 200);
+    const emptyRelJson = JSON.parse(emptyRelRes.body);
+    assert.equal(emptyRelJson.ok, true);
+    assert.equal(emptyRelJson.hasUpdate, false);
+    assert.equal(emptyRelJson.noReleaseYet, true);
+
+    // D. REST API 403 限流 + Web 302 指向非白名单域名 -> 拒绝回退并诚实上报 HTTP 403
+    mode = 'rate_limit_evil_tag_redirect';
+    const evilTagRes = await httpRequest({ port, reqPath: '/api/system/update?force=1' });
+    assert.equal(evilTagRes.status, 200);
+    assertNoLeak(evilTagRes.body);
+    const evilTagJson = JSON.parse(evilTagRes.body);
+    assert.equal(evilTagJson.ok, false);
+    assert.match(evilTagJson.error, /HTTP 403/);
+
+    // HEAD 校验失败时保留原始限流码，不能误报安装包尚未上传。
+    const check = async () => JSON.parse((await httpRequest({ port, reqPath: '/api/system/update?force=1' })).body);
+    for (mode of ['evil_asset', '429_then_503', 'html_head']) {
+      const result = await check();
+      assert.equal(result.ok, false, mode);
+      assert.match(result.error, mode.includes('429') ? /HTTP 429/ : /HTTP 403/);
+    }
+    mode = '429_ok';
+    assert.equal((await check()).dmgSize, dmgBytes.length);
+
+    // 下载时复查遇到限流，仍须执行先前从 API 获得的大小和摘要校验。
+    for (const [initial, expected] of [['html_download', /HTML/], ['api_digest', /SHA-256/], ['api_size', /字节大小/]]) {
+      mode = initial;
+      assert.equal((await check()).hasDmg, true);
+      if (initial !== 'html_download') mode = '429_ok';
+      const failure = await httpRequest({
+        port, method: 'POST', reqPath: '/api/system/update/download',
+        headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+        body: JSON.stringify({ expectedVersion: '9.9.5' }),
+      });
+      assert.equal(failure.status, 502, initial);
+      assert.match(JSON.parse(failure.body).error, expected);
+      assert.deepEqual(fs.readdirSync(downloadsDir), ['DevDesk-AI-9.9.5.dmg']);
+    }
+  } finally {
+    if (srv) await srv.stop();
+    await new Promise((r) => mockGh.close(r));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
