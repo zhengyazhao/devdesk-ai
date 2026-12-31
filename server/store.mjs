@@ -211,12 +211,14 @@ export function defaultConfig() {
     dingtalk: {
       clientId: '',
       clientSecret: '',
-      syncMode: 'polling', // polling（仅只读定时轮询，复用线上应用推荐）| stream（仅限新建专用应用）
+      syncMode: 'manual',
+      dailyLimit: 50,
+      budgetVersion: 1,
       processCodes: [],
       approverUserId: '',
       approverUserName: '',
       onlyMyPendingTask: true,
-      pollIntervalSec: 120,
+      pollIntervalSec: 1800,
       lookbackDays: 30,
       autoConnect: false,
       verifiedAt: null,
@@ -321,13 +323,23 @@ export function loadConfig() {
     return cfg;
   }
   const base = defaultConfig();
+  const dt = { ...base.dingtalk, ...(parsed?.dingtalk || {}) };
+  if (parsed?.dingtalk?.budgetVersion !== 1) {
+    // Keep credentials and login intact. Never start a legacy timer on upgrade.
+    if (parsed?.dingtalk) {
+      const backup = CONFIG_FILE + '.before-daily-budget.bak';
+      if (!fs.existsSync(backup)) atomicWriteJson(backup, parsed);
+      if (!fs.statSync(backup).size) throw new Error('钉钉配置备份失败');
+    }
+    Object.assign(dt, { syncMode:'manual', dailyLimit:50, autoConnect:false, budgetVersion:1 });
+  }
   return {
     ...base,
     ...parsed,
     defaultModels: sanitizeDefaultModels({ ...base.defaultModels, ...(parsed?.defaultModels || {}) }),
     maxConcurrentRuns: clampMaxConcurrentRuns(parsed?.maxConcurrentRuns || base.maxConcurrentRuns),
     engines: { ...base.engines, ...(parsed?.engines || {}) },
-    dingtalk: { ...base.dingtalk, ...(parsed?.dingtalk || {}) },
+    dingtalk: dt,
     azure: { ...base.azure, ...(parsed?.azure || {}) },
     repos: sanitizeRepos(parsed?.repos),
   };
@@ -351,7 +363,8 @@ export function getSafeConfig(cfg) {
       clientId: cfg.dingtalk?.clientId || '',
       hasSecret: Boolean(secret),
       secretPreview: secret ? `${secret.slice(0, 3)}****${secret.slice(-2)}` : '',
-      syncMode: cfg.dingtalk?.syncMode === 'stream' ? 'stream' : 'polling',
+      syncMode: cfg.dingtalk?.syncMode || 'manual',
+      dailyLimit: cfg.dingtalk?.dailyLimit || 50,
       processCodes: Array.isArray(cfg.dingtalk?.processCodes) ? cfg.dingtalk.processCodes : [],
       approverUserId: cfg.dingtalk?.approverUserId || '',
       approverUserName: cfg.dingtalk?.approverUserName || '',

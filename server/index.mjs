@@ -271,6 +271,7 @@ function createIncomingDingTalkTask({
 }
 
 const dingtalkClient = new DingTalkStreamClient({
+  dataDir: DATA_DIR,
   getConfig: () => config,
   saveConfig: (c) => {
     config = c;
@@ -463,6 +464,16 @@ function sendOAuthHtml(res, statusCode, { ok, title, detail }) {
   });
   res.end(html);
 }
+
+// Notify open windows at the Beijing day boundary without contacting DingTalk.
+function scheduleUsageReset() {
+  const dayMs = 86400000;
+  setTimeout(() => {
+    emit('dingtalk:usage', dingtalkClient.budget.status());
+    scheduleUsageReset();
+  }, dayMs - (Date.now() + 8 * 3600000) % dayMs + 50).unref();
+}
+scheduleUsageReset();
 
 if (config.dingtalk?.autoConnect && config.dingtalk?.clientId && config.dingtalk?.clientSecret) {
   dingtalkClient.connect().catch(() => {});
@@ -838,6 +849,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === 'POST' && pathname === '/api/dingtalk/sync') {
       try {
+        const { taskId } = await readBody(req);
+        if (taskId) {
+          const task = state.tasks.find(t => t.id === taskId && t.source === 'dingtalk' && t.externalId);
+          if (!task || !dingtalkClient.getStatus().loggedIn) return json(res,403,{error:'请先登录并选择钉钉工单'});
+          const result = await dingtalkClient.syncInstanceById(task.externalId);
+          if (['process_code_not_allowed','session_changed','already_archived'].includes(result.reason)) {
+            return json(res,409,{error:'工单已归档、模板不匹配或账号已变更，请刷新页面'});
+          }
+          return json(res,200,{ok:true,action:result.action});
+        }
         const r = await dingtalkClient.syncAllTemplates();
         return json(res, r.ok ? 200 : 400, r);
       } catch (err) {
@@ -873,7 +894,6 @@ const server = http.createServer(async (req, res) => {
         const credsOrCodesChanged = clientChanged || secretChanged || codesChanged;
         const connChanged =
           credsOrCodesChanged ||
-          prev.syncMode !== imported.syncMode ||
           prev.pollIntervalSec !== imported.pollIntervalSec;
         const wasConnected = Boolean(dingtalkClient.getStatus().connected);
         config.dingtalk = {
@@ -881,10 +901,10 @@ const server = http.createServer(async (req, res) => {
           clientId: imported.clientId,
           // 切换成新应用且导入串未携带 Secret 时，严禁沿用旧应用 Secret
           clientSecret: nextSecret,
-          syncMode: imported.syncMode,
+          syncMode: prev.syncMode,
           processCodes: imported.processCodes,
           onlyMyPendingTask: imported.onlyMyPendingTask,
-          pollIntervalSec: imported.pollIntervalSec,
+          pollIntervalSec: prev.syncMode === 'polling' ? prev.pollIntervalSec : imported.pollIntervalSec,
           lookbackDays: imported.lookbackDays,
           // 保留接收方本机已有的 approverUserId / lastSyncAt / lastStatus；一旦应用凭证或模板白名单变更，立即清空旧验证标记并停止旧同步
           approverUserId: prev.approverUserId || '',
@@ -1358,6 +1378,16 @@ const server = http.createServer(async (req, res) => {
           return json(res, 400, { ok: false, error: repoCheck.error });
         }
       }
+      const interval = body.dingtalk?.pollIntervalSec;
+      if (interval !== undefined && (!Number.isInteger(Number(interval)) || Number(interval) < 30 || Number(interval) > 86400)) {
+        return json(res,400,{error:'轮询间隔应为 30 到 86400 秒'});
+      }
+      const budget = body.dingtalk?.dailyLimit;
+      if (budget !== undefined && (!Number.isInteger(budget) || budget < 1 || budget > 10000)) {
+        return json(res,400,{error:'每日额度应为 1 到 10000 的整数'});
+      }
+      const oldMode = config.dingtalk.syncMode;
+      const oldInterval = config.dingtalk.pollIntervalSec;
       const prevMaxConcurrent = Number(config.maxConcurrentRuns || 2);
       if (body.defaultEngine === 'agy' || body.defaultEngine === 'codex') {
         config.defaultEngine = body.defaultEngine;
@@ -1385,7 +1415,7 @@ const server = http.createServer(async (req, res) => {
         } else if (nextClientId !== prevClientId) {
           config.dingtalk.clientSecret = '';
         }
-        if (body.dingtalk.syncMode === 'polling' || body.dingtalk.syncMode === 'stream') {
+        if (['manual','polling','stream'].includes(body.dingtalk.syncMode)) {
           config.dingtalk.syncMode = body.dingtalk.syncMode;
         }
         if (Array.isArray(body.dingtalk.processCodes)) {
@@ -1417,6 +1447,11 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.dingtalk.autoConnect === 'boolean') {
           config.dingtalk.autoConnect = body.dingtalk.autoConnect;
         }
+        if (budget !== undefined) config.dingtalk.dailyLimit = budget;
+        if (config.dingtalk.syncMode === 'manual') {
+          config.dingtalk.dailyLimit = 50;
+          config.dingtalk.autoConnect = false;
+        }
         if (dingtalkCredsOrTargetChanged) {
           config.dingtalk.verifiedAt = null;
           config.dingtalk.verifyError = '';
@@ -1442,6 +1477,13 @@ const server = http.createServer(async (req, res) => {
         dingtalkClient.invalidateAuthSession({ disconnect: true });
       } else if (body.dingtalk && dingtalkClient.getStatus().connected && (config.dingtalk.processCodes || []).length === 0) {
         dingtalkClient.disconnect();
+      }
+      if (body.dingtalk && !dingtalkCredsOrTargetChanged && (oldMode !== config.dingtalk.syncMode ||
+          oldInterval !== config.dingtalk.pollIntervalSec)) {
+        dingtalkClient.invalidateAuthSession({disconnect:true});
+        if (config.dingtalk.verifiedAt && config.dingtalk.processCodes.length) {
+          dingtalkClient.connect().catch(() => {});
+        }
       }
       if (body.azure) {
         clearSprintIfAzureContextChanged();

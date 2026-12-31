@@ -6102,3 +6102,9 @@ body {
 .workspace-tools.diagnostic summary { cursor: pointer; font-weight: 600; }
 .ai-proposal-steps > details { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .ai-proposal-steps > .plan-card-tip { display: block; margin-bottom: 6px; overflow-wrap: anywhere; }
+
+.dt-budget { display: grid; gap: 10px; margin: 16px 0; padding: 14px; border-radius: 12px; background: var(--bg-subtle, #f6f7fc); }
+.dt-budget-foot { display: flex; gap: 12px; align-items: center; justify-content: space-between; color: var(--text-subtle); font-size: 12px; }
+.dt-budget-foot button { flex-shrink: 0; }
+.dt-usage { color: var(--text-subtle); font-size: 12px; font-variant-numeric: tabular-nums; }
+.dt-usage.low { color: #ac4d09; font-weight: 600; }
