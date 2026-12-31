@@ -1,3 +1,4 @@
+import { runDialog } from './dialog.mjs';
 import { verifiedWorktree, forgetWorktree } from './workspace.mjs';
 export { cleanupTaskWorktree } from './workspace.mjs';
 import fs from 'node:fs';
@@ -72,6 +73,8 @@ export function drainQueue(getConfig) {
     if (!task) continue;
     if (task.status !== 'queued' || task.activeRunId !== item.runId) {
       if (task.activeRunId === item.runId) {
+        task.streamText = '';
+        task.canSteer = false;
         task.activeRunId = null;
         task.runStage = null;
         item.persist?.();
@@ -80,6 +83,8 @@ export function drainQueue(getConfig) {
     }
     if (task.highRisk) {
       task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
+      task.streamText = '';
+      task.canSteer = false;
       task.activeRunId = null;
       task.runStage = null;
       task.stopReason = '排队期间命中高风险敏感词，已拦截出队';
@@ -442,12 +447,12 @@ export function formatEngineFailure(engineLabel, result = {}, { phase = 'analyze
 }
 
 function engineFailure(engine, result, phase) {
-  const issue = engineIssue(engine, [result.stderr, result.stdout].join('\n'));
+  const issue = result.issue || engineIssue(engine, [result.stderr, result.stdout].join('\n'));
   const error = new Error(issue?.message || formatEngineFailure(engine.toUpperCase(), result, { phase }));
   return Object.assign(error, { issue, exitCode: result.code });
 }
 
-function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEffort = '', cwd, extraDirs = [], prompt, onChunk, onRegister }) {
+function spawnEngineProcess({ dialog, engine, enginePath, mode, model = '', reasoningEffort = '', cwd, extraDirs = [], prompt, onChunk, onRegister }) {
   return new Promise((resolve, reject) => {
     const effectiveEffort = sanitizeReasoningEffort(reasoningEffort);
     let args;
@@ -509,6 +514,14 @@ function spawnEngineProcess({ engine, enginePath, mode, model = '', reasoningEff
     }
 
     if (!fs.existsSync(cwd)) return reject(new Error('工作目录不存在，请重新选择仓库。'));
+    // Keep custom shell adapters on their existing single-shot argument contract.
+    if (dialog && path.basename(enginePath) === engine) {
+      const agyArgs = engine === 'agy' ? ['--input-format','stream-json',
+        ...args.slice(2).map(arg => arg === 'text' ? 'stream-json'
+          : dialog.planning && arg === 'accept-edits' ? 'plan' : arg)] : [];
+      return resolve(runDialog({ ...dialog, engine, bin:enginePath, model, effort:effectiveEffort, cwd, prompt,
+        develop:mode === 'develop', agyArgs, register:onRegister }));
+    }
     const child = spawn(enginePath, args, {
       cwd,
       env: engineEnv(enginePath),
@@ -756,6 +769,8 @@ export async function stopTaskRun(taskId, getState, persist, emit, getConfig = n
   if (qIdx >= 0) {
     pendingQueue.splice(qIdx, 1);
     task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
+    task.streamText = '';
+    task.canSteer = false;
     task.activeRunId = null;
     task.runStage = null;
     task.stopReason = '已取消排队';
@@ -786,6 +801,8 @@ export async function stopTaskRun(taskId, getState, persist, emit, getConfig = n
 
 
   task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
+  task.streamText = '';
+  task.canSteer = false;
   task.activeRunId = null;
   task.runStage = null;
   task.stopReason = '已由负责人手动中止';
@@ -815,7 +832,22 @@ export function shutdownAllActiveRuns() {
   activeJobs.clear();
 }
 
-export function startTaskRun({ task, mode, engine, automatic = false, model = '', reasoningEffort = '', getState, getConfig, persist, emit }) {
+export async function addRunMessage(task, body, persist, emit) {
+  const job = activeJobs.get(task.id);
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text || text.length > 2000) return { ok:false, error:'请输入 1 至 2000 字的补充消息' };
+  if (!job?.steer || job.canceled || job.runId !== body.runId || task.activeRunId !== body.runId || task.highRisk)
+    return { ok:false, error:'当前步骤无法追加，请保留消息并在本轮结束后发送' };
+  const status = await job.steer(text);
+  if (!status || job.canceled || task.activeRunId !== job.runId) return { ok:false, error:'消息未确认送达，请检查本轮结果' };
+  recordTurn(task, {role:'user', kind:'followup', engine:task.engine, summary:text, rawOutput:text});
+  task.followups = [...(task.followups || []), text].slice(-8);
+  persist();
+  emit('task:followup', {taskId:task.id, runId:body.runId, text, status});
+  return { ok:true, status };
+}
+
+export function startTaskRun({ task, mode, planning = false, engine, automatic = false, model = '', reasoningEffort = '', getState, getConfig, persist, emit }) {
   lastGetConfig = getConfig;
   const state = getState();
   const cfg = getConfig();
@@ -866,6 +898,15 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
   task.model = effectiveModel || null;
   task.reasoningEffort = effectiveEffort || null;
   task.activeRunId = runId;
+  task.planning = isAnalyze && planning;
+  task.streamText = '';
+  task.streamSequence = 0;
+  task.canSteer = false;
+  if (task.contextRepo !== repoFingerprint) {
+    task.contextRepo = repoFingerprint;
+    task.followups = [];
+    task.previousAnswer = '';
+  }
   task.stopReason = null;
   task.lastError = null;
   delete task.engineIssue;
@@ -949,6 +990,8 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
               : '')));
       if (invalidReason) {
         task.status = task.analysisReady ? 'plan_ready' : 'pending_analysis';
+        task.streamText = '';
+        task.canSteer = false;
         task.activeRunId = null;
         task.runStage = null;
         task.stopReason = invalidReason;
@@ -991,6 +1034,21 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
         if (!isStillActive()) return;
         const issue = checkSelection(catalog, effectiveModel, effectiveEffort);
         if (issue) throw Object.assign(new Error(issue.message), { issue });
+        const dialog = {
+          planning: task.planning,
+          attach: send => {
+            job.steer = send;
+            if (!isStillActive()) return;
+            task.canSteer = Boolean(send);
+            emit('task:input', {taskId:task.id, runId, enabled:task.canSteer});
+          },
+          publish: delta => {
+            if (!isStillActive()) return;
+            task.streamText = (task.streamText + delta).slice(-32000);
+            emit('task:delta', { taskId:task.id, runId, delta, sequence:++task.streamSequence });
+          },
+          stage: setStage,
+        };
         if (isAnalyze) {
           setStage(`${engineLabel} 只读查代码中…`);
           const gitRoots = resolveGitRoots(jobRepo.path);
@@ -1015,6 +1073,9 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
 
           const corrections = Array.isArray(task.correctionHistory) ? task.correctionHistory : [];
           const prompt = [
+            planning ? '计划模式：只读梳理目标、依赖、实施步骤和验收方法。不得实施或改动代码。' : '',
+            task.previousAnswer ? '上次回答（仅作上下文）：' + task.previousAnswer : '',
+            task.followups?.length ? '之前的补充消息：' + task.followups.join('\n') : '',
             `请只读查看代码，诊断这个工单到底是什么问题并给出具体改动方案。禁止修改任何文件。`,
             `【重要效率要求】优先用 read_file 查看候选文件；仅执行单条简单只读检索命令（如 git grep、git -C <仓库目录> grep、rg 或 grep），禁止用 &&、|、; 拼接复合命令，禁止任何写操作或 git 写子命令，禁止派发子代理（invoke_subagent / run_workflow / swarm）！请在 3~6 次工具调用内快速定位并直接作答。`,
             `当前代码工作目录：${analyzeCwd}${extraDirs.length ? `\n包含的子 Git 仓库：\n${extraDirs.join('\n')}` : ''}`,
@@ -1033,6 +1094,7 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
             .join('\n\n');
 
           const result = await spawnEngineProcess({
+            dialog,
             engine: chosenEngine,
             enginePath,
             mode: 'investigate',
@@ -1067,6 +1129,7 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
         task.analysis = parsed.analysis;
         task.investigation = parsed.analysis;
         task.analysisReady = true;
+        task.previousAnswer = result.stdout.slice(-2400);
         task.analyzedRepoId = jobRepo.id;
         task.analyzedRepoFingerprint = jobRepoFp;
         if (parsed.planSteps.length > 0) {
@@ -1080,6 +1143,8 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
         }
         task.planVersion = (task.planVersion || 0) + 1;
         task.status = 'plan_ready';
+        task.streamText = '';
+        task.canSteer = false;
         task.activeRunId = null;
         task.runStage = null;
         task.updatedAt = new Date().toISOString();
@@ -1178,6 +1243,7 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
       setStage(`${engineLabel} 隔离分支开发中…`);
       appendLiveLog(task, `启动 ${engineLabel} 隔离开发（目录已隔离${effectiveModel ? `，模型：${effectiveModel}` : ''}，不影响当前工作区）...`, emit);
       const result = await spawnEngineProcess({
+        dialog,
         engine: chosenEngine,
         enginePath,
         mode: 'develop',
@@ -1338,6 +1404,8 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
         diff: fullDiff.slice(0, 12000),
       };
       task.status = 'pending_review';
+      task.streamText = '';
+      task.canSteer = false;
       task.activeRunId = null;
       task.runStage = null;
       task.updatedAt = new Date().toISOString();
@@ -1368,6 +1436,8 @@ export function startTaskRun({ task, mode, engine, automatic = false, model = ''
       if (!isStillActive()) return;
       const preservedWorktree = job.worktreePath && task.failedWorktreePath === job.worktreePath;
       task.status = 'failed';
+      task.streamText = '';
+      task.canSteer = false;
       task.activeRunId = null;
       task.runStage = null;
       if (err.issue) {

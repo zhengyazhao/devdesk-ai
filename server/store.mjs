@@ -282,7 +282,7 @@ function backupCorruptFile(file, label, err) {
   }
 }
 
-function atomicWriteJson(file, data) {
+export function atomicWriteJson(file, data) {
   ensureDataDirs();
   const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   try {

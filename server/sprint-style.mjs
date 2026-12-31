@@ -12,20 +12,26 @@ export function parseTaskboard(html, iterationId) {
     if (!data || normalize(data.iterationId) !== normalize(iterationId)) continue;
     const model = data.taskboardModel;
     const rules = data.boardCardSettings?.styles;
-    const colors = new Map();
+    const colors = new Map(), states = new Map();
     for (const rule of Array.isArray(rules) ? rules : []) {
       const clauses = rule?.criteria?.clauses;
       if (!rule?.isEnabled || rule.type !== 'fill' || clauses?.length !== 1 || rule.criteria.groups?.length) continue;
       const c = clauses[0];
       const color = (rule.styles || rule.style)?.['background-color'];
-      if (c?.fieldName !== 'System.AssignedTo' || c.operator !== '=' || !/^#[a-f\d]{6}$/i.test(color)) continue;
+      if (c?.operator !== '=' || !/^#[a-f\d]{6}$/i.test(color)) continue;
+      if (c.fieldName === 'System.State') {
+        const state = normalize(c.value);
+        if (state && !states.has(state)) states.set(state, color);
+        continue;
+      }
+      if (c.fieldName !== 'System.AssignedTo') continue;
       const key = identity(c.value);
       if (key && !colors.has(key)) colors.set(key, color);
     }
     const order = new Map((model.parentIds || []).map((id, i) => [Number(id), i]));
     const assigned = model.payload?.fieldRefNames?.indexOf('System.AssignedTo');
     return {
-      order, hasStyles: Array.isArray(rules),
+      order, stateColors: Object.fromEntries(states), hasStyles: Array.isArray(rules),
       colorFor(id, user) {
         const display = model.payload?.data?.[id]?.[assigned];
         const account = identity(user?.uniqueName || display?.identityRef?.uniqueName || display?.distinctDisplayName);

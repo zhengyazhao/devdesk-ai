@@ -71,8 +71,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         setupWindow()
         ensureServerAndLoad()
         checkUpdates(manual: false)
-        Timer.scheduledTimer(withTimeInterval: 43200, repeats: true) { [weak self] _ in
-            self?.checkUpdates(manual: false)
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            self?.checkIfDue()
         }
     }
 
@@ -365,6 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             "/usr/local/bin",
         ].joined(separator: ":")
         env["PATH"] = "\(extraPaths):\(env["PATH"] ?? "/usr/bin:/bin")"
+        env["DEVDESK_CODEX_PROXY"] = DesktopUpdate.systemProxy("https://chatgpt.com")
         proc.environment = env
         proc.currentDirectoryURL = URL(fileURLWithPath: (script as NSString).deletingLastPathComponent).deletingLastPathComponent()
         do {
@@ -514,12 +515,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         checkUpdates(manual: true)
     }
 
+    private var nextCheck = Date.distantFuture
+    private var retryDelay: TimeInterval = 60
+    private var lastCheck = Date.distantPast
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if lastCheck != .distantPast && Date().timeIntervalSince(lastCheck) >= 900 {
+            checkUpdates(manual: false)
+        }
+    }
+
+    private func checkIfDue() {
+        if Date() >= nextCheck { checkUpdates(manual: false) }
+    }
+
     private func checkUpdates(manual: Bool) {
-        if installing { return }
-        if let update = update {
-            if manual { replayUpdate(); promptWhenIdle(update) }
+        if installing || waitingForIdle { return }
+        if manual, let update = update {
+            replayUpdate()
+            promptWhenIdle(update)
             return
         }
+        if !manual && window?.attachedSheet != nil { return }
         if checking {
             if manual { manualCheck = true; reportUpdate("check", "检查中…"); replayUpdate() }
             return
@@ -527,7 +544,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         checking = true
         manualCheck = manual
         if manual { reportUpdate("check", "检查中…") }
-        let current = bundleVersion
+        lastCheck = Date()
+        let current = update?.version ?? bundleVersion
         DispatchQueue.global(qos: .utility).async {
             let result = Result<DesktopUpdate?, Error> {
                 let candidate = try DesktopUpdate()
@@ -536,13 +554,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             }
             DispatchQueue.main.async {
                 self.checking = false
+                if self.installing { return }
+                if case .failure = result {
+                    self.nextCheck = Date().addingTimeInterval(self.retryDelay)
+                    self.retryDelay = min(1800, self.retryDelay * 2)
+                } else {
+                    self.nextCheck = Date().addingTimeInterval(3600)
+                    self.retryDelay = 60
+                }
+                if self.update != nil && (self.waitingForIdle || self.window?.attachedSheet != nil) { return }
                 switch result {
                 case .success(let candidate?):
                     self.update = candidate
                     self.promptWhenIdle(candidate)
                 case .success(nil):
+                    if self.update != nil { return }
                     self.reportUpdate(self.manualCheck ? "latest" : "idle", "当前已是最新版本 v\(current)")
                 case .failure(let error):
+                    if self.update != nil { return }
                     let message: String
                     switch error {
                     case DesktopUpdate.Failure.timeout: message = "下载超时或中断，请检查网络后重试"

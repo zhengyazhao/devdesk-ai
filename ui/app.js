@@ -946,6 +946,20 @@
     if (boardCache.size > 8) boardCache.delete(boardCache.keys().next().value);
   }
   function boardTasks() { return boardPreview?.tasks || state.tasks; }
+  async function restoreBoards() {
+    const generation = boardGeneration;
+    try {
+      const { boards } = await api('/api/azure/sprint-cache');
+      if (generation !== boardGeneration) return;
+      for (const { sprint, items, at } of boards) {
+        if (boardCache.has(sprint.id)) continue;
+        rememberBoard(sprint, items.map(t => ({ ...t, source:'azure', sprintTeam:sprint.team,
+          azureCompleted:t.isArchived, status:'not_started', inCurrentSprint:true })));
+        boardCache.get(sprint.id).at = at;
+      }
+    } catch { /* Cold start can still sync normally. */ }
+  }
+
   function warmNeighbors(sprint) {
     clearTimeout(preloadTimer);
     const generation = boardGeneration;
@@ -962,7 +976,7 @@
           }
         } catch { /* A preload cannot interrupt foreground browsing. */ }
       }
-    }, 1600);
+    }, 250);
   }
 
   function getActiveSprint() {
@@ -1274,9 +1288,18 @@
       boardGeneration++;
       state.sprintSwitching = false;
     }
+    const previousRunning = state.tasks.filter(t => t.activeRunId);
     const hadTasks = state.tasks.length > 0;
     const previousIssues = new Map(state.tasks.filter(t => t.engineIssue).map(t => [t.id, t.updatedAt]));
     state.tasks = data.tasks || [];
+    for (const old of previousRunning) {
+      const now = state.tasks.find(t => t.id === old.id);
+      if (old.activeRunId !== now?.activeRunId) quotaCache.delete(old.engine);
+      else if (old.streamSequence > now.streamSequence) {
+        now.streamSequence = old.streamSequence;
+        now.streamText = old.streamText;
+      }
+    }
     if (hadTasks && state.tasks.some(t => t.engineIssue && previousIssues.get(t.id) !== t.updatedAt)) {
       loadEngineModels();
     }
@@ -1311,6 +1334,7 @@
       state.settingsTab === 'general' &&
       (state.settingsDirty || hasSettingsFocus || Boolean(state.settingsSheet));
     renderNav();
+    if (state.nav === 'sprint' && state.sprintSwitching) return;
     if (protectSettingsDraft) {
       updateMacSettingsRowsInPlace();
     } else if (!inDrawerEdit || state.nav !== 'inbox') {
@@ -1604,6 +1628,7 @@
           familySelect.innerHTML = renderModelFamilyOptions(nextEng, '');
         }
         syncLevelControl(nextEng, '', '');
+        void showQuota();
       };
     }
     if (familySelect) {
@@ -1616,6 +1641,7 @@
         state.modelFamilyDrafts[task.id] = famId;
         state.modelLevelDrafts[task.id] = '';
         syncLevelControl(curEng, famId, '');
+        void showQuota();
         if (levelSelect) {
           state.modelLevelDrafts[task.id] = levelSelect.value;
         }
@@ -1829,6 +1855,7 @@
           mode,
           engine: chosenEngine,
           model: chosenModel,
+          planning: planModes.has(task.id),
           automatic: !chosenModel,
           reasoningEffort,
           repoId: chosenRepo,
@@ -1994,7 +2021,7 @@
           const chosenRepo = overrides.repoId || task.repoId;
           const r = await api(`/api/tasks/${encodeURIComponent(task.id)}/correct`, {
             method: 'POST',
-            body: JSON.stringify({ feedback, engine: chosenEngine, model: chosenModel, automatic: !chosenModel, reasoningEffort: chosenEffort, repoId: chosenRepo }),
+            body: JSON.stringify({ feedback, planning: planModes.has(task.id), engine: chosenEngine, model: chosenModel, automatic: !chosenModel, reasoningEffort: chosenEffort, repoId: chosenRepo }),
           });
           toast(
             r.mode === 'revise_pr'
@@ -2337,6 +2364,68 @@
     }
   }
 
+  const planModes = new Set();
+  const quotaCache = new Map();
+  let quotaRequest = 0;
+  async function showQuota() {
+    const el = document.getElementById('modelQuota');
+    const engine = document.getElementById('engineSelect')?.value;
+    if (!el || !engine) return;
+    const model = document.getElementById('modelFamilySelect')?.value;
+    const request = ++quotaRequest;
+    let data = quotaCache.get(engine);
+    if (!data || Date.now() - data.at > 60000) {
+      const result = await api('/api/engines/quota?engine=' + engine).catch(() => ({ windows: [] }));
+      if (request !== quotaRequest || !el.isConnected) return;
+      data = { windows: result.windows || [], at: Date.now() };
+      quotaCache.set(engine, data);
+    }
+    const group = engine === 'codex' ? 'Codex' : !model ? '' : /^gemini/i.test(model) ? 'Gemini' : 'Claude/GPT';
+    const rows = data.windows.filter(w => !group || w.group === group);
+    el.replaceChildren();
+    if (!rows.length) el.textContent = '额度暂不可用';
+    for (const w of rows) {
+      const tag = document.createElement('span');
+      tag.textContent = (group ? '' : w.group + ' ') + w.label + ' ' + w.remaining + '%';
+      tag.className = w.remaining < 10 ? 'quota-red' : w.remaining < 30 ? 'quota-amber' : '';
+      tag.title = w.group + ' 剩余 ' + w.remaining + '%' + (w.reset ? ' · 恢复于 ' + new Date(w.reset).toLocaleString() : '') +
+        ' · 更新于 ' + new Date(data.at).toLocaleTimeString();
+      el.append(tag);
+    }
+  }
+
+  function streamEvent(type, packet) {
+    const task = state.tasks.find(t => t.id === packet.taskId);
+    if (!task || task.activeRunId !== packet.runId) return;
+    const visible = state.drawerTaskId === task.id;
+    if (type === 'input') {
+      task.canSteer = packet.enabled;
+      if (visible) {
+        const button = document.getElementById('followupBtn');
+        if (button) button.disabled = !packet.enabled;
+      }
+    } else if (type === 'delta') {
+      if (packet.sequence <= task.streamSequence) return;
+      task.streamSequence = packet.sequence;
+      task.streamText = ((task.streamText || '') + packet.delta).slice(-32000);
+      const box = visible && document.getElementById('streamReply');
+      if (box && !box.dataset.pending) {
+        box.dataset.pending = '1';
+        requestAnimationFrame(() => {
+          delete box.dataset.pending;
+          if (!box.isConnected) return;
+          const area = box.closest('.chat-stream');
+          const follow = area && area.scrollHeight - area.scrollTop - area.clientHeight < 100;
+          box.textContent = task.streamText;
+          if (follow) area.scrollTop = area.scrollHeight;
+        });
+      }
+    } else {
+      delete state.convCacheByTask[task.id];
+      if (visible) void ensureTaskConversationLoaded(task);
+    }
+  }
+
   function renderInboxDrawer(task) {
     els.drawerPanel.classList.add('drawer-wide');
     const st = statusInfo(task);
@@ -2511,10 +2600,10 @@
       `;
     }
 
-    const convDraft = state.convInputDrafts[task.id] ?? (!hasExistingResult ? (state.constraintDrafts[task.id] ?? task.constraintNote ?? '') : '');
+    const convDraft = state.convInputDrafts[task.id] ?? (!isBusy && !hasExistingResult ? (state.constraintDrafts[task.id] ?? task.constraintNote ?? '') : '');
     const hasDraftText = Boolean(String(convDraft || '').trim());
     const composerPlaceholder = isBusy
-      ? 'AI 正在后台处理中，请稍候…'
+      ? '可先输入补充要求，AI 会话就绪后发送…'
       : (task.status === 'pending_review'
         ? `还需要改哪里？给 PR${task.pr?.number ? ` #${task.pr.number}` : ''} 追加修订要求…`
         : (hasExistingResult
@@ -2577,10 +2666,11 @@
         <div class="chat-stream-content" id="convTimelineList">
           ${renderConversationStreamHtml(task)}
         </div>
+        ${isBusy ? `<div id="streamReply" aria-live="polite">${esc(task.streamText || '')}</div>` : ''}
       </div>
 
       <footer class="chat-dock drawer-footer ${!hasExistingResult ? 'is-starter-dock' : ''}">
-        <div class="chat-composer ${isBusy ? 'is-disabled' : ''}">
+        <div class="chat-composer">
           ${decisionHtml}
           ${!task.highRisk ? `
             <div class="chat-compose-area">
@@ -2589,12 +2679,11 @@
                 class="chat-compose-textarea ${!hasExistingResult ? 'is-starter-ta' : ''}"
                 rows="1"
                 placeholder="${esc(composerPlaceholder)}"
-                ${isBusy ? 'disabled' : ''}
               >${esc(convDraft)}</textarea>
               <small id="engineHint" class="engine-hint">${esc(engineHint(engineVal))}</small>
               <div class="chat-compose-tools">
                 ${enginePicker}
-                ${!hasExistingResult
+                ${isBusy ? `<button type="button" class="btn btn-primary btn-sm chat-send-pill" id="followupBtn" ${task.canSteer ? '' : 'disabled'}>补充 ↑</button>` : !hasExistingResult
                   ? `<button class="btn btn-primary btn-sm chat-send-pill" id="analyzeBtn" type="button" ${isBusy ? 'disabled' : ''}><span>${task.status === 'failed' ? '重新排查' : '开始排查'}</span><span aria-hidden="true">↑</span></button>`
                   : `<button class="chat-send-round ${hasDraftText ? 'is-ready' : ''}" id="convInlineSendBtn" type="button" ${isBusy || !hasDraftText ? 'disabled' : ''} title="${esc(dockCaption)}" aria-label="发送">↑</button>`}
               </div>
@@ -2603,7 +2692,8 @@
         </div>
         ${!task.highRisk ? `
           <div class="chat-dock-hints">
-            <span>${esc(dockCaption)}</span>
+            <button id="planMode" type="button" title="Shift + Tab 切换排查与计划" ${isBusy || task.status === 'pending_review' ? 'disabled' : ''}>${(isBusy ? task.planning : planModes.has(task.id)) ? '计划模式' : esc(dockCaption)} ${isBusy ? '' : '⇧Tab'}</button>
+            <span id="modelQuota">查询额度…</span>
             <span class="chat-kbd-hint"><kbd>↵ 发送</kbd><kbd>⇧↵ 换行</kbd></span>
           </div>
         ` : ''}
@@ -2662,7 +2752,7 @@
       convInput.style.height = 'auto';
       convInput.style.height = `${Math.min(132, convInput.scrollHeight)}px`;
       state.convInputDrafts[task.id] = convInput.value;
-      if (!hasExistingResult) {
+      if (!isBusy && !hasExistingResult) {
         state.constraintDrafts[task.id] = convInput.value;
       }
       if (convSendBtn && !isBusy) {
@@ -2679,6 +2769,24 @@
     const submitInlineConversation = async () => {
       if (!convInput || convInput.disabled || state.pendingAction) return;
       const text = convInput.value.trim();
+      if (isBusy) {
+        const btn = document.getElementById('followupBtn');
+        if (!text || !btn || btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const r = await api('/api/tasks/' + encodeURIComponent(task.id) + '/followup', {
+            method: 'POST', body: JSON.stringify({ runId: task.activeRunId, text }),
+          });
+          if (convInput.value.trim() === text) {
+            convInput.value = '';
+            state.convInputDrafts[task.id] = '';
+            syncComposerAppearance();
+          }
+          toast(r.status === 'queued' ? '已排队，本轮结束后处理' : '已追加到当前任务');
+        } catch (e) { toast(e.message, 'error'); }
+        finally { btn.disabled = !state.tasks.find(t => t.id === task.id)?.canSteer; }
+        return;
+      }
       if (hasExistingResult && !text) {
         toast('请先输入补充要求或调整意见', 'error');
         convInput.focus();
@@ -2709,6 +2817,7 @@
             feedback: text,
             engine: chosenEngine,
             model,
+            planning: planModes.has(task.id),
             automatic: !model,
             reasoningEffort,
             repoId: chosenRepo,
@@ -2732,9 +2841,22 @@
         state.pendingAction = false;
       }
     };
+    void showQuota();
+    const planBtn = document.getElementById('planMode');
+    if (planBtn) planBtn.onclick = () => {
+      if (planModes.has(task.id)) planModes.delete(task.id); else planModes.add(task.id);
+      planBtn.textContent = (planModes.has(task.id) ? '计划模式' : dockCaption) + ' ⇧Tab';
+      planBtn.classList.toggle('in-plan', planModes.has(task.id));
+      convInput?.focus();
+    };
+    const followBtn = document.getElementById('followupBtn');
+    if (followBtn) followBtn.onclick = submitInlineConversation;
     if (convSendBtn) convSendBtn.onclick = submitInlineConversation;
     if (convInput) {
       convInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab' && e.shiftKey && !e.isComposing && planBtn && !planBtn.disabled) {
+          e.preventDefault(); planBtn.click(); return;
+        }
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !state.imeComposing) {
           e.preventDefault();
           submitInlineConversation();
@@ -3441,7 +3563,7 @@
     }
   }
 
-  async function syncSprintIteration(targetIterationId = '', { silent = false } = {}) {
+  async function syncSprintIteration(targetIterationId = '', { silent = false, refresh = false } = {}) {
     if (pendingMoves.size) return toast('请等待本次进度同步完成');
     const generation = ++boardGeneration;
     const current = getActiveSprint();
@@ -3457,7 +3579,7 @@
       let r;
       let fellBackToCurrent = false;
       try {
-        r = await api(`/api/azure/sprint${qs}`);
+        r = await api('/api/azure/sprint' + qs + (refresh ? (qs ? '&' : '?') + 'refresh=1' : ''));
       } catch (err) {
         // 所选迭代已被远端移除或项目上下文刚切换导致 404 时，自动回退拉取默认当前迭代自愈，防 404 死锁
         if (generation !== boardGeneration) return;
@@ -3470,7 +3592,7 @@
       }
       if (generation !== boardGeneration) return;
       if (r.ok) {
-        if (!silent) {
+        if (!silent && (refresh || fellBackToCurrent)) {
           const isPast = String(r.sprint?.timeFrame || '').toLowerCase() === 'past';
           if (fellBackToCurrent) {
             toast(`原选迭代已不存在，已自动切换至 ${r.sprint?.name || '当前迭代'}`);
@@ -3517,6 +3639,46 @@
     });
     const dark = r * .2126 + g * .7152 + b * .0722 < .18;
     return '--sprint-card-bg:' + color + ';--card-ink:' + (dark ? '#fff' : '#101526');
+  }
+
+  function sprintState(value) {
+    if (!value) return '';
+    const dot = ({ committed:'#007acc', 'in progress':'#007acc', done:'#339933', removed:'#ffffff' })[String(value).toLowerCase()];
+    return `<span class="sprint-state"><i style="background:${typeof dot === 'string' ? dot : '#b2b2b2'}"></i>${esc(value)}</span>`;
+  }
+
+  function bindIterationMenu(trigger, current) {
+    const menu = document.getElementById('iterationOptions');
+    const options = Array.from(menu.children);
+    const focus = i => {
+      const el = options[Math.max(0, Math.min(i, options.length - 1))];
+      el.focus({preventScroll:true});
+      el.scrollIntoView({block:'nearest'});
+    };
+    trigger.setAttribute('popovertarget', menu.id);
+    trigger.onclick = e => {
+      e.preventDefault();
+      if (menu.matches(':popover-open')) return menu.hidePopover();
+      const rect = trigger.getBoundingClientRect();
+      menu.style.left = rect.left + 'px';
+      menu.style.top = rect.bottom + 4 + 'px';
+      menu.showPopover();
+      focus(options.findIndex(o => o.value === current));
+    };
+    menu.ontoggle = () => trigger.setAttribute('aria-expanded', String(menu.matches(':popover-open')));
+    menu.onclick = e => {
+      const id = e.target.closest('button')?.value;
+      if (!id) return;
+      menu.hidePopover();
+      trigger.focus();
+      if (id !== current) syncSprintIteration(id);
+    };
+    menu.onkeydown = e => {
+      const idx = options.indexOf(document.activeElement);
+      const next = {ArrowDown:idx+1,ArrowUp:idx-1,Home:0,End:options.length-1}[e.key];
+      if (typeof next === 'number') { e.preventDefault(); focus(next); }
+      if (e.key === 'Escape' || e.key === 'Tab') { menu.hidePopover(); trigger.focus(); }
+    };
   }
 
   function renderSprintBoard() {
@@ -3620,14 +3782,14 @@
         ? `<span class="board-ai-hint">AI 运行中</span>`
         : (t.inInbox ? `<span class="in-inbox-tag">待办</span>` : '');
       return `
-        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" style="${sprintPaint(t.assigneeColor)}" draggable="${!boardPreview && !state.sprintSwitching && !pendingMoves.has(t.id)}" data-col="${esc(colKey)}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
+        <button class="az-card ${shortType === 'Bug' ? 'is-bug-card' : ''} ${isSelected ? 'is-selected' : ''}" style="${sprintPaint(t.assigneeColor)}" data-col="${esc(colKey)}" data-drag-id="${esc(t.id)}" data-drawer-id="${esc(t.id)}" type="button">
           <div class="az-card-top">
             <span class="az-card-id-group" title="${esc(shortType)}">${sprintIcon(shortType === 'Bug' ? 2 : 1)} #${esc(numId)}</span>
             ${rightTag}
           </div>
           <div class="az-card-title" title="${esc(t.title)}">${esc(t.title)}</div>
           <div class="az-card-meta">
-            ${sprintPerson(t)}
+            ${sprintState(t.azureState)} ${sprintPerson(t)}
             ${Number.isFinite(t.remainingWork) ? `<span title="剩余工作量">余 ${t.remainingWork}</span>` : ''}
           </div>
         </button>
@@ -3642,7 +3804,7 @@
       const path = String(pbi?.title || '').split(/[｜|]/).map(x => x.trim()).filter(Boolean);
       const title = path.pop() || pbi?.title;
       const pbiCell = pbi
-        ? `<button class="swim-pbi-cell ${pbiSelected ? 'is-selected' : ''}" data-drawer-id="${esc(pbi.id)}" type="button">
+        ? `<button style="${sprintPaint(activeSprint?.stateColors?.[String(pbi.azureState).toLowerCase()])}" class="swim-pbi-cell ${pbiSelected ? 'is-selected' : ''}" data-drawer-id="${esc(pbi.id)}" type="button">
             <div class="az-card-top">
               <span class="az-card-id-group">${sprintIcon(0)} PBI #${esc(pbiNum)}</span>
               ${count ? `<span title="已完成 / 全部子任务">✓ ${count.done}/${count.total}</span>` : ''}
@@ -3650,7 +3812,7 @@
             ${path.length ? `<div class="sprint-path">${esc(path.join(' / '))}</div>` : ''}
             <div class="az-card-title" title="${esc(pbi.title)}">${esc(title)}</div>
             <div class="az-card-meta">
-              ${sprintPerson(pbi)}
+              ${sprintState(pbi.azureState)} ${sprintPerson(pbi)}
               ${pbi.inInbox ? '<span class="in-inbox-tag">待办</span>' : ''}
               ${pbi.effort != null ? `<span>Effort ${esc(pbi.effort)}</span>` :
                 count?.remaining != null ? `<span title="子任务剩余工作量">余 ${Number(count.remaining.toFixed(2))}</span>` : ''}
@@ -3676,9 +3838,9 @@
     const switcherHtml = iterations.length > 0
       ? `
         <div class="sprint-iter-select-wrap">
-          <select class="sprint-iter-select" id="sprintIterSelect" aria-label="选择迭代">
-            ${iterations.map((it) => `<option value="${esc(it.id)}" ${it.id === curSprintId ? 'selected' : ''}>${esc(it.name)}${it.timeFrame === 'current' ? '（当前）' : ''}</option>`).join('')}
-          </select>
+          <button type="button" class="sprint-iter-select" id="sprintIterSelect" aria-label="选择迭代" aria-haspopup="listbox" aria-expanded="false" aria-controls="iterationOptions" value="${esc(curSprintId)}">${esc(sprintName)}</button>
+          <div id="iterationOptions" popover="auto" role="listbox" aria-label="迭代列表">${iterations.map(it =>
+            `<button type="button" class="sprint-option" role="option" aria-selected="${it.id === curSprintId}" value="${esc(it.id)}">${esc(it.name)}${it.timeFrame === 'current' ? '（当前）' : ''}</button>`).join('')}</div>
           <span class="sprint-iter-chevron" aria-hidden="true">▾</span>
         </div>
       `
@@ -3696,7 +3858,7 @@
               : '#94a1ba'
     );
 
-    els.detailPane.innerHTML = `
+    const html = `
       <div class="board-page">
         <header class="unified-top-header">
           <div class="unified-header-left">
@@ -3729,27 +3891,41 @@
                 return `<div class="swim-col-label"><span class="swim-col-title-wrap"><span class="col-color-dot" style="background:${sprintColDot(c.key)}"></span>${esc(c.name)}</span><span class="board-col-count-pill">${cnt}</span></div>`;
               }).join('')}
             </div>
-            ${boardPreview?.loading ? '<div class="sprint-loading" role="status">正在加载迭代…</div>' : lanes.length ? lanes.map(laneHtml).join('') : `<div class="board-empty" style="padding:48px">${isPastSprint ? '该历史迭代下没有匹配的卡片' : '当前筛选下没有活跃卡片'}</div>`}
+            ${boardPreview?.loading ? '<div class="sprint-loading" role="status">正在加载迭代…</div>' : lanes.length ? '' : `<div class="board-empty" style="padding:48px">${isPastSprint ? '该历史迭代下没有匹配的卡片' : '当前筛选下没有活跃卡片'}</div>`}
           </div>
         </div>
       </div>
     `;
 
+    const reuse = previous?.dataset.sprint === curSprintId;
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const grid = template.content.querySelector('.swimlane-grid');
+    const oldRows = reuse ? previous.querySelectorAll('.swimlane-row') : [];
+    const rows = document.createElement('template');
+    for (const [idx,lane] of lanes.entries()) {
+      const markup = laneHtml(lane);
+      let row = oldRows[idx];
+      if (row?.markup !== markup) {
+        rows.innerHTML = markup;
+        row = rows.content.firstElementChild;
+        row.markup = markup;
+      }
+      grid.append(row);
+    }
+    if (reuse) {
+      previous.replaceChildren(grid);
+      template.content.querySelector('.swimlane-wrap').replaceWith(previous);
+    }
+    els.detailPane.replaceChildren(template.content);
     const wrap = els.detailPane.querySelector('.swimlane-wrap');
     wrap.dataset.sprint = curSprintId;
     if (previous?.dataset.sprint === curSprintId) wrap.scrollTo(scrollXBefore, scrollYBefore);
     document.getElementById('syncBoardBtn').onclick = () => {
-      syncSprintIteration(curSprintId || '', { silent: false });
+      syncSprintIteration(curSprintId || '', { refresh:true });
     };
     const sprintIterSelect = document.getElementById('sprintIterSelect');
-    if (sprintIterSelect) {
-      sprintIterSelect.onchange = (e) => {
-        const nextId = e.target.value;
-        if (nextId && nextId !== curSprintId) {
-          syncSprintIteration(nextId, { silent: false });
-        }
-      };
-    }
+    if (sprintIterSelect) bindIterationMenu(sprintIterSelect, curSprintId);
 
     document.getElementById('assigneeFilter').onchange = (e) => {
       state.sprintAssignee = e.target.value;
@@ -3759,36 +3935,37 @@
 
     // 点击卡片打开右侧抽屉
     els.detailPane.querySelectorAll('[data-drawer-id]').forEach((el) => {
-      el.addEventListener('click', () => openDrawer(el.dataset.drawerId));
+      el.onclick = () => openDrawer(el.dataset.drawerId);
     });
 
     // HTML5 拖拽改状态并真实写回 Azure DevOps
     let draggedId = null;
     let sourceRow = null;
     els.detailPane.querySelectorAll('[data-drag-id]').forEach((card) => {
-      card.addEventListener('dragstart', (e) => {
+      card.draggable = !boardPreview && !state.sprintSwitching && !pendingMoves.has(card.dataset.dragId);
+      card.ondragstart = (e) => {
         sourceRow = card.closest('.swimlane-row');
         draggedId = card.dataset.dragId;
         card.classList.add('dragging');
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', draggedId);
-      });
-      card.addEventListener('dragend', () => {
+      };
+      card.ondragend = () => {
         sourceRow = draggedId = null;
         card.classList.remove('dragging');
         els.detailPane.querySelectorAll('.drag-over').forEach((z) => z.classList.remove('drag-over'));
-      });
+      };
     });
 
     els.detailPane.querySelectorAll('.swim-dropzone').forEach((zone) => {
-      zone.addEventListener('dragover', (e) => {
+      zone.ondragover = (e) => {
         if (!sourceRow?.contains(zone)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = 'move';
         zone.classList.add('drag-over');
-      });
-      zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
-      zone.addEventListener('drop', async (e) => {
+      };
+      zone.ondragleave = () => zone.classList.remove('drag-over');
+      zone.ondrop = async (e) => {
         e.preventDefault();
         zone.classList.remove('drag-over');
         if (!sourceRow?.contains(zone)) return;
@@ -3800,7 +3977,7 @@
         const tk = state.tasks.find((t) => t.id === id);
         if (!tk || resolveAzureColumn(tk) === targetCol) return;
         await changeAzureState(id, { column: targetCol });
-      });
+      };
     });
 
     if (state.drawerTaskId) renderDrawer();
@@ -5334,7 +5511,7 @@
             state.tasks.some(t => t.source === 'azure' && t.sprintId === curSp.id &&
               t.inCurrentSprint !== false && !Array.isArray(t.richSections))) {
           syncSprintIteration(curSp?.id || '', { silent: true });
-        } else warmNeighbors(curSp);
+        } else { restoreBoards(); warmNeighbors(curSp); }
       }
       render();
     };
@@ -5404,7 +5581,18 @@
 
   function connectEvents() {
     const es = new EventSource('/api/events');
-    es.addEventListener('state:changed', () => loadState(true, { fromEvent: true }));
+    let connected = false;
+    es.addEventListener('open', () => {
+      if (connected) loadState(true, {fromEvent:true});
+      connected = true;
+    });
+    es.addEventListener('state:changed', e => {
+      if (state.sprintSwitching && JSON.parse(e.data).reason === 'azure-sync') return;
+      loadState(true, { fromEvent: true });
+    });
+    for (const type of ['delta','input','followup']) {
+      es.addEventListener('task:' + type, e => streamEvent(type, JSON.parse(e.data)));
+    }
     es.addEventListener('task:stage', (e) => {
       try {
         const payload = JSON.parse(e.data);
