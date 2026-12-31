@@ -149,6 +149,16 @@ open "DevDesk AI.app"
 > bash macos/build-app.sh --dmg /path/to/DevDesk-AI-1.0.0.dmg
 > ```
 
+#### 桌面版自动更新（v1.0.7 起）
+
+旧版用户请最后一次手动退出并安装 v1.0.7，将应用放到可写的应用程序目录，例如 `~/Applications`。不要从 DMG 内运行。桌面版启动后和每 12 小时检查一次公开 Release，也可从菜单或设置检查。无需登录 GitHub 或另外安装 gh。首次打开仍受 macOS 安全策略限制，当前构建使用临时签名，未进行 Apple 公证。
+
+- 下载并验证完成后，选「重启并更新」立即切换，或选「稍后」在下次正常退出时安装。关闭窗口只隐藏应用。
+- 请先保存编辑。运行中或排队的 AI 任务会阻止更新退出，完成后请再次检查更新。更新不会替换 `~/.devdesk-ai`。
+- 若新版启动异常，退出应用后可从 Finder 的「前往文件夹」打开 `~/Library/Application Support/DevDesk AI/Recovery`，用上一版应用恢复。浏览器模式保留手动下载。
+
+构建时会下载并校验 GitHub CLI 的两个架构，缓存于 `dist/`。主干发版由 GitHub Actions 生成 DMG 的公开 SLSA 构建证明。客户端以 `update.json` 获取版本，使用内置 gh 和 Sigstore 公共信任根离线验证 `provenance.json`，限定本仓库 main 及发布工作流。证明不匹配时不会挂载安装包。维护者更新信任根时，核对 `gh attestation trusted-root` 输出中的 Sigstore 公共根并在轮换前随版本分发。
+
 ### 3. 配置接入（全部在界面「设置」中完成）
 
 <details>

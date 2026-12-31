@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
 APP_NAME="DevDesk AI.app"
 APP_DIR="$ROOT/$APP_NAME"
 CONTENTS="$APP_DIR/Contents"
@@ -85,17 +86,15 @@ find "$RES_DIR" -name '.DS_Store' -delete
 echo "Compiling native macOS wrapper..."
 ARM_BIN="$TMP_WORK/DevDeskAI-arm64"
 X64_BIN="$TMP_WORK/DevDeskAI-x86_64"
-if swiftc -O -target arm64-apple-macos13.0 "$ROOT/macos/main.swift" -framework AppKit -framework WebKit -o "$ARM_BIN" 2>/dev/null \
-  && swiftc -O -target x86_64-apple-macos13.0 "$ROOT/macos/main.swift" -framework AppKit -framework WebKit -o "$X64_BIN" 2>/dev/null; then
-  lipo -create "$ARM_BIN" "$X64_BIN" -output "$MACOS_DIR/DevDeskAI"
-  echo "Built Universal Binary (arm64 + x86_64)."
-else
-  swiftc -O "$ROOT/macos/main.swift" -framework AppKit -framework WebKit -o "$MACOS_DIR/DevDeskAI"
-  echo "Built native architecture binary ($(uname -m))."
-fi
-
-echo "Applying ad-hoc code signature..."
-codesign --force --deep --sign - "$APP_DIR"
+bash macos/bundle-verifier.sh "$TMP_WORK" "$MACOS_DIR" "$RES_DIR"
+compile() {
+  swiftc -O -target "$1-apple-macos13.0" "$ROOT/macos/main.swift" "$ROOT/macos/Update.swift" \
+    -framework AppKit -framework WebKit -o "$2"
+}
+compile arm64 "$ARM_BIN"
+compile x86_64 "$X64_BIN"
+lipo -create "$ARM_BIN" "$X64_BIN" -output "$MACOS_DIR/DevDeskAI"
+codesign --force --sign - "$APP_DIR"
 touch "$APP_DIR"
 echo "Built: $APP_DIR"
 

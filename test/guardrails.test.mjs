@@ -4588,3 +4588,45 @@ test('办公网限流 403/429 后通过 Web 标签检查更新，验证安装包
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('自动更新退出信号在 AI 运行中无效，空闲后允许退出', { timeout: 12000 }, async () => {
+  const root = makeTempDir('dd-update-idle-');
+  const port = 3957;
+  const fakeCli = path.join(root, 'fake-cli.sh');
+  writeExecutable(fakeCli, '#!/bin/sh\nsleep 1\necho "【核心结论】完成"\n');
+  const srv = await startTempServer({
+    port, homeDir: path.join(root, 'home'),
+    seedConfig: {
+      port, defaultEngine: 'agy', engines: { agy: fakeCli, codex: fakeCli },
+      repos: [{ id: 'r1', name: 'demo', path: root, baseBranch: 'main', prPlatform: '' }],
+    },
+    seedState: { nextSeq: 1, logs: [], tasks: [{
+      id: 'UPDATE-1', source: 'dingtalk', status: 'pending_analysis', inInbox: true,
+      title: '更新保护', repoId: 'r1', plan: [], authorizations: [],
+    }] },
+  });
+  const health = async () => JSON.parse((await httpRequest({ port, reqPath: '/api/health' })).body);
+  try {
+    assert.equal((await health()).pid, srv.proc.pid);
+    const start = await httpRequest({
+      port, method: 'POST', reqPath: '/api/tasks/UPDATE-1/authorize',
+      headers: { 'Content-Type': 'application/json', 'X-DevDesk-Token': srv.token },
+      body: JSON.stringify({ mode: 'analyze', engine: 'agy' }),
+    });
+    assert.equal(start.status, 200);
+    assert.equal((await health()).busy, true);
+    srv.proc.kill('SIGUSR2');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal((await health()).busy, true);
+    for (let i = 0; i < 60 && (await health()).busy; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal((await health()).busy, false);
+    const exit = new Promise((resolve) => srv.proc.once('exit', resolve));
+    srv.proc.kill('SIGUSR2');
+    assert.equal(await exit, 0);
+  } finally {
+    if (srv.proc.exitCode == null && !srv.proc.signalCode) await srv.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

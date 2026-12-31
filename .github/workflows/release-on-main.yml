@@ -40,6 +40,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     concurrency:
       group: auto-release-main
       cancel-in-progress: false
@@ -57,6 +59,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - if: steps.plan.outputs.should_release == 'true'
         run: node .github/scripts/release.mjs build
+      - if: steps.plan.outputs.should_release == 'true'
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/DevDesk-AI-*.dmg
+          create-storage-record: false
+      - if: steps.plan.outputs.should_release == 'true'
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" dist/provenance.json
+          bash "DevDesk AI.app/Contents/Resources/update.sh" verify dist/DevDesk-AI-*.dmg dist/provenance.json
       - if: steps.plan.outputs.should_release == 'true'
         run: node .github/scripts/release.mjs publish
         env:
